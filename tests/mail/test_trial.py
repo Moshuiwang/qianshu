@@ -47,7 +47,8 @@ def test_triage_http_contains_only_authored_fields(monkeypatch):
     assert item.attachments == 1
     result = classify({"ANTHROPIC_API_KEY": "synthetic"}, item, lambda req: None)
     assert result[0] == "拿不准"
-    assert len(seen) == 1 and seen[0]["max_tokens"] == 8 and "tools" not in seen[0]
+    assert len(seen) == 1 and seen[0]["max_tokens"] == 32 and "tools" not in seen[0]
+    assert seen[0]["thinking"] == {"type": "disabled"}  # G559：思考会挤掉一个词的回答
     # 截不出新写正文，改用可见正文全文（G554）；附件始终不进分拣。
     assert item.trace.full_text and item.trace.extracted == 0
     assert "ATTACHMENT_SENTINEL" not in json.dumps(seen) and "HISTORY_SENTINEL" in json.dumps(seen)
@@ -398,3 +399,34 @@ def test_final_seen_check_survives_outer_exception_handler(monkeypatch):
     except RuntimeError:
         with pytest.raises(MailError):
             read_segmented(box, 2, False)
+
+
+def _block(kind, text=None):
+    from types import SimpleNamespace
+    return SimpleNamespace(type=kind, text=text)
+
+
+@pytest.mark.parametrize("stop,blocks,expected", [
+    # 实测形态（G558/G560 合成取证）：end_turn、一个文本块、一个词。
+    ("end_turn", [_block("text", "是")], "是"), ("end_turn", [_block("text", "否")], "否"),
+    ("end_turn", [_block("text", "拿不准")], "拿不准"),
+    # 真实来信的旧故障：只有思考块、撞上限，没有文本。
+    ("max_tokens", [_block("thinking")], None),
+    # 第一行完整即可认。
+    ("end_turn", [_block("thinking"), _block("text", "是")], "是"),
+    ("end_turn", [_block("text", "是。")], "是"), ("end_turn", [_block("text", "**否**")], "否"),
+    ("end_turn", [_block("text", " 拿不准\n邮件内容不足以判断。")], "拿不准"),
+    ("max_tokens", [_block("text", "是\n这封邮件申请")], "是"),
+    ("max_tokens", [_block("text", "拿不")], None), ("max_tokens", [_block("text", "是")], None),
+    # 误读反例：只认完全相等，不做包含匹配。
+    ("end_turn", [_block("text", "不是")], None), ("end_turn", [_block("text", "是否")], None),
+    ("end_turn", [_block("text", "是的")], None), ("end_turn", [_block("text", "否认")], None),
+    ("end_turn", [_block("text", "可能是")], None), ("end_turn", [_block("text", "OK")], None),
+    ("end_turn", [_block("text", "\n\n是")], "是"), ("max_tokens", [_block("text", "\n是")], None),
+    ("end_turn", [_block("text", "否？")], None), ("end_turn", [_block("text", "是?")], None),
+    ("end_turn", [_block("text", "")], None), ("end_turn", [_block("text", "是"), _block("text", "否")], None),
+    ("refusal", [_block("text", "是")], None), ("tool_use", [_block("text", "是")], None),
+])
+def test_triage_answer_first_line_exact(stop, blocks, expected):
+    from qianshu.ai.anthropic import triage_answer
+    assert triage_answer(stop, blocks) == expected
