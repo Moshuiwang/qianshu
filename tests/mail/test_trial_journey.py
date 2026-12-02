@@ -1024,7 +1024,7 @@ def test_invalid_section_evidence_freezes(journey, monkeypatch, damage):
 
 
 def server_alternative(skew):
-    """163 企业邮实测形状（G544）：alternative = text/plain base64 + text/html quoted-printable，声明长度与实际不符。"""
+    """试运行收信服务器实测形状（G544）：alternative = text/plain base64 + text/html quoted-printable，声明长度与实际不符。"""
     msg = synthetic(2, "")
     msg.clear_content()
     msg.make_alternative()

@@ -214,7 +214,7 @@ def read_segmented(mailbox, uid, seen):
             if section not in read.payloads:
                 read.payload(section)
             if not multi and str(octets) != read.payloads[section][0]:
-                # 部分服务器（163 企业邮实测，G544）声明的段长度与实际取回不符。读信不在写入主链上：
+                # 部分服务器（试运行收信服务器实测，G544）声明的段长度与实际取回不符。读信不在写入主链上：
                 # 以实际取回的字节为准计指纹与正文，只登记计数；取回为空仍按不可核实处理。
                 if read.payloads[section][0] == "0":
                     raise MailError("邮件段长度与结构不符。")
