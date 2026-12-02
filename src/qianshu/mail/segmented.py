@@ -8,7 +8,7 @@ from html.parser import HTMLParser
 from . import _fingerprint
 from .imap import MailError, _number
 from .message import _plain_text, body_parts, headers, message_id, request_text
-from .triage import BodyShape, MailItem, has_body, triage_fields
+from .triage import BodyShape, MailItem, has_body, triage_input, visible_text
 
 
 def _frame(digest, value):
@@ -254,13 +254,15 @@ def read_segmented(mailbox, uid, seen):
             _frame(digest, (path, part))
         preferred = "text/plain" if any(k == "text/plain" and has_body(s) for k, s in parts) else "text/html"
         visible_parts = [part for path, part in chosen.items() if path in visible]
-        fields = triage_fields(outer, visible_parts, preferred)
+        # 截取为空时的全文：只取可见正文段（附件、内嵌资源、处置不确定的段不进分拣），HTML 只取看得见的文字。
+        fields, trace = triage_input(outer, visible_parts, preferred, visible_text(tuple(visible_parts)))
         candidate = "2:" + digest.hexdigest()
         _frame(digest, [(k.lower(), v) for k, v in outer.raw_items() if k.lower() == "message-id"])
         key = message_id(outer)
         shape = BodyShape(len(groups), sources, supported and alternatives <= 1)
         item = MailItem(_fingerprint(key) if key else None, "2:" + digest.hexdigest(),
-                        candidate, attachments, fields, shape, length_mismatch=read.mismatched)
+                        candidate, attachments, fields, shape, length_mismatch=read.mismatched,
+                        trace=trace)
         complete = True
         return item, text
     except (AttributeError, IndexError, LookupError, MessageError, ValueError, TypeError, RecursionError, AssertionError):

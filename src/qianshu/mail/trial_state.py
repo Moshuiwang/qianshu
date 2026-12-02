@@ -96,6 +96,11 @@ _MISMATCH_SCHEMA = """CREATE TABLE IF NOT EXISTS segment_mismatch(
  registration INTEGER PRIMARY KEY, scope TEXT NOT NULL, sections INTEGER NOT NULL, at TEXT NOT NULL)"""
 
 
+# 截取为空、改用全文分拣且判「否」的登记（G554），供日报列出登记号人工抽查。独立表、不改格式版本。
+_FULLTEXT_NO_SCHEMA = """CREATE TABLE IF NOT EXISTS fulltext_no(
+ registration INTEGER PRIMARY KEY, scope TEXT NOT NULL, at TEXT NOT NULL)"""
+
+
 _REQUEST_SCHEMA = """CREATE TABLE IF NOT EXISTS recovery_request(
  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, generation INTEGER NOT NULL, validity INTEGER NOT NULL,
  cursor INTEGER NOT NULL, freeze_id INTEGER NOT NULL, retry_of INTEGER NOT NULL DEFAULT 0,
@@ -191,6 +196,7 @@ class Store:
                         self._ledger_valid()
                     db.execute(_RECOVERY_SCHEMA)
                     db.execute(_MISMATCH_SCHEMA)
+                    db.execute(_FULLTEXT_NO_SCHEMA)
                     db.execute(_REQUEST_SCHEMA)
             except BaseException:
                 if before_failed_close is not None:

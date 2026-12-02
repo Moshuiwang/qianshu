@@ -828,6 +828,15 @@ def local_counts(directory, config, trial, start, end, published, ledger_ok):
     return public, apps, cards, daily, evidence, trial_items
 
 
+def fulltext_no(directory, start, end):
+    """截取为空、改用全文分拣且判「否」的登记号（G554），供人工抽查。只读登记号，不读主题和发件人。"""
+    with reader(directory / "trial-050.sqlite3") as db:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fulltext_no'").fetchone():
+            return []
+        return sorted(normalized_id(reg, "registration") for reg, at in
+                      db.execute("SELECT registration,at FROM fulltext_no") if start <= utc(at) < end)
+
+
 def report(directory, config, api, start, end):
     config = config | {"registrations": indexed_metadata(config.get("registrations", {}), "registration"),
                        "cards": indexed_metadata(config.get("cards", {}), "card")}
@@ -836,6 +845,8 @@ def report(directory, config, api, start, end):
     ledger = read_orders(directory / "trial-orders.jsonl", trial, end)
     public, apps, cards, daily, evidence, trial_items = local_counts(
         directory, config, trial, start, end, ledger.published, ledger.gaps == 0)
+    silenced = fulltext_no(directory, start, end)
+    public["全文分拣判否"] = len(silenced)
     def bound_card(order):
         if order.trial_item is None:
             return True
@@ -1153,7 +1164,8 @@ def report(directory, config, api, start, end):
                     "已核用量": evidence.charges, "费用证据冲突": sorted(evidence.disputed_models),
                     "归档未解析": [k for k in ("明道云写错", "卡片驳回") if Reason.ID in reasons[k]],
                     "已核驳回": sorted(evidence.rejected),
-                    "新发现的历史异常": sorted(historical), "漏条": sorted(missed), "写错": sorted(wrong)}
+                    "新发现的历史异常": sorted(historical), "漏条": sorted(missed), "写错": sorted(wrong),
+                    "全文分拣判否登记号": silenced}
 
 
 def isolated_target(directory, config, trial, start, whole, temporary=None):

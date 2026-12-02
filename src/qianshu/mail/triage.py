@@ -49,6 +49,7 @@ class MailItem:
     fields: dict = field(repr=False)
     shape: BodyShape = BodyShape()
     length_mismatch: int = 0  # 段长度与 BODYSTRUCTURE 声明不符的段数（G544）
+    trace: "TriageTrace | None" = None  # 分拣取材诊断（G554）
 
     @property
     def body_missed(self):
@@ -128,7 +129,7 @@ def _triage_reply(kind, content):
         if parser.uncertain or parser.excluded or tail_has_body:
             text = [_structure_line(line) for line in parser.get_text().splitlines()]
             open_boundary = any(_opens_boundary(text, index) for index in range(len(text)))
-            return "", bool(open_boundary or parser.excluded or tail_has_body)
+            return "", bool(open_boundary or parser.excluded or tail_has_body), "H0"
         content = parser.get_text()
         structured_quote = parser.structured_quote
 
@@ -144,21 +145,104 @@ def _triage_reply(kind, content):
 
     for index, stripped in enumerate(structure):
         if _is_quote_line(stripped):
-            return "", any(_opens_boundary(structure, later) for later in range(index + 1, len(structure)))
+            return "", any(_opens_boundary(structure, later) for later in range(index + 1, len(structure))), "Q"
         if _DIVIDER.fullmatch(stripped) or _ATTRIBUTION.fullmatch(stripped):
             offset = index + 1
             while offset < len(structure) and (not structure[offset] or _DIVIDER.fullmatch(structure[offset])):
                 offset += 1
             quoted = structure[offset:]
+            rule = "D" if _DIVIDER.fullmatch(stripped) else "A"
             if (quoted or structured_quote) and all(_is_quote_line(item) for item in quoted):
-                return retained(index), True
-            return "", True
-        if _UNKNOWN_DIVIDER.match(stripped) or _header_block(structure, index):
-            return "", True
-    return retained(len(structure)), False
+                return retained(index), True, rule
+            return "", True, rule
+        if _UNKNOWN_DIVIDER.match(stripped):
+            return "", True, "U"
+        if _header_block(structure, index):
+            return "", True, "S" if _SENDER_FIELD.match(stripped) else "H"
+    return retained(len(structure)), False, ""
+
+
+# 全文回退只取看得见的文字（G554 审核 P1）：样式、脚本、标题和隐藏元素不算正文，免得挤掉申请本身。
+_INVISIBLE_TAGS = frozenset({"style", "script", "title", "template", "noscript"})
+
+
+def _hides(style):
+    for declaration in (style or "").split(";"):
+        name, _, setting = declaration.partition(":")
+        name, setting = name.strip().casefold(), setting.strip().casefold()
+        if ((name == "display" and setting.startswith("none"))
+                or (name == "visibility" and setting.startswith(("hidden", "collapse")))
+                or (name == "mso-hide" and setting.startswith("all"))
+                or (name == "font-size" and _ZERO_SIZE.fullmatch(setting))
+                or (name == "opacity" and _ZERO_SIZE.fullmatch(setting))):
+            return True
+    return False
+
+
+class _VisibleHTML(_HTMLText):
+    def __init__(self):
+        super().__init__()
+        self.skipping = []
+
+    def handle_starttag(self, tag, attrs):
+        if self.skipping or tag in _INVISIBLE_TAGS or any(
+                key == "hidden" or (key == "style" and _hides(value)) for key, value in attrs):
+            if tag not in self._VOID_TAGS:
+                self.skipping.append(tag)
+            return
+        super().handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if self.skipping:
+            if tag in self.skipping:
+                while self.skipping.pop() != tag:
+                    pass
+            return
+        super().handle_endtag(tag)
+
+    def handle_data(self, text):
+        if not self.skipping:
+            super().handle_data(text)
+
+
+def visible_text(parts):
+    """全文回退的取材：与解析同样先纯文本、后 HTML，HTML 只取看得见的文字。"""
+    for preferred in ("text/plain", "text/html"):
+        texts = []
+        for kind, content in parts:
+            if kind != preferred:
+                continue
+            if kind == "text/html":
+                parser = _VisibleHTML()
+                parser.feed(content)
+                parser.close()
+                if parser.skipping:
+                    # 隐藏元素到结尾仍未闭合，看不出后面的文字是否可见：整封不回退，落「拿不准」。
+                    return ""
+                content = parser.get_text()
+            texts.append(content)
+        body = "\n".join(texts)
+        if body.strip():
+            return body.strip()
+    return ""
+
+
+class TriageTrace(NamedTuple):
+    """分拣取材的诊断事实（G554）：只有长度与规则编号，不含正文。"""
+
+    source: int = 0      # 选定类型正文段的总长度（截取前）
+    extracted: int = 0   # 截取出的本次新写正文长度
+    fallback: int = 0    # 全文（可见正文段）长度
+    rule: str = ""       # 首个命中的边界规则：Q 引用 / D 分隔 / A 写道 / U 三标点 / S 发件人 / H 两行头 / H0 HTML 不确定
+    full_text: bool = False  # 截取为空，改用全文前 2000 字分拣
 
 
 def triage_fields(msg, selected, preferred):
+    return triage_input(msg, selected, preferred)[0]
+
+
+def triage_input(msg, selected, preferred, fallback=""):
+    """分拣输入与取材诊断。截取为空时改用 fallback（可见正文段全文）的前 2000 字（G554）。"""
     address = sender(msg)
     display = domain = ""
     if address:
@@ -168,16 +252,27 @@ def triage_fields(msg, selected, preferred):
     subjects = msg.get_all("Subject", [])
     subject = str(subjects[0]) if len(subjects) == 1 and not subjects[0].defects else ""
     confirmed = []
+    source = 0
+    rule = ""
     for kind, content in selected:
         if kind != preferred:
             continue
-        text, boundary = _triage_reply(kind, content)
+        source += len(content)
+        text, boundary, hit = _triage_reply(kind, content)
+        rule = rule or hit
         if text:
             confirmed.append(text)
         if boundary:
             break
     body = "\n".join(confirmed)[:2000]
-    return dict(display_name=display, domain=domain, subject=subject, body=body if has_body(body) else "")
+    body = body if has_body(body) else ""
+    extracted = len(body)
+    full_text = False
+    if not body and has_body(fallback[:2000]):
+        # 转发进来的申请，申请本身就在被转发部分；截取为空时改用全文，判否另行登记供抽查（G554）。
+        body, full_text = fallback[:2000], True
+    trace = TriageTrace(source, extracted, len(fallback), rule, full_text)
+    return dict(display_name=display, domain=domain, subject=subject, body=body), trace
 
 
 def _options(config):

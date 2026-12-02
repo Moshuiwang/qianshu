@@ -22,6 +22,19 @@ from qianshu.mail.trial import Trial
 from qianshu.mail.trial_state import Hold, Store
 
 
+def triage_body(request):
+    return json.loads(json.loads(request)["messages"][0]["content"])["body"].replace("\r\n", "\n")
+
+
+def fulltext_no(trial):
+    """截取为空、改用全文分拣且判「否」而登记的登记号（G554）。"""
+    return [row[0] for row in trial.store.db.execute("SELECT registration FROM fulltext_no ORDER BY registration")]
+
+
+def registration(trial):
+    return trial.store.row("SELECT id FROM registration")[0]
+
+
 def test_switch_journey_queue_budget_attachments_and_rebuild(tmp_path, monkeypatch):
     store = Store(tmp_path / "trial")
     config = {"MAIL_HOST": "synthetic", "MAIL_USER": "local", "ANTHROPIC_API_KEY": "test-key"}
@@ -576,7 +589,8 @@ def test_incomplete_imported_ledger_holds_pending(tmp_path, damage):
 
 @pytest.mark.parametrize("prefix", ["\ufeff", "\u200b", " \ufeff", "CURRENT\n\u200b",
                                      "CURRENT\n\u200c \t\u200d\u2060"])
-def test_prefixed_quote_absent_from_triage_http(monkeypatch, prefix):
+def test_prefixed_quote_reaches_triage_only_as_full_text_http(monkeypatch, prefix):
+    """G554：引用行仍截不出新写正文（规则 Q）；截取为空时整封全文送分拣，并标记为改用全文。"""
     from qianshu.mail.triage import classify
     requests = []
     def receive(req):
@@ -584,9 +598,10 @@ def test_prefixed_quote_absent_from_triage_http(monkeypatch, prefix):
         return httpx.Response(503)
     monkeypatch.setattr(anthropic, "_direct_transport", lambda _: httpx.MockTransport(receive))
     item = fixture_item(synthetic(1, prefix + "> HISTORY_SENTINEL").as_bytes())
+    assert (item.trace.rule, item.trace.extracted, item.trace.full_text) == ("Q", 0, True)
     classify({"ANTHROPIC_API_KEY": "synthetic"}, item, lambda req: None)
     request, = requests
-    assert request.count(b"HISTORY_SENTINEL") == 0
+    assert request.count(b"HISTORY_SENTINEL") == 1
 
 
 def test_nested_received_changes_attachment_identity(tmp_path):
@@ -673,13 +688,15 @@ def test_triage_http_quote_marker_boundary(monkeypatch, line):
         return httpx.Response(503)
 
     monkeypatch.setattr(anthropic, "_direct_transport", lambda _: httpx.MockTransport(receive))
-    classify({"ANTHROPIC_API_KEY": "synthetic"}, fixture_item(synthetic(1, text).as_bytes()), lambda req: None)
+    item = fixture_item(synthetic(1, text).as_bytes())
+    classify({"ANTHROPIC_API_KEY": "synthetic"}, item, lambda req: None)
     request, = requests
     if "HISTORY_SENTINEL" in line:
-        assert request.count(b"HISTORY_SENTINEL") == 0
+        # 引用标记仍判为边界、截不出新写正文；历史只随全文进入分拣（G554）。
+        assert (item.trace.rule, item.trace.extracted, item.trace.full_text) == ("Q", 0, True)
+        assert "HISTORY_SENTINEL" in triage_body(request)
     else:
-        fields = json.loads(json.loads(request)["messages"][0]["content"])
-        assert fields["body"] == text
+        assert triage_body(request) == text and not item.trace.full_text
 
 
 @pytest.mark.parametrize("extra_header", [b"", b"Date: invalid\r\n"], ids=["plain", "invalid-date"])
@@ -739,9 +756,11 @@ def test_all_invisible_quote_prefixes(monkeypatch, category, marker):
             item = MailItem(None, None, None, None, fields)
         else:
             item = fixture_item(msg.as_bytes())
+            # 截取仍为空（规则 Q），历史只随全文进入分拣（G554）。
+            assert (item.trace.rule, item.trace.extracted, item.trace.full_text) == ("Q", 0, True), f"U+{code:04X}"
         classify({"ANTHROPIC_API_KEY": "synthetic"}, item, lambda req: None)
         request, = requests
-        assert request.count(b"HISTORY_SENTINEL") == 0, f"U+{code:04X}"
+        assert request.count(b"HISTORY_SENTINEL") == (0 if prefix == "\x00" else 1), f"U+{code:04X}"
         requests.clear()
 
 
@@ -793,16 +812,19 @@ def test_empty_sibling_never_clears_triage_body(journey, leaves):
     assert len(requests) == 2 and b"CURRENT" in requests[1]
 
 
-@pytest.mark.parametrize("leaves,body,sonnet", [
-    ([("plain", "> HISTORY")], "", 1), ([("html", '<div style="border-left:2px solid">unknown</div>')], "", 1),
-    ([("plain", "")], "", 0), ([("plain", "> HISTORY"), ("plain", "CURRENT")], "CURRENT", 0)])
-def test_empty_or_uncertain_triage_cannot_record_no(journey, leaves, body, sonnet):
+@pytest.mark.parametrize("leaves,body,sonnet,full", [
+    ([("plain", "> HISTORY")], "> HISTORY", 0, True),
+    ([("html", '<div style="border-left:2px solid">unknown</div>')], "unknown", 0, True),
+    ([("plain", "")], "", 0, False), ([("plain", "> HISTORY"), ("plain", "CURRENT")], "CURRENT", 0, False)])
+def test_empty_triage_uses_full_text_and_registers_no(journey, leaves, body, sonnet, full):
+    """G554：截取为空改用全文分拣，判「否」逐条登记；全文也为空才判拿不准。"""
     trial, _, requests, cards = journey(mixed(*leaves), "否")
-    assert json.loads(json.loads(requests[0])["messages"][0]["content"])["body"] == body
+    assert triage_body(requests[0]) == body
     trial.poll()
     verdict, day = trial.store.row("SELECT verdict,parse_day FROM registration")
     assert verdict == ("否" if body else "拿不准")
     assert len(requests) == 1 + sonnet and bool(day) == bool(sonnet)
+    assert fulltext_no(trial) == ([registration(trial)] if full else [])
     if not body:
         assert any(card for card, _ in cards)
 
@@ -814,19 +836,23 @@ def test_empty_or_uncertain_triage_cannot_record_no(journey, leaves, body, sonne
     ("plain", "CURRENT 一段普通申请。", "CURRENT 一段普通申请。"),
     ("html", '<div style="line-height:1.7;color:#000000;font-size:14px;font-family:Arial">CURRENT</div>', "CURRENT"),
     ("plain", "CURRENT\n\n在 2026-12-01 10:00，示例 <a@example.com> 写道：\n> HISTORY_SENTINEL", "CURRENT"),
-    ("plain", "CURRENT\n发件人：示例\n发送时间：2026-12-01\nHISTORY_SENTINEL", ""),
-    ("plain", "CURRENT\nDate: x\nSubject: y\nHISTORY_SENTINEL", ""),
-    ("html", '<p>CURRENT</p><div style="display:none">HISTORY_SENTINEL</div>', ""),
-    ("html", '<p style="margin:0 0 0 40px">HISTORY_SENTINEL</p>', ""),
-    ("html", '<p>CURRENT</p><span style="font-size:0px">HISTORY_SENTINEL</span>', ""),
+    ("plain", "CURRENT\n发件人：示例\n发送时间：2026-12-01\nHISTORY_SENTINEL",
+     "CURRENT\n发件人：示例\n发送时间：2026-12-01\nHISTORY_SENTINEL"),
+    ("plain", "CURRENT\nDate: x\nSubject: y\nHISTORY_SENTINEL", "CURRENT\nDate: x\nSubject: y\nHISTORY_SENTINEL"),
+    ("html", '<p>CURRENT</p><div style="display:none">HISTORY_SENTINEL</div>', "CURRENT"),
+    ("html", '<p style="margin:0 0 0 40px">HISTORY_SENTINEL</p>', "HISTORY_SENTINEL"),
+    ("html", '<p>CURRENT</p><span style="font-size:0px">HISTORY_SENTINEL</span>', "CURRENT"),
 ], ids=["salutation", "fields", "english-field", "paragraph", "styled-html", "quoted-history",
         "header-block", "english-header-block", "hidden", "indented", "zero-size"])
 def test_triage_boundary_ignores_ordinary_field_lines(journey, kind, content, body):
-    """G549：普通「词：」行与只改字体颜色的样式不再清空分拣正文；邮件头块与引用仍剥掉。"""
+    """G549：普通「词：」行与只改字体颜色的样式不再清空分拣正文；邮件头块、引用、隐藏与缩进仍截不出新写正文，
+    G554 起改用全文分拣并登记判否；全文不含隐藏文字。"""
     trial, _, requests, _ = journey(mixed((kind, content)), "否")
-    assert json.loads(json.loads(requests[0])["messages"][0]["content"])["body"] == body
-    assert b"HISTORY_SENTINEL" not in requests[0]
-    assert trial.store.row("SELECT verdict FROM registration")[0] == ("否" if body else "拿不准")
+    full = "HISTORY_SENTINEL" in content and "写道" not in content
+    assert triage_body(requests[0]) == body
+    assert (b"HISTORY_SENTINEL" in requests[0]) == ("HISTORY_SENTINEL" in body)
+    assert trial.store.row("SELECT verdict FROM registration")[0] == "否"
+    assert fulltext_no(trial) == ([registration(trial)] if full else [])
 
 
 @pytest.mark.parametrize("content", ["同意\n国家：示例国", "你好：\n同意", "同意\nCountry: X"])
@@ -837,12 +863,14 @@ def test_approval_reply_keeps_strict_field_boundary(content):
 
 
 def test_open_quote_boundary_spans_plain_siblings(journey):
+    """分隔线后的兄弟段仍截不进新写正文；截取为空，改用全文分拣，判否登记（G554）。"""
     trial, _, requests, _ = journey(mixed(("plain", "CURRENT\n-----Original Message-----"),
                                           ("plain", "HISTORY_SENTINEL")), "否")
-    assert b"HISTORY_SENTINEL" not in requests[0]
-    assert trial.store.row("SELECT verdict FROM registration")[0] == "拿不准"
+    assert b"HISTORY_SENTINEL" in requests[0]
+    assert trial.store.row("SELECT verdict FROM registration")[0] == "否"
+    assert fulltext_no(trial) == [registration(trial)]
     trial.poll()
-    assert len(requests) == 2
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize("extension", [True, False])
@@ -1207,9 +1235,14 @@ def test_prefixed_structure_withholds_history_at_http(journey, prefix, layout):
         leaves = ["CURRENT", "> previous\n" + marker, "HISTORY_SENTINEL"]
     else:
         leaves = ["CURRENT\n" + marker + "\nHISTORY_SENTINEL"]
-    _, _, requests, _ = journey(mixed(*[("plain", leaf) for leaf in leaves]), "否")
+    trial, _, requests, _ = journey(mixed(*[("plain", leaf) for leaf in leaves]), "否")
     request, = requests
-    assert request.count(b"HISTORY_SENTINEL") == 0
+    if layout == "siblings":
+        # 截取成功（第一段），边界之后的历史照旧不送（G554）。
+        assert triage_body(request) == "CURRENT" and fulltext_no(trial) == []
+    else:
+        # 截取为空，历史随全文进入分拣，判否登记（G554）。
+        assert b"HISTORY_SENTINEL" in request and fulltext_no(trial) == [registration(trial)]
 
 
 @pytest.mark.parametrize("change", ["seen", "missing", "validity", "absent-response"])
@@ -1313,11 +1346,18 @@ def test_invisible_sibling_at_http(journey, blank, layout):
         "html-readable": ("html", "<p>CURRENT</p>"),
     }[layout]
     trial, _, requests, _ = journey(mixed(("plain", blank), sibling), "否")
-    body = json.loads(json.loads(requests[0])["messages"][0]["content"])["body"]
-    assert body == ("CURRENT" if layout == "html-readable" else "")
+    body = triage_body(requests[0])
+    # 全文与解析同一取法（request_text）：纯文本段去空白后为空才取 HTML；
+    # 只剩不可见字符而非空白的纯文本段（如 \x01、零宽字符）全文也为空，照旧判拿不准。
+    full = layout == "quote" or (layout != "html-readable" and blank in {"\t", "\u00a0"})
+    if layout == "html-readable":
+        assert body == "CURRENT"
+    else:
+        assert ("CURRENT" in body) == full and (body == "") == (not full)
     trial.poll()
     assert trial.store.row("SELECT verdict FROM registration")[0] == ("否" if body else "拿不准")
     assert [json.loads(req)["model"] for req in requests[1:]] == ([] if body else ["claude-sonnet-5-5"])
+    assert fulltext_no(trial) == ([registration(trial)] if full else [])
 
 
 @pytest.mark.parametrize("damage", ["exists", "exists-extra", "search", "search-range", "uidnext", "tuple",
@@ -1395,11 +1435,72 @@ def test_readonly_response_parser_reports_mail_error(operation, row):
     ("html", "<p>CURRENT</p><!--\ufeff\u200b-->", "CURRENT"),
     ("html", "<p>CURRENT</p><blockquote>HISTORY</blockquote>\ufeff\u200b", "CURRENT"),
     ("plain", "\u200b" * 2000 + "CURRENT", ""),
-    ("plain", "\u200b\nOn a date wrote:\n> HISTORY", ""),
+    ("plain", "\u200b\nOn a date wrote:\n> HISTORY", "\u200b\nOn a date wrote:\n> HISTORY"),
 ], ids=["comment", "tail", "clipped", "before-quote"])
 def test_normalized_retained_range_at_http(journey, kind, content, body):
     trial, _, requests, _ = journey(mixed((kind, content)), "否")
-    assert json.loads(json.loads(requests[0])["messages"][0]["content"])["body"] == body
+    assert triage_body(requests[0]) == body
     trial.poll()
     assert trial.store.row("SELECT verdict FROM registration")[0] == ("否" if body else "拿不准")
     assert len(requests) == (1 if body else 2)
+    assert fulltext_no(trial) == ([registration(trial)] if "HISTORY" in body else [])
+
+
+FORWARD = ("请处理下面这份申请。\n\n------------------ 转发邮件信息 ------------------\n"
+           "发件人：示例 <a@example.invalid>\n发送日期：2026-12-01\n主题：申请\n示例国 新增政策 APPLICATION_SENTINEL")
+REPLY_CHAIN = "示例国 新增政策 APPLICATION_SENTINEL\n\nFrom: 示例 <a@example.invalid>\nHISTORY_SENTINEL"
+
+
+@pytest.mark.parametrize("content,rule", [(FORWARD, "U"), (REPLY_CHAIN, "S")], ids=["webmail-forward", "sender-line"])
+def test_forwarded_application_triaged_on_full_text(journey, caplog, content, rule):
+    """G554 回归：网页邮箱转发（三标点分隔线加邮件头）与单行发件人回复链，截取为空，改用全文，申请判「是」进入解析。"""
+    caplog.set_level(logging.INFO, logger="qianshu.mail.trial")
+    trial, _, requests, _ = journey(mixed(("plain", content)),
+                                    lambda f: "是" if "APPLICATION_SENTINEL" in f["body"] else "否")
+    assert "APPLICATION_SENTINEL" in triage_body(requests[0])
+    assert trial.store.row("SELECT verdict FROM registration")[0] == "是"
+    trial.poll()
+    assert [json.loads(req)["model"] for req in requests[1:]] == ["claude-sonnet-5-5"]
+    assert fulltext_no(trial) == []
+    line, = [r.getMessage() for r in caplog.records if r.getMessage().startswith("分拣取材")]
+    assert f"规则={rule}" in line and "截取后=0" in line and "改用全文=是" in line and "结论=是" in line
+    assert "SENTINEL" not in line and "示例" not in line
+
+
+def test_attribution_with_quotes_triages_new_text_only(journey, caplog):
+    """G554 回归：写道加引用照旧只送新写正文；判「否」不登记（不是全文分拣）。"""
+    caplog.set_level(logging.INFO, logger="qianshu.mail.trial")
+    content = "CURRENT\n\n在 2026-12-01 10:00，示例 <a@example.invalid> 写道：\n> HISTORY_SENTINEL"
+    trial, _, requests, _ = journey(mixed(("plain", content)), "否")
+    assert triage_body(requests[0]) == "CURRENT" and b"HISTORY_SENTINEL" not in requests[0]
+    assert trial.store.row("SELECT verdict FROM registration")[0] == "否"
+    assert fulltext_no(trial) == []
+    line, = [r.getMessage() for r in caplog.records if r.getMessage().startswith("分拣取材")]
+    assert "规则=A" in line and "截取后=7" in line and "改用全文=否" in line and "结论=否" in line
+
+
+@pytest.mark.parametrize("head", [
+    "<style>" + ".c{color:#000}" * 300 + "</style>", "<script>var STYLE_SENTINEL=1;</script>",
+    "<title>STYLE_SENTINEL</title>", '<div style="display:none">STYLE_SENTINEL</div>',
+    '<span hidden>STYLE_SENTINEL</span>', '<p style="mso-hide:all">STYLE_SENTINEL</p>'],
+    ids=["long-style", "script", "title", "display-none", "hidden-attr", "mso-hide"])
+def test_html_only_forward_full_text_skips_invisible_text(journey, head):
+    """G554 审核 P1：只有 HTML 正文的转发信，全文回退不送样式、脚本、标题和隐藏文字，申请不被挤出 2000 字。"""
+    html = (f"<html><head>{head}</head><body><p>请处理。</p><p>------------------ 转发邮件信息 ------------------</p>"
+            "<p>发件人：示例</p><p>主题：申请</p><p>示例国 新增政策 APPLICATION_SENTINEL</p></body></html>")
+    trial, _, requests, _ = journey(mixed(("html", html)),
+                                    lambda f: "是" if "APPLICATION_SENTINEL" in f["body"] else "否")
+    body = triage_body(requests[0])
+    assert "APPLICATION_SENTINEL" in body and "SENTINEL=" not in body
+    assert "STYLE_SENTINEL" not in body and "color:#000" not in body
+    assert trial.store.row("SELECT verdict FROM registration")[0] == "是"
+
+
+def test_unclosed_hidden_element_falls_back_to_uncertain(journey):
+    """隐藏元素未闭合时，全文回退不拿半截分拣，落「拿不准」照常进解析（G554 复审 P2）。"""
+    html = ("<p>请处理。</p><p>------------------ 转发邮件信息 ------------------</p>"
+            '<div style="display:none">x<p>示例国 新增政策 APPLICATION_SENTINEL</p>')
+    trial, _, requests, _ = journey(mixed(("html", html)), "否")
+    assert triage_body(requests[0]) == ""
+    assert trial.store.row("SELECT verdict FROM registration")[0] == "拿不准"
+    assert fulltext_no(trial) == []
