@@ -1,6 +1,7 @@
 """私有投递身份与分拣输入。只从确认的正文段提取分拣材料。"""
 
 import json
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -9,7 +10,7 @@ from qianshu.ai import anthropic
 from qianshu.config import ConfigError
 from qianshu.parse.model import DEFAULT_MODEL, configured_effort
 
-from .message import _ATTRIBUTION, _DIVIDER, _HEADER_FIELD, _HTMLText, _UNKNOWN_DIVIDER, sender
+from .message import _ATTRIBUTION, _DIVIDER, _HTMLText, _UNKNOWN_DIVIDER, sender
 
 
 def _structure_line(line: str) -> str:
@@ -60,14 +61,61 @@ class _StyledHTML(_HTMLText):
             super().handle_comment(text)
 
     def handle_starttag(self, tag, attrs):
-        if tag in {"link", "style"} or any(key == "style" for key, _ in attrs):
+        if tag in {"link", "style"} or any(key == "style" and not _plain_style(value) for key, value in attrs):
             self.uncertain = True
         super().handle_starttag(tag, attrs)
 
 
-def _opens_boundary(line):
-    return (_DIVIDER.fullmatch(line) or _ATTRIBUTION.fullmatch(line)
-            or _HEADER_FIELD.match(line) or _UNKNOWN_DIVIDER.match(line))
+# 只改字体、颜色、行距、对齐的行内样式按普通段落处理（G549）；能隐藏文字或画出引用竖线、缩进的样式仍按不确定处理。
+_PLAIN_STYLE = frozenset({
+    "font-family", "font-size", "font-weight", "font-style", "font-variant", "color", "background-color",
+    "line-height", "text-align", "text-decoration", "letter-spacing", "word-spacing", "word-break", "word-wrap", "overflow-wrap", "white-space", "vertical-align", "direction",
+})
+_ZERO_BOX = frozenset({"margin", "margin-top", "margin-bottom", "padding", "padding-top", "padding-bottom"})
+_ZERO = re.compile(r"(?:0(?:\.0*)?(?:px|pt|em|rem|%)?\s*)+(?:!important)?", re.IGNORECASE)
+_ZERO_SIZE = re.compile(r"[0.]+(?:px|pt|em|rem|%)?\s*(?:!important)?", re.IGNORECASE)
+
+
+def _plain_style(value):
+    for declaration in (value or "").split(";"):
+        if not declaration.strip():
+            continue
+        name, colon, setting = declaration.partition(":")
+        name, setting = name.strip().casefold(), setting.strip()
+        if not colon or not setting:
+            return False
+        if name in _ZERO_BOX:
+            if not _ZERO.fullmatch(setting):
+                return False
+        elif name not in _PLAIN_STYLE or any(word in setting.casefold() for word in ("(", "\\", "transparent")):
+            return False
+        elif name == "font-size" and _ZERO_SIZE.fullmatch(setting):
+            return False
+    return True
+
+
+# 转发、回复头的字段名（G549）。普通「词：」行（称呼、申请字段）不是边界：
+# 单独一行发件人字段，或连续两行邮件头字段，才算引用边界。
+_SENDER_FIELD = re.compile(r"(?:from|发件人|寄件者)\s*[:：]", re.IGNORECASE)
+_HEADER_NAME = re.compile(
+    r"(?:from|sent|date|to|cc|subject|reply-to|发件人|寄件者|发送时间|发送日期|收件人|抄送|主题)\s*[:：]",
+    re.IGNORECASE)
+
+
+def _header_block(structure, index):
+    line = structure[index]
+    if _SENDER_FIELD.match(line):
+        return True
+    if not _HEADER_NAME.match(line):
+        return False
+    following = next((item for item in structure[index + 1:] if item), "")
+    return bool(_HEADER_NAME.match(following))
+
+
+def _opens_boundary(structure, index):
+    line = structure[index]
+    return bool(_DIVIDER.fullmatch(line) or _ATTRIBUTION.fullmatch(line)
+                or _UNKNOWN_DIVIDER.match(line) or _header_block(structure, index))
 
 
 def _triage_reply(kind, content):
@@ -78,7 +126,8 @@ def _triage_reply(kind, content):
         parser.close()
         tail_has_body = has_body("".join(parser.tail))
         if parser.uncertain or parser.excluded or tail_has_body:
-            open_boundary = any(_opens_boundary(_structure_line(line)) for line in parser.get_text().splitlines())
+            text = [_structure_line(line) for line in parser.get_text().splitlines()]
+            open_boundary = any(_opens_boundary(text, index) for index in range(len(text)))
             return "", bool(open_boundary or parser.excluded or tail_has_body)
         content = parser.get_text()
         structured_quote = parser.structured_quote
@@ -95,7 +144,7 @@ def _triage_reply(kind, content):
 
     for index, stripped in enumerate(structure):
         if _is_quote_line(stripped):
-            return "", any(_opens_boundary(line) for line in structure[index + 1:])
+            return "", any(_opens_boundary(structure, later) for later in range(index + 1, len(structure)))
         if _DIVIDER.fullmatch(stripped) or _ATTRIBUTION.fullmatch(stripped):
             offset = index + 1
             while offset < len(structure) and (not structure[offset] or _DIVIDER.fullmatch(structure[offset])):
@@ -104,7 +153,7 @@ def _triage_reply(kind, content):
             if (quoted or structured_quote) and all(_is_quote_line(item) for item in quoted):
                 return retained(index), True
             return "", True
-        if _HEADER_FIELD.match(stripped) or _UNKNOWN_DIVIDER.match(stripped):
+        if _UNKNOWN_DIVIDER.match(stripped) or _header_block(structure, index):
             return "", True
     return retained(len(structure)), False
 
