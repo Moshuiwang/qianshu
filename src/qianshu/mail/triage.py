@@ -216,6 +216,9 @@ def visible_text(parts):
                 parser = _VisibleHTML()
                 parser.feed(content)
                 parser.close()
+                if parser.skipping:
+                    # 隐藏元素到结尾仍未闭合，看不出后面的文字是否可见：整封不回退，落「拿不准」。
+                    return ""
                 content = parser.get_text()
             texts.append(content)
         body = "\n".join(texts)

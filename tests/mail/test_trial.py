@@ -48,7 +48,9 @@ def test_triage_http_contains_only_authored_fields(monkeypatch):
     result = classify({"ANTHROPIC_API_KEY": "synthetic"}, item, lambda req: None)
     assert result[0] == "拿不准"
     assert len(seen) == 1 and seen[0]["max_tokens"] == 8 and "tools" not in seen[0]
-    assert "SENTINEL" not in json.dumps(seen)
+    # 截不出新写正文，改用可见正文全文（G554）；附件始终不进分拣。
+    assert item.trace.full_text and item.trace.extracted == 0
+    assert "ATTACHMENT_SENTINEL" not in json.dumps(seen) and "HISTORY_SENTINEL" in json.dumps(seen)
     assert set(json.loads(seen[0]["messages"][0]["content"])) == {"display_name", "domain", "subject", "body"}
 
 

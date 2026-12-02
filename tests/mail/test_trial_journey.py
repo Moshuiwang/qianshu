@@ -1494,3 +1494,13 @@ def test_html_only_forward_full_text_skips_invisible_text(journey, head):
     assert "APPLICATION_SENTINEL" in body and "SENTINEL=" not in body
     assert "STYLE_SENTINEL" not in body and "color:#000" not in body
     assert trial.store.row("SELECT verdict FROM registration")[0] == "是"
+
+
+def test_unclosed_hidden_element_falls_back_to_uncertain(journey):
+    """隐藏元素未闭合时，全文回退不拿半截分拣，落「拿不准」照常进解析（G554 复审 P2）。"""
+    html = ("<p>请处理。</p><p>------------------ 转发邮件信息 ------------------</p>"
+            '<div style="display:none">x<p>示例国 新增政策 APPLICATION_SENTINEL</p>')
+    trial, _, requests, _ = journey(mixed(("html", html)), "否")
+    assert triage_body(requests[0]) == ""
+    assert trial.store.row("SELECT verdict FROM registration")[0] == "拿不准"
+    assert fulltext_no(trial) == []
