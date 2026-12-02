@@ -794,7 +794,7 @@ def test_empty_sibling_never_clears_triage_body(journey, leaves):
 
 
 @pytest.mark.parametrize("leaves,body,sonnet", [
-    ([("plain", "> HISTORY")], "", 1), ([("html", '<div style="color:red">unknown</div>')], "", 1),
+    ([("plain", "> HISTORY")], "", 1), ([("html", '<div style="border-left:2px solid">unknown</div>')], "", 1),
     ([("plain", "")], "", 0), ([("plain", "> HISTORY"), ("plain", "CURRENT")], "CURRENT", 0)])
 def test_empty_or_uncertain_triage_cannot_record_no(journey, leaves, body, sonnet):
     trial, _, requests, cards = journey(mixed(*leaves), "否")
@@ -805,6 +805,35 @@ def test_empty_or_uncertain_triage_cannot_record_no(journey, leaves, body, sonne
     assert len(requests) == 1 + sonnet and bool(day) == bool(sonnet)
     if not body:
         assert any(card for card, _ in cards)
+
+
+@pytest.mark.parametrize("kind,content,body", [
+    ("plain", "你好：\nCURRENT", "你好：\nCURRENT"),
+    ("plain", "CURRENT\n国家：示例国\n生效日期：12 月 5 日", "CURRENT\n国家：示例国\n生效日期：12 月 5 日"),
+    ("plain", "Hi,\nCURRENT\nCountry: X", "Hi,\nCURRENT\nCountry: X"),
+    ("plain", "CURRENT 一段普通申请。", "CURRENT 一段普通申请。"),
+    ("html", '<div style="line-height:1.7;color:#000000;font-size:14px;font-family:Arial">CURRENT</div>', "CURRENT"),
+    ("plain", "CURRENT\n\n在 2026-12-01 10:00，示例 <a@example.com> 写道：\n> HISTORY_SENTINEL", "CURRENT"),
+    ("plain", "CURRENT\n发件人：示例\n发送时间：2026-12-01\nHISTORY_SENTINEL", ""),
+    ("plain", "CURRENT\nDate: x\nSubject: y\nHISTORY_SENTINEL", ""),
+    ("html", '<p>CURRENT</p><div style="display:none">HISTORY_SENTINEL</div>', ""),
+    ("html", '<p style="margin:0 0 0 40px">HISTORY_SENTINEL</p>', ""),
+    ("html", '<p>CURRENT</p><span style="font-size:0px">HISTORY_SENTINEL</span>', ""),
+], ids=["salutation", "fields", "english-field", "paragraph", "styled-html", "quoted-history",
+        "header-block", "english-header-block", "hidden", "indented", "zero-size"])
+def test_triage_boundary_ignores_ordinary_field_lines(journey, kind, content, body):
+    """G549：普通「词：」行与只改字体颜色的样式不再清空分拣正文；邮件头块与引用仍剥掉。"""
+    trial, _, requests, _ = journey(mixed((kind, content)), "否")
+    assert json.loads(json.loads(requests[0])["messages"][0]["content"])["body"] == body
+    assert b"HISTORY_SENTINEL" not in requests[0]
+    assert trial.store.row("SELECT verdict FROM registration")[0] == ("否" if body else "拿不准")
+
+
+@pytest.mark.parametrize("content", ["同意\n国家：示例国", "你好：\n同意", "同意\nCountry: X"])
+def test_approval_reply_keeps_strict_field_boundary(content):
+    """G549 只放宽分拣；邮件审批回复（D16）遇到「词：」行仍无法确定边界，判不确定。"""
+    from qianshu.mail.message import authored_reply
+    assert authored_reply("text/plain", content) is None
 
 
 def test_open_quote_boundary_spans_plain_siblings(journey):
@@ -1279,7 +1308,7 @@ def test_archive_binding_blocks_changed_id_redelivery(tmp_path, monkeypatch, var
 def test_invisible_sibling_at_http(journey, blank, layout):
     sibling = {
         "quote": ("plain", "CURRENT\nOn a date wrote:\nHISTORY"),
-        "plain": ("html", '<div style="color:red">CURRENT</div>'),
+        "plain": ("html", '<div style="border-left:2px solid">CURRENT</div>'),
         "html-quote": ("html", "<p>CURRENT</p><p>From: previous</p>"),
         "html-readable": ("html", "<p>CURRENT</p>"),
     }[layout]
