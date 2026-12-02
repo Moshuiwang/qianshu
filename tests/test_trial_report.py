@@ -2,6 +2,7 @@ import json
 import re
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -1267,3 +1268,14 @@ def test_no_change_requires_verified_write(scoped, production_ledger, short):
         assert public["明道云写错"] == 0
         assert public["无需修改已核"] == public["无需修改"] == 1
         assert public["卡片核对未知"] == 0
+
+
+def test_fulltext_no_counted_publicly_ids_only_private(dataset):
+    """G554 回归：全文分拣判否逐条登记；日报公开只出条数，登记号只进私有输出，窗口外不计。"""
+    path, config, api = dataset
+    public, private = tr.report(path, config, api, START, END)
+    assert public["全文分拣判否"] == 0 and private["全文分拣判否登记号"] == []
+    with closing(sqlite3.connect(path / "trial-050.sqlite3")) as db, db:
+        db.executemany("INSERT INTO fulltext_no VALUES(?,?,?)", [(2, "s", AT), (3, "s", END.isoformat())])
+    public, private = tr.report(path, config, api, START, END)
+    assert public["全文分拣判否"] == 1 and private["全文分拣判否登记号"] == ["2"]

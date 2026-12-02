@@ -22,9 +22,9 @@ from qianshu.feishu.trial_listener import MessageNotSent, approval_setup
 from . import _fingerprint
 from .imap import MailError, trial_connect
 from .segmented import read_segmented
-from .triage import MailItem, classify, input_limit, trial_model
+from .triage import MailItem, TriageTrace, classify, input_limit, trial_model
 from .trial_diagnostics import CLOSE_FAILED, CLOSE_TIMEOUT, fault_writer, listener_logs
-from .trial_state import BODY_NOTICE, RECOVERY_REASONS, FolderHold, FormatHold, Hold, Store
+from .trial_state import BODY_NOTICE, RECOVERY_REASONS, FolderHold, FormatHold, Hold, Store, now
 
 _LOG = logging.getLogger(__name__)
 _MAIL_CLOSE_TIMEOUT = 2
@@ -308,12 +308,19 @@ class Trial:
             return
         if not item.fields["body"]:
             verdict, reason = "拿不准", "分拣正文为空"
+        trace = item.trace or TriageTrace()
+        # 每封一行取材诊断（G554）：只记长度、规则编号与是否改用全文，不记内容。
+        _LOG.info("分拣取材 登记=%s 截取前=%d 截取后=%d 全文=%d 规则=%s 改用全文=%s 分拣正文=%d 结论=%s",
+                  reg, trace.source, trace.extracted, trace.fallback, trace.rule or "-",
+                  "是" if trace.full_text else "否", len(item.fields["body"]), verdict)
         self.store.settle(attempt, inputs, outputs)
         with self.store.write() as db:
             changed = db.execute("UPDATE registration SET verdict=?,failure=?,status=? WHERE id=? AND status='classifying'",
                        (verdict, reason, "classifying" if verdict == "否" else "parse", reg))
             if not changed.rowcount:
                 return
+            if verdict == "否" and trace.full_text:
+                db.execute("INSERT OR IGNORE INTO fulltext_no VALUES(?,?,?)", (reg, self.scope, now()))
             if verdict == "否":
                 self.store.finish(reg, "no")
             elif not self.enabled(True):
