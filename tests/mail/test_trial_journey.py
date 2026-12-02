@@ -998,7 +998,7 @@ def test_v1_no_rebuild_requires_v2_candidate_coverage(tmp_path, variant):
     assert not store.row("SELECT 1 FROM charge") and not any(card for card, _ in cards)
 
 
-@pytest.mark.parametrize("damage", ["uid", "section", "length", "octets", "structure-literal"])
+@pytest.mark.parametrize("damage", ["uid", "section", "length", "structure-literal"])
 def test_invalid_section_evidence_freezes(journey, monkeypatch, damage):
     original = Inbox.uid
 
@@ -1021,6 +1021,51 @@ def test_invalid_section_evidence_freezes(journey, monkeypatch, damage):
         parts.tree[6] = b"9999"
     trial, _, requests, cards = journey(parts, "是")
     assert trial.box()["state"] == "frozen" and not requests and not any(card for card, _ in cards)
+
+
+def server_alternative(skew):
+    """163 企业邮实测形状（G544）：alternative = text/plain base64 + text/html quoted-printable，声明长度与实际不符。"""
+    msg = synthetic(2, "")
+    msg.clear_content()
+    msg.make_alternative()
+    plain, html = EmailMessage(), EmailMessage()
+    plain.set_content("CURRENT application body", subtype="plain", cte="base64")
+    html.set_content("<p>CURRENT application body</p>" + "=" * 80, subtype="html", cte="quoted-printable")
+    msg.attach(plain)
+    msg.attach(html)
+    parts = Segments(msg.as_bytes())
+    for leaf in parts.tree[:2]:
+        leaf[6] = str(int(leaf[6]) + skew).encode()
+    return parts
+
+
+def test_declared_octets_mismatch_registers_without_freeze(journey):
+    parts = server_alternative(37)
+    trial, inbox, requests, _ = journey(parts, "是")
+    assert trial.box()["state"] == "active"
+    assert tuple(trial.store.row("SELECT verdict,status FROM registration")) == ("是", "parse")
+    assert tuple(trial.store.row("SELECT registration,sections FROM segment_mismatch")) == (1, 2)
+    assert len(requests) == 1 and b"CURRENT application body" in requests[0]
+    # 指纹以实际取回的字节为准：同一封信重复读取得到同一指纹。
+    from qianshu.mail.segmented import read_segmented
+    first, _ = read_segmented(inbox, 2, False)
+    second, _ = read_segmented(inbox, 2, False)
+    assert first.digest == second.digest == trial.store.row("SELECT digest FROM registration")[0]
+    assert first.length_mismatch == 2
+
+
+def test_declared_octets_match_records_nothing(journey):
+    trial, _, _, _ = journey(server_alternative(0), "是")
+    assert trial.box()["state"] == "active"
+    assert trial.store.row("SELECT count(*) FROM segment_mismatch")[0] == 0
+
+
+def test_empty_section_with_declared_octets_still_freezes(journey):
+    parts = server_alternative(0)
+    parts.sections["1"] = b""
+    trial, _, requests, cards = journey(parts, "是")
+    assert trial.box()["state"] == "frozen" and not requests and not any(card for card, _ in cards)
+    assert trial.store.row("SELECT count(*) FROM segment_mismatch")[0] == 0
 
 
 @pytest.mark.parametrize("ids,structure", [

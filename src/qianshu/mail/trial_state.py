@@ -91,6 +91,11 @@ _RECOVERY_SCHEMA = """CREATE TABLE IF NOT EXISTS recovery_window(
  scope TEXT PRIMARY KEY, validity INTEGER, first INTEGER, high INTEGER)"""
 
 
+# 段长度与声明不符的登记（G544）。独立表、不改格式版本：旧版打开时忽略。
+_MISMATCH_SCHEMA = """CREATE TABLE IF NOT EXISTS segment_mismatch(
+ registration INTEGER PRIMARY KEY, scope TEXT NOT NULL, sections INTEGER NOT NULL, at TEXT NOT NULL)"""
+
+
 _REQUEST_SCHEMA = """CREATE TABLE IF NOT EXISTS recovery_request(
  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, generation INTEGER NOT NULL, validity INTEGER NOT NULL,
  cursor INTEGER NOT NULL, freeze_id INTEGER NOT NULL, retry_of INTEGER NOT NULL DEFAULT 0,
@@ -185,6 +190,7 @@ class Store:
                     else:
                         self._ledger_valid()
                     db.execute(_RECOVERY_SCHEMA)
+                    db.execute(_MISMATCH_SCHEMA)
                     db.execute(_REQUEST_SCHEMA)
             except BaseException:
                 if before_failed_close is not None:
@@ -405,6 +411,9 @@ class Store:
                                   reason, now(), len(item.fields["display_name"]), len(item.fields["subject"]))).lastrowid
                 if reason:
                     self.notice(f"{reason}:{reg}", scope, reg, reason, 1 + len(same) + len(related))
+            if item.length_mismatch:
+                db.execute("INSERT OR IGNORE INTO segment_mismatch VALUES(?,?,?,?)",
+                           (reg, scope, item.length_mismatch, now()))
             db.execute("""UPDATE location SET registration=?,initial_seen=?,status='registered'
                 WHERE scope=? AND generation=? AND uid=?""", (reg, seen, scope, generation, uid))
             self._advance(scope, generation)
@@ -680,6 +689,12 @@ class Store:
             return []
         db.row_factory = sqlite3.Row
         return [dict(row) for row in db.execute("SELECT * FROM recovery_request ORDER BY id")]
+
+    @staticmethod
+    def mismatch_count(db):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='segment_mismatch'").fetchone():
+            return 0
+        return db.execute("SELECT count(*) FROM segment_mismatch").fetchone()[0]
 
     def request_confirmation(self, scope, generation, validity, cursor, retry_of=0):
         with self.write() as db:

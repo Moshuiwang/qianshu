@@ -993,6 +993,7 @@ def main(argv: list[str] | None = None) -> int:
                         confirmations = Store.confirmation_list(args.state, db)
                         rows.extend(confirmations)
                         counts.append(f"确认请求数 {len(confirmations)}")
+                        counts.append(f"段长度不符登记数 {Store.mismatch_count(db)}")
                     if "trial_card" in tables:
                         from .feishu.trial_approval import recovery
                         approvals = recovery(db)

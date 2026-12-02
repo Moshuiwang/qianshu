@@ -47,6 +47,7 @@ class MailItem:
     attachments: int | None
     fields: dict = field(repr=False)
     shape: BodyShape = BodyShape()
+    length_mismatch: int = 0  # 段长度与 BODYSTRUCTURE 声明不符的段数（G544）
 
     @property
     def body_missed(self):

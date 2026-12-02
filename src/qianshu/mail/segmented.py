@@ -28,6 +28,7 @@ class _Read:
         self.mime = {}
         self.payloads = {}
         self.selected = []
+        self.mismatched = 0
 
     def fetch(self, section):
         raw = self.mailbox.checked_section(self.uid, section)
@@ -213,7 +214,11 @@ def read_segmented(mailbox, uid, seen):
             if section not in read.payloads:
                 read.payload(section)
             if not multi and str(octets) != read.payloads[section][0]:
-                raise MailError("邮件段长度与结构不符。")
+                # 部分服务器（163 企业邮实测，G544）声明的段长度与实际取回不符。读信不在写入主链上：
+                # 以实际取回的字节为准计指纹与正文，只登记计数；取回为空仍按不可核实处理。
+                if read.payloads[section][0] == "0":
+                    raise MailError("邮件段长度与结构不符。")
+                read.mismatched += 1
             if section in chosen:
                 kind, value = chosen[section]
                 nonempty = has_body(_plain_text(kind, value))
@@ -255,7 +260,7 @@ def read_segmented(mailbox, uid, seen):
         key = message_id(outer)
         shape = BodyShape(len(groups), sources, supported and alternatives <= 1)
         item = MailItem(_fingerprint(key) if key else None, "2:" + digest.hexdigest(),
-                        candidate, attachments, fields, shape)
+                        candidate, attachments, fields, shape, length_mismatch=read.mismatched)
         complete = True
         return item, text
     except (AttributeError, IndexError, LookupError, MessageError, ValueError, TypeError, RecursionError, AssertionError):
