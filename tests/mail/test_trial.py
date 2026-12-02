@@ -422,6 +422,8 @@ def _block(kind, text=None):
     ("end_turn", [_block("text", "不是")], None), ("end_turn", [_block("text", "是否")], None),
     ("end_turn", [_block("text", "是的")], None), ("end_turn", [_block("text", "否认")], None),
     ("end_turn", [_block("text", "可能是")], None), ("end_turn", [_block("text", "OK")], None),
+    ("end_turn", [_block("text", "\n\n是")], "是"), ("max_tokens", [_block("text", "\n是")], None),
+    ("end_turn", [_block("text", "否？")], None), ("end_turn", [_block("text", "是?")], None),
     ("end_turn", [_block("text", "")], None), ("end_turn", [_block("text", "是"), _block("text", "否")], None),
     ("refusal", [_block("text", "是")], None), ("tool_use", [_block("text", "是")], None),
 ])
