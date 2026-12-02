@@ -839,18 +839,18 @@ def test_empty_triage_uses_full_text_and_registers_no(journey, leaves, body, son
     ("plain", "CURRENT\n发件人：示例\n发送时间：2026-12-01\nHISTORY_SENTINEL",
      "CURRENT\n发件人：示例\n发送时间：2026-12-01\nHISTORY_SENTINEL"),
     ("plain", "CURRENT\nDate: x\nSubject: y\nHISTORY_SENTINEL", "CURRENT\nDate: x\nSubject: y\nHISTORY_SENTINEL"),
-    ("html", '<p>CURRENT</p><div style="display:none">HISTORY_SENTINEL</div>', "CURRENT\n\nHISTORY_SENTINEL"),
+    ("html", '<p>CURRENT</p><div style="display:none">HISTORY_SENTINEL</div>', "CURRENT"),
     ("html", '<p style="margin:0 0 0 40px">HISTORY_SENTINEL</p>', "HISTORY_SENTINEL"),
-    ("html", '<p>CURRENT</p><span style="font-size:0px">HISTORY_SENTINEL</span>', "CURRENT\nHISTORY_SENTINEL"),
+    ("html", '<p>CURRENT</p><span style="font-size:0px">HISTORY_SENTINEL</span>', "CURRENT"),
 ], ids=["salutation", "fields", "english-field", "paragraph", "styled-html", "quoted-history",
         "header-block", "english-header-block", "hidden", "indented", "zero-size"])
 def test_triage_boundary_ignores_ordinary_field_lines(journey, kind, content, body):
     """G549：普通「词：」行与只改字体颜色的样式不再清空分拣正文；邮件头块、引用、隐藏与缩进仍截不出新写正文，
-    G554 起改用全文分拣并登记判否。"""
+    G554 起改用全文分拣并登记判否；全文不含隐藏文字。"""
     trial, _, requests, _ = journey(mixed((kind, content)), "否")
-    full = "HISTORY_SENTINEL" in body
+    full = "HISTORY_SENTINEL" in content and "写道" not in content
     assert triage_body(requests[0]) == body
-    assert (b"HISTORY_SENTINEL" in requests[0]) == full
+    assert (b"HISTORY_SENTINEL" in requests[0]) == ("HISTORY_SENTINEL" in body)
     assert trial.store.row("SELECT verdict FROM registration")[0] == "否"
     assert fulltext_no(trial) == ([registration(trial)] if full else [])
 
@@ -1477,3 +1477,20 @@ def test_attribution_with_quotes_triages_new_text_only(journey, caplog):
     assert fulltext_no(trial) == []
     line, = [r.getMessage() for r in caplog.records if r.getMessage().startswith("分拣取材")]
     assert "规则=A" in line and "截取后=7" in line and "改用全文=否" in line and "结论=否" in line
+
+
+@pytest.mark.parametrize("head", [
+    "<style>" + ".c{color:#000}" * 300 + "</style>", "<script>var STYLE_SENTINEL=1;</script>",
+    "<title>STYLE_SENTINEL</title>", '<div style="display:none">STYLE_SENTINEL</div>',
+    '<span hidden>STYLE_SENTINEL</span>', '<p style="mso-hide:all">STYLE_SENTINEL</p>'],
+    ids=["long-style", "script", "title", "display-none", "hidden-attr", "mso-hide"])
+def test_html_only_forward_full_text_skips_invisible_text(journey, head):
+    """G554 审核 P1：只有 HTML 正文的转发信，全文回退不送样式、脚本、标题和隐藏文字，申请不被挤出 2000 字。"""
+    html = (f"<html><head>{head}</head><body><p>请处理。</p><p>------------------ 转发邮件信息 ------------------</p>"
+            "<p>发件人：示例</p><p>主题：申请</p><p>示例国 新增政策 APPLICATION_SENTINEL</p></body></html>")
+    trial, _, requests, _ = journey(mixed(("html", html)),
+                                    lambda f: "是" if "APPLICATION_SENTINEL" in f["body"] else "否")
+    body = triage_body(requests[0])
+    assert "APPLICATION_SENTINEL" in body and "SENTINEL=" not in body
+    assert "STYLE_SENTINEL" not in body and "color:#000" not in body
+    assert trial.store.row("SELECT verdict FROM registration")[0] == "是"

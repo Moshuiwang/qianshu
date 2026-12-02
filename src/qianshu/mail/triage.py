@@ -162,6 +162,68 @@ def _triage_reply(kind, content):
     return retained(len(structure)), False, ""
 
 
+# 全文回退只取看得见的文字（G554 审核 P1）：样式、脚本、标题和隐藏元素不算正文，免得挤掉申请本身。
+_INVISIBLE_TAGS = frozenset({"style", "script", "title", "template", "noscript"})
+
+
+def _hides(style):
+    for declaration in (style or "").split(";"):
+        name, _, setting = declaration.partition(":")
+        name, setting = name.strip().casefold(), setting.strip().casefold()
+        if ((name == "display" and setting.startswith("none"))
+                or (name == "visibility" and setting.startswith(("hidden", "collapse")))
+                or (name == "mso-hide" and setting.startswith("all"))
+                or (name == "font-size" and _ZERO_SIZE.fullmatch(setting))
+                or (name == "opacity" and _ZERO_SIZE.fullmatch(setting))):
+            return True
+    return False
+
+
+class _VisibleHTML(_HTMLText):
+    def __init__(self):
+        super().__init__()
+        self.skipping = []
+
+    def handle_starttag(self, tag, attrs):
+        if self.skipping or tag in _INVISIBLE_TAGS or any(
+                key == "hidden" or (key == "style" and _hides(value)) for key, value in attrs):
+            if tag not in self._VOID_TAGS:
+                self.skipping.append(tag)
+            return
+        super().handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if self.skipping:
+            if tag in self.skipping:
+                while self.skipping.pop() != tag:
+                    pass
+            return
+        super().handle_endtag(tag)
+
+    def handle_data(self, text):
+        if not self.skipping:
+            super().handle_data(text)
+
+
+def visible_text(parts):
+    """全文回退的取材：与解析同样先纯文本、后 HTML，HTML 只取看得见的文字。"""
+    for preferred in ("text/plain", "text/html"):
+        texts = []
+        for kind, content in parts:
+            if kind != preferred:
+                continue
+            if kind == "text/html":
+                parser = _VisibleHTML()
+                parser.feed(content)
+                parser.close()
+                content = parser.get_text()
+            texts.append(content)
+        body = "\n".join(texts)
+        if body.strip():
+            return body.strip()
+    return ""
+
+
 class TriageTrace(NamedTuple):
     """分拣取材的诊断事实（G554）：只有长度与规则编号，不含正文。"""
 
