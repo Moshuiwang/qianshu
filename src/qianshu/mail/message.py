@@ -283,8 +283,12 @@ def request_text(parts: tuple[tuple[str, str], ...]) -> str:
     return ""
 
 
-def authored_reply(kind: str, content: str) -> str | None:
-    """提取本次回复文字。无法确认引文边界时返回 None。"""
+def authored_reply(kind: str, content: str, *, require_separator: bool = False) -> str | None:
+    """提取本次回复文字。无法确认引文边界时返回 None。
+
+    require_separator=True 时（060 判同意用，审核 #10），全文没有识别到分隔线、引文头或结构化引文，
+    也返回 None。
+    """
     structured_quote = False
     if kind == "text/html":
         parser = _HTMLText(authored_only=True)
@@ -325,4 +329,6 @@ def authored_reply(kind: str, content: str) -> str | None:
         # 不靠字段名的语言或拼写推断一个疑似回复头的归属。
         if _HEADER_FIELD.match(stripped) or _UNKNOWN_DIVIDER.match(stripped):
             return None
+    if require_separator and not structured_quote:
+        return None
     return "\n".join(lines)

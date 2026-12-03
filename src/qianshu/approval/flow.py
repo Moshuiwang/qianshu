@@ -28,7 +28,7 @@ from .ports import (
     Mismatch, ReadFailing, ReadRecovered, ReportPort, ResultUnknown, StopWrite, TestDeleteResult, Unknown, name_key,
     reason_category,
 )
-from .redact import redact_quoted_headers
+from .redact import redact
 
 _LOG = logging.getLogger(__name__)
 READ_FAILURE_NOTICE = timedelta(hours=1)
@@ -39,6 +39,9 @@ NOT_UNIQUE = "申请邮件不唯一，交人工"
 ORPHAN = "申请已占用但未完成：需人工核对"
 PARTIAL = "重启前本批未处理完，未发出的条目需人工核对"
 NO_SEPARATION = "新写部分与原文之间没有分隔，切不准，交人工"
+REDACT_UNCERTAIN = "遮盖边界不确定，交人工"
+TERMINAL = {"unknown", "failed", "match", "mismatch", "pending_guardian",
+            "delete_deleted", "delete_failed", "delete_unknown"}
 PENDING_GUARDIAN = "pending_guardian"  # 测试单回读不一致：保留不删，待守望者核对
 
 
@@ -145,10 +148,14 @@ class Engine:
                 self.ledger.update_send(row["id"], "delete_unknown", self.now(), detail="重启前删除结果未知")
                 self.report(TestDeleteResult(row["name"], row["record_id"], "unknown", "重启前删除结果未知，不重发"))
         for app in self.ledger.unfinished_applications():
-            has_sends = any(r["application_id"] == app["application_id"] and r["scope"] == app["scope"]
-                            for r in self.ledger.sends())
-            self.report(NotBuilt(app["reply_id"], app["application_id"],
-                                 ((WHOLE, PARTIAL if has_sends else ORPHAN),), app["authored"]))
+            sends = [r for r in self.ledger.sends()
+                     if r["application_id"] == app["application_id"] and r["scope"] == app["scope"]]
+            complete = (app["planned"] is not None and len(sends) >= app["planned"]
+                        and all(r["status"] in TERMINAL for r in sends))
+            # 本批条目已全部收尾（建成回读一致或已正常报告）时不再追加提示（审核 #13）。
+            if not complete:
+                self.report(NotBuilt(app["reply_id"], app["application_id"],
+                                     ((WHOLE, PARTIAL if sends else ORPHAN),), app["authored"]))
             self.ledger.finish_application(app["scope"], app["application_id"])
 
     # ---------- 测试 / 正式：挑回复 ----------
@@ -196,7 +203,8 @@ class Engine:
         verdict = judge_reply(reader.body_parts("sent", validity["sent"], row.uid))
         if not verdict.approved:
             if explicit or verdict.mentions_agree:
-                self.report(NotApproved(reply, verdict.reason, verdict.authored))
+                # 只带固定原因，不带回复正文（审核 #9）。
+                self.report(NotApproved(reply, verdict.reason))
             self.ledger.mark_reply(scope, reply, "not_approved", self.now())
             return
         authored = verdict.authored or ""
@@ -232,10 +240,13 @@ class Engine:
         if not raw.strip():
             return stop("申请邮件没有可读正文", "no_body", app_id)
         if contains_original(verdict.authored_parts, raw):
-            self.report(NotApproved(reply, NO_SEPARATION, authored))
+            self.report(NotApproved(reply, NO_SEPARATION))
             self.ledger.mark_reply(scope, reply, "no_separation", self.now())
             return
-        text = redact_quoted_headers(raw)
+        redacted = redact(raw)
+        if redacted.uncertain:
+            return stop(REDACT_UNCERTAIN, "redact_uncertain", app_id)
+        text = redacted.text
         # 之后不再读邮箱：占用申请、计数解析在同一事务里先落盘。
         self.ledger.claim_application(scope, app_id, reply, self.now(), authored)
         today = self.now().date()  # 测试 / 正式档以真实当天为基准（G622）
@@ -270,7 +281,7 @@ class Engine:
 
     def eligible(self, plan: Plan, parsed: Parsed) -> tuple[list[PlanItem], list[tuple[str, str]]]:
         names = Counter(name_key(item.name) for item in plan.items)
-        originals = {start for start, _ in parsed.original_dates if start}
+        originals = parsed.original_dates
         ok, reasons = [], []
         for item in plan.items:
             if not item.buildable:
@@ -285,8 +296,12 @@ class Engine:
                 reason = "测试单名称缺「【测试】」前缀"
             elif self.mode is Mode.TEST and item.shift_days is None:
                 reason = "测试单日期未平移到今天起算"
-            elif self.mode is Mode.TEST and originals and item.original_start not in originals:
-                reason = "测试单平移基准不是申请的原始日期"
+            elif self.mode is Mode.TEST and not (
+                item.draft_index is not None and 0 <= item.draft_index < len(originals)
+                and (item.original_start, item.original_end) == tuple(originals[item.draft_index])
+            ):
+                # 原始起止日期逐条绑定：本条的平移基准须等于本条草稿的原始日期（审核 #4）。
+                reason = "测试单平移基准不是本条的原始日期"
             elif self.mode is Mode.LIVE and item.shift_days is not None:
                 reason = "正式单不得平移日期"
             elif self.mode is Mode.LIVE and item.name.startswith(TEST_PREFIX):
@@ -373,6 +388,11 @@ class Engine:
             return
         item, rest = ok[0], ok[1:]
         reasons += [(other.name, "测试档每次至多建 1 张") for other in rest]
+        # 先报不建条目并登记本批计划条数，收尾时据此判断是否已全部完成（审核 #13）。
+        if reasons:
+            self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
+            reasons = []
+        self.ledger.set_planned("test", batch.application_id, 1)
         # 测试批与正式批同一条路：先建【测试】存档，任务审批链接填它；失败或未知整批不建（G610）。
         published = self._publish(batch, True)
         if not isinstance(published, Link):
@@ -404,6 +424,10 @@ class Engine:
         if ok and self.ledger.stop_active() is not None:
             reasons += [(item.name, "停写位生效") for item in ok]
             ok = []
+        if reasons:
+            self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
+            reasons = []
+        self.ledger.set_planned("live", batch.application_id, len(ok))
         if ok:
             published = self._publish(batch, False)
             if not isinstance(published, Link):

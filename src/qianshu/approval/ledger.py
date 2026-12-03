@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS reply_done (
     PRIMARY KEY (scope, reply_id));
 CREATE TABLE IF NOT EXISTS application (
     scope TEXT NOT NULL, application_id TEXT NOT NULL, reply_id TEXT NOT NULL, at TEXT NOT NULL,
-    authored TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0,
+    authored TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0, planned INTEGER,
     PRIMARY KEY (scope, application_id));
 CREATE TABLE IF NOT EXISTS send (
     id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, application_id TEXT NOT NULL,
@@ -80,6 +80,13 @@ def _parse(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
 
+SCHEMA_VERSION = 3  # 060 未部署过，表结构变了就升版本、换新路径，不做迁移（审核 #1）
+
+
+class LedgerVersionError(RuntimeError):
+    """台账版本不符：拒绝启动，绝不在旧表上运行。"""
+
+
 def _open(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY | os.O_NONBLOCK, 0o600)
@@ -90,9 +97,21 @@ def _open(path: Path) -> sqlite3.Connection:
     finally:
         os.close(fd)
     connection = sqlite3.connect(path, timeout=10, isolation_level=None)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.executescript(_SCHEMA)
+    try:
+        connection.row_factory = sqlite3.Row
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        tables = connection.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
+        if tables == 0 and version == 0:
+            # 全新空库：先写版本号再建表（建表幂等，中途中断下次照常补齐）。
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            version = SCHEMA_VERSION
+        if version != SCHEMA_VERSION:
+            raise LedgerVersionError("台账版本不符，请换新路径")
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.executescript(_SCHEMA)
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -178,6 +197,11 @@ class Ledger:
     def finish_application(self, scope: str, application_id: str) -> None:
         with self.tx() as db:
             db.execute("UPDATE application SET finished=1 WHERE scope=? AND application_id=?", (scope, application_id))
+
+    def set_planned(self, scope: str, application_id: str, planned: int) -> None:
+        with self.tx() as db:
+            db.execute("UPDATE application SET planned=? WHERE scope=? AND application_id=?",
+                       (planned, scope, application_id))
 
     def unfinished_applications(self) -> list[sqlite3.Row]:
         return list(self.db.execute("SELECT * FROM application WHERE finished=0 ORDER BY at"))
@@ -294,7 +318,7 @@ class Ledger:
         """计入回放上限的申请数：读不出、带附件、切不准等未调用解析的不计。"""
         return self.db.execute(
             "SELECT COUNT(*) FROM replay_app WHERE status NOT IN "
-            "('unreadable', 'attachments', 'no_separation', 'no_body', 'no_reply_time')").fetchone()[0]
+            "('unreadable', 'attachments', 'no_separation', 'redact_uncertain', 'no_body', 'no_reply_time')").fetchone()[0]
 
     def finish_replay(self, application_id: str, status: str, country: str | None, failure: str | None,
                       items: list[tuple]) -> None:

@@ -59,8 +59,11 @@ class FakeMail:
     def application(self, mid: str, text: str = "申请正文：合成政策一条", when: datetime = T0) -> None:
         self.add("inbox", mid, APPLICANT, when - timedelta(hours=2), text)
 
-    def reply(self, mid: str, to: str, text: str = "同意", when: datetime = T0, sender: str = OWNER) -> None:
-        self.add("sent", mid, sender, when, text, reply_to=to)
+    def reply(self, mid: str, to: str, text: str = "同意", when: datetime = T0, sender: str = OWNER,
+              raw: bool = False) -> None:
+        """合成回复默认带新客户端的「---- 回复的原邮件 ----」分隔线与原文（审核 #10：无分隔即切不准）。"""
+        body = text if raw else f"{text}\n\n---- 回复的原邮件 ----\n合成原文第一行\n"
+        self.add("sent", mid, sender, when, body, reply_to=to)
 
     # MailReader
     def status(self, folder):
@@ -106,7 +109,7 @@ class FakeParser:
         self.todays.append(today)
         if self.result is not None:
             return self.result
-        return Parsed(("草稿",), country="甲国")
+        return Parsed(("草稿",), country="甲国", original_dates=(("2026-06-01", "2026-06-30"),))
 
 
 def item(key="1", name="甲国-合成政策", **kw) -> PlanItem:
@@ -137,11 +140,12 @@ class FakeMingdao:
         if mode is Mode.TEST:
             shifted = []
             for index, i in enumerate(items):
-                base = original_dates[index] if index < len(original_dates) else (
+                draft = min(index, len(original_dates) - 1) if original_dates else None
+                base = tuple(original_dates[draft]) if draft is not None else (
                     i.values["start_date"], i.values["end_date"])
                 start, end, days = shift_to_today(base[0], base[1], today)
                 i = replace(i, name=TEST_PREFIX + i.name, shift_days=days, original_start=base[0],
-                            original_end=base[1],
+                            original_end=base[1], draft_index=draft,
                             values={**i.values, "start_date": start, "end_date": end})
                 shifted.append(i)
             items = shifted

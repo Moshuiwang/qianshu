@@ -55,7 +55,8 @@ def test_window_excludes_old_and_non_owner_replies(world):
 def test_unmatched_replies_counted(world):
     _pair(world, 1)
     world.mail.reply("<orphan@example.com>", "<nowhere@example.org>", when=T0 - timedelta(days=3))
-    world.mail.add("sent", "<noref@example.com>", "owner@example.com", T0 - timedelta(days=3), "同意")
+    world.mail.add("sent", "<noref@example.com>", "owner@example.com", T0 - timedelta(days=3),
+                   "同意\n---- 回复的原邮件 ----\n原文")
     _pair(world, 4, text="不同意")
     world.run()
     stats = world.reporter.of(DrillSummary)[0].stats

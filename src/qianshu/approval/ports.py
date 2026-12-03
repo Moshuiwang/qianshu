@@ -107,6 +107,8 @@ class PlanItem:
     # 在可建条目上带回；正式档拦截时（原因码以「平台已有同标签政策」开头）也尽量带回。S-1-2 的
     # Buildable.existing_same_tag 与 Skip.existing 都映射到这里。
     existing_same_tag: tuple[tuple[str | None, str | None, str | None], ...] = ()
+    # 本条对应 drafts / original_dates 的序号；测试档据此逐条核对平移基准（审核 #4）。
+    draft_index: int | None = None
 
 
 def shift_to_today(start: str, end: str | None, today: date) -> tuple[str, str | None, int]:
@@ -196,8 +198,9 @@ class MingdaoPort(Protocol):
 
         today 为 R1～R8 的日期基准（G622）：演练档 = 同意回复发送日；测试档 = 真实当天，且先平移日期
         （见 PlanItem.shift_days）；正式档 = 真实当天，不平移。
-        original_dates 与 drafts 一一对应，是未经 R1 改写的原始起止日期；测试档必须以它为平移基准，
-        平移后再跑 R1～R8。主路会核对 PlanItem.original_start 属于这些原始开始日期。
+        original_dates 与 drafts 一一对应，是未经 R1 改写的原始起止日期；测试档必须以本条草稿的原始日期为
+        平移基准，平移后再跑 R1～R8，并在 PlanItem.draft_index 写明本条序号。主路逐条核对
+        (original_start, original_end) == original_dates[draft_index]，不符即不建。
         """
 
     def create(self, item: PlanItem, approval_url: str | None) -> CreateResult:

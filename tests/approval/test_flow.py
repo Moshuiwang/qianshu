@@ -29,7 +29,7 @@ def test_disagree_target_reports_and_never_parses(world):
     _live_app(world, 1, "不同意，请再确认")
     world.run()
     [event] = world.reporter.of(NotApproved)
-    assert "不同意" in event.reason and event.authored == "不同意，请再确认"
+    assert "不同意" in event.reason and event.authored is None  # 审核 #9：不带回复正文
     assert world.parser.calls == [] and world.mingdao.calls == []
 
 
@@ -359,6 +359,8 @@ def test_test_mode_shifted_item_still_checked_by_rules(world):
     world.mode, world.targets = "test", ("<rep1@example.com>",)
     long = item(values={"policy_name": "长", "gift_days": 3, "start_date": "2026-01-01", "end_date": "2026-12-31"})
     world.mingdao.items = [long]
+    from qianshu.approval.ports import Parsed
+    world.parser.result = Parsed(("草稿",), country="甲国", original_dates=(("2026-01-01", "2026-12-31"),))
     _live_app(world, 1)
     world.run()
     assert world.mingdao.count("create") == 0

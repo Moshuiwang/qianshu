@@ -13,7 +13,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .ledger import Ledger
+from .ledger import Ledger, LedgerVersionError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -27,7 +27,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.state.exists():
         print("台账不存在。", file=sys.stderr)
         return 2
-    ledger = Ledger(args.state)
+    try:
+        ledger = Ledger(args.state)
+    except LedgerVersionError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     now = datetime.now(timezone.utc)
     try:
         if args.command == "clear-stop":

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..mail.message import request_text
-from .redact import redact_quoted_headers
+from .redact import redact
 from ..mail.imap import MailError, MailUnavailable
 from .judge import contains_original, judge_reply
 from .ports import (
@@ -122,7 +122,11 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
         if contains_original(tuple(json.loads(reply["authored_json"] or "[]")), raw):
             ledger.finish_replay(app_id, "no_separation", None, "新写部分与原文之间没有分隔", [])
             continue
-        _replay_one(engine, app_id, reply, redact_quoted_headers(raw))
+        redacted = redact(raw)
+        if redacted.uncertain:
+            ledger.finish_replay(app_id, "redact_uncertain", None, "遮盖边界不确定，交人工", [])
+            continue
+        _replay_one(engine, app_id, reply, redacted.text)
     remaining = sum(1 for app_id in pending if ledger.replay_app(app_id) is None)
     if remaining and ledger.replay_parsed() >= settings.replay_limit:
         limit_reached = True
@@ -271,11 +275,18 @@ def _same_tag(item: PlanItem, comparison: Comparison | None) -> dict[str, Any] |
     records = [tuple(record) for record in item.existing_same_tag]
     if not records and not flagged:
         return None
-    periods = [(record[1], record[2]) for record in records if len(record) >= 3]
-    if not periods and comparison is not None:
-        found = {f.field: f.existing for f in comparison.fields}
-        if "start_date" in found or "end_date" in found:
-            periods = [(found.get("start_date"), found.get("end_date"))]
+    found = {f.field: f.existing for f in comparison.fields} if comparison is not None else {}
+    compared_dates = (found.get("start_date"), found.get("end_date"))
+    periods = []
+    for record in records:
+        start_end = (record[1], record[2]) if len(record) >= 3 else (None, None)
+        if (start_end[0] is None or start_end[1] is None) and comparison is not None \
+                and record and record[0] == comparison.record_id:
+            # 条目上日期为空时，回退用对照端口返回的同一记录的日期（审核 #10）。
+            start_end = compared_dates
+        periods.append(start_end)
+    if not periods and comparison is not None and ("start_date" in found or "end_date" in found):
+        periods = [compared_dates]
     start, end = _day(item.values.get("start_date")), _day(item.values.get("end_date"))
     spans = [(_day(a), _day(b)) for a, b in periods]
     if start is None or end is None or not spans or any(a is None or b is None for a, b in spans):

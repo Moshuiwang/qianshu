@@ -295,8 +295,11 @@ def test_redact_recipient_lines_and_name_only_continuations():
 
 def test_redact_uncertain_block_masks_whole_block():
     from qianshu.approval.redact import redact_quoted_headers
-    out = redact_quoted_headers("From: 合成甲\n合成乙 合成丙\n奇怪的一行\n\n正文保留")
+    from qianshu.approval.redact import redact
+    result = redact("From: 合成甲\n合成乙 合成丙\n奇怪的一行\n\n正文保留")
+    out = result.text
     assert "合成乙" not in out and "奇怪的一行" not in out and "正文保留" in out
+    assert result.uncertain  # 空行后像显示名又回不到字段：边界不确定，整封交人工
 
 
 # ---------- 9. 收件箱同一 Message-ID 多份不建 ----------
