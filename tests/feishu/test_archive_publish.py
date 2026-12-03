@@ -11,7 +11,8 @@ from qianshu.feishu import archive as a
 
 _DOMAIN = "https://" + "feishu.cn"
 _SECRET = "合成凭据值-0123456789"
-_STAGE = {"create": "create", "Created": "details", "share": "share", "Target": "summary", "Public": "summary"}
+_STAGE = {"create": "create", "Created": "details", "share": "share", "Target": "summary:targeted",
+          "Public": "summary:public"}
 
 
 class Stub:
@@ -91,7 +92,7 @@ def test_publish_unknown_is_not_retried(env, stage):
     cfg, batch = env
     stub = Stub(lose=stage)
     result = a.publish(batch, False, config=cfg, transport=stub)
-    assert result == a.Unknown(_STAGE[stage], "unconfirmed")
+    assert result == a.Unknown(_STAGE[stage], "unconfirmed" if stage == "create" else "unconfirmed：已有写入，不得重做")
     # 出错那一步只发了一次，之后不再有任何写请求。
     assert [s for s, _ in stub.writes].count(stage) == 1
     assert stub.writes[-1][0] == stage
@@ -104,12 +105,76 @@ def test_publish_unknown_write_count_exact(env):
     assert len(stub.writes) == 1
 
 
-@pytest.mark.parametrize("stage", ["create", "share", "Target"])
-def test_publish_rejected_is_failed(env, stage):
+def test_publish_create_rejected_is_failed_prepare(env):
+    cfg, batch = env
+    stub = Stub(reject="create")
+    assert a.publish(batch, False, config=cfg, transport=stub) == a.Failed("prepare", "create_rejected")
+
+
+@pytest.mark.parametrize("stage", ["Created", "share", "Target", "Public"])
+def test_publish_rejected_after_create_is_unknown(env, stage):
+    # 混合批中公开页 403 等：建文档之后已有写入，一律 Unknown，调用方不得重做。
     cfg, batch = env
     stub = Stub(reject=stage)
-    assert a.publish(batch, False, config=cfg, transport=stub) == a.Failed(_STAGE[stage], "rejected")
+    assert a.publish(batch, False, config=cfg, transport=stub) == a.Unknown(_STAGE[stage], "rejected：已有写入，不得重做")
     assert stub.writes[-1][0] == stage
+
+
+def test_publish_verify_mismatch_is_unknown(env):
+    cfg, batch = env
+    stub = Stub()
+    original = stub.request
+
+    def wrong(method, path, **kwargs):
+        if method == "GET" and path.endswith("/public"):
+            return {"permission_public": {"link_share_entity": "off", "external_access_entity": "closed"}}
+        return original(method, path, **kwargs)
+
+    stub.request = wrong
+    assert a.publish(batch, False, config=cfg, transport=stub) == a.Unknown("verify", "permission：已有写入，不得重做")
+
+
+@pytest.mark.parametrize("test", [1, 0, "yes", None])
+def test_publish_test_must_be_bool(env, test):
+    cfg, batch = env
+    stub = Stub()
+    assert a.publish(batch, test, config=cfg, transport=stub) == a.Failed("prepare", "material")
+    assert stub.calls == []
+
+
+def test_client_token_differs_between_test_and_formal(env):
+    cfg, batch = env
+    tokens = {}
+    for test in (True, False):
+        stub = Stub()
+        original = stub.request
+        seen = []
+
+        def capture(method, path, *, query, body, original=original, seen=seen):
+            if "client_token" in query:
+                seen.append(query["client_token"])
+            return original(method, path, query=query, body=body)
+
+        stub.request = capture
+        assert isinstance(a.publish(batch, test, config=cfg, transport=stub), a.Link)
+        tokens[test] = seen
+    assert tokens[True] and not set(tokens[True]) & set(tokens[False])
+
+
+def test_publish_outlet_checks_joined_body_across_chunks(env):
+    cfg, _ = env
+    label = "政策 1 · 标签 1 · 政策内容　"
+    lead = "政策原文" + "甲" * (995 - len(label) - len("政策原文"))
+    texts = ("活动原文", "数量原文", lead + _SECRET, "场景原文", "标签原文")
+    body = "\n".join(texts)
+    group = {f: SourceExcerpt(start=body.index(v), text=v) for f, v in zip(a._FIELDS, texts)}
+    batch = a.PublishBatch("v1", date(2030, 1, 1), "区域甲", body, (a.ArchivePolicy("定向政策", (group,)),), True)
+    _, blocks, _ = a._compose(batch, cfg, (), "")
+    assert not any(_SECRET in b for b in blocks) and _SECRET in "".join(blocks)  # 确实跨了分块边界
+    stub = Stub()
+    assert a.publish(batch, False, config=cfg, transport=stub,
+                     guard=a.OutletGuard((_SECRET,))) == a.Failed("prepare", "outlet")
+    assert stub.calls == []
 
 
 def test_publish_read_failure_before_write_is_failed(env):

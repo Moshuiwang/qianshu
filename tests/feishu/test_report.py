@@ -1,10 +1,11 @@
 """060 群汇报：各类事件格式化快照、@ 规则、遮盖与出口比对、演练只发一条汇总。合成数据。"""
 
+from dataclasses import replace
+
 import pytest
 
 from qianshu.config import Config
 from qianshu.feishu import report as r
-from qianshu.feishu.archive import OutletGuard
 
 _SECRET = "合成凭据值-0123456789"
 _OWNER = ("ou_synthetic", "配置负责人")
@@ -19,7 +20,7 @@ class Sent(list):
 
 def _reporter(**kwargs):
     sent = Sent()
-    rep = r.Reporter(sent, OutletGuard((_SECRET,)), _OWNER, Config({}), **kwargs)
+    rep = r.Reporter(sent, _OWNER, Config({"MINGDAO_PASSWORD": _SECRET}), **kwargs)
     return rep, sent
 
 
@@ -27,7 +28,7 @@ SUMMARY = r.DrillSummary(
     replayed=12, unmatched=2,
     by_country=(("区域甲", 5, 8), ("区域乙", 0, 3)),
     by_combo=(("定向政策", "赠送天数", 4, 6), ("定向政策", "折扣", 1, 5)),
-    block_reasons=(("组合未验证", 4), ("字段不全", 2)),
+    block_reasons=(("组合未验证", 4), ("字段不全或不确定", 2)),
     cap_reached=True, remaining=7,
 )
 
@@ -36,7 +37,7 @@ CASES = [
      "演练汇总（演练，未写入）：回放 12 封，对应不上 2 封。\n"
      "按国家可建率：\n- 区域甲：5/8（62%）\n- 区域乙：0/3（0%）\n"
      "按政策类型 × 优惠类型可建率：\n- 定向政策 × 赠送天数：4/6（67%）\n- 定向政策 × 折扣：1/5（20%）\n"
-     "拦截原因：\n- 组合未验证：4 条\n- 字段不全：2 条\n"
+     "拦截原因：\n- 组合未验证：4 条\n- 字段不全或不确定：2 条\n"
      "已达回放上限，剩余 7 封未回放。"),
     (r.Created((r.CreatedItem("示例政策_01", _MD + "1"), r.CreatedItem("示例政策_02", _MD + "2")),
                "https://" + "feishu.cn/docx/Doc"),
@@ -102,15 +103,18 @@ def test_drill_run_sends_only_one_summary():
 
 
 def test_full_credential_blocked(caplog):
-    # 应判红：凭据完整值混进回复新写部分，遮盖层不认识它，出口比对必须拦下且日志不含该值。
+    # 应判红：凭据完整值混进不经遮盖的链接里，出口比对必须拦下且日志不含该值。
     rep, sent = _reporter()
-    event = r.Unbuilt((r.UnbuiltItem("示例政策", "字段不全"),), reply="同意 " + _SECRET)
+    event = r.Created((r.CreatedItem("示例政策", _MD + "1?t=" + _SECRET),))
     assert rep.report(event) == "blocked"
     assert sent == []
-    assert "report_outlet_blocked kind=Unbuilt" in caplog.text and _SECRET not in caplog.text
-    assert rep.drill_report(r.DrillReport("区域甲", _SECRET, ())) is None
+    assert "report_outlet_blocked kind=Created" in caplog.text and _SECRET not in caplog.text
+    # 来自申请的文字里出现同一值时先被遮盖，不外泄。
+    assert rep.report(r.Unbuilt((r.UnbuiltItem("示例政策", "字段不全"),), reply="同意 " + _SECRET)) == "sent"
+    assert _SECRET not in sent[-1] and "[已脱敏]" in sent[-1]
+    assert _SECRET not in rep.drill_report(r.DrillReport("区域甲", _SECRET, ()))
     # 对照：只含片段不拦。
-    assert rep.report(r.Unbuilt((r.UnbuiltItem("示例政策", "字段不全"),), reply="同意 " + _SECRET[:8])) == "sent"
+    assert rep.report(r.Created((r.CreatedItem("示例政策", _MD + "1?t=" + _SECRET[:8]),))) == "sent"
 
 
 def test_registered_sensitive_value_is_redacted_not_blocked():
@@ -120,16 +124,23 @@ def test_registered_sensitive_value_is_redacted_not_blocked():
     assert "登记私有值ABCDEF" not in sent[-1] and "[已脱敏]" in sent[-1]
 
 
-def test_send_failure_not_retried():
+def test_send_exception_after_handoff_is_unknown_and_not_retried():
     calls = []
 
     def boom(text):
         calls.append(text)
         raise TimeoutError
 
-    rep = r.Reporter(boom, OutletGuard(()), _OWNER, Config({}))
-    assert rep.report(r.ResultUnknown("存档")) == "failed"
+    rep = r.Reporter(boom, _OWNER, Config({}))
+    assert rep.report(r.ResultUnknown("存档")) == "unknown"
     assert len(calls) == 1
+
+
+def test_send_proven_not_delivered_is_failed():
+    def refuse(text):
+        raise r.NotDelivered
+
+    assert r.Reporter(refuse, _OWNER, Config({})).report(r.NotApproved("x")) == "failed"
 
 
 def test_test_order_date_shift_line():
@@ -150,3 +161,56 @@ def test_adjustments_listed_and_omitted_when_empty():
     assert "自动调整" not in sent[1]
     md = rep.drill_report(r.DrillReport("区域甲", "同意", (), adjustments=("互斥组按默认填是",)))
     assert "自动调整：\n- 互斥组按默认填是" in md
+
+
+_HEADER_REASON = "From: 合成姓名 <someone@example.test>"
+
+
+def test_free_text_fields_are_redacted():
+    rep, sent = _reporter()
+    events = [
+        r.Unbuilt((r.UnbuiltItem("示例政策", _HEADER_REASON),)),
+        r.Unbuilt((r.UnbuiltItem("示例政策", "请联系 someone@example.test"),),
+                  fields=(("请联系 someone@example.test", "x"),)),
+        r.ResultUnknown("建单", "示例政策", detail=_HEADER_REASON),
+        r.WrongWriteHalt("示例政策", _MD + "1", (_HEADER_REASON,)),
+        r.TestOrder("示例政策", False, reason=_HEADER_REASON),
+        r.TestOrder("示例政策", True, _MD + "1", False, _HEADER_REASON),
+        r.NotApproved(_HEADER_REASON),
+        replace(SUMMARY, by_country=((_HEADER_REASON, 1, 2),), by_combo=((_HEADER_REASON, "x@example.test", 1, 1),)),
+    ]
+    for event in events:
+        assert rep.report(event) == "sent"
+    for text in sent:
+        assert "someone@example.test" not in text and "合成姓名" not in text and "x@example.test" not in text
+
+
+def test_block_reasons_only_fixed_categories():
+    rep, sent = _reporter()
+    rep.report(replace(SUMMARY, block_reasons=(("组合未验证", 2), ("某人 someone@example.test 说不行", 1),
+                                               ("自由原因", 3))))
+    assert "- 组合未验证：2 条\n- 其他（见单封报告）：4 条" in sent[0]
+    assert "someone" not in sent[0] and "自由原因" not in sent[0]
+
+
+def test_created_shows_reply_redacted():
+    rep, sent = _reporter()
+    rep.report(r.Created((r.CreatedItem("示例政策", _MD + "1"),), reply="同意，但提交前请核对价格\n" + _HEADER_REASON))
+    assert sent[0].endswith("回复新写部分：同意，但提交前请核对价格\n[已脱敏]")
+
+
+def test_reporter_requires_config_and_builds_guard():
+    with pytest.raises(TypeError):
+        r.Reporter(Sent(), _OWNER)
+    with pytest.raises(ValueError):
+        r.Reporter(Sent(), _OWNER, None)
+    rep = r.Reporter(Sent(), _OWNER, Config({}), sensitive_values=("会话值-ABCDEFGHIJ",))
+    assert rep.report(r.Created((r.CreatedItem("示例", _MD + "会话值-ABCDEFGHIJ"),))) == "blocked"
+
+
+def test_angle_brackets_escaped_no_injected_mention():
+    rep, sent = _reporter()
+    rep.report(r.NotApproved('<at user_id="all">所有人</at>'))
+    rep.report(r.Created((r.CreatedItem('<at user_id="ou_x">某人</at>', _MD + "1"),)))
+    for text in sent:
+        assert "<at" not in text and "&lt;at" in text

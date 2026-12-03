@@ -605,14 +605,16 @@ class Link:
 
 @dataclass(frozen=True)
 class Failed:
-    """已确证本次未完成，且未发出的步骤不会再发。stage 为停下的步骤。"""
+    """只用于 prepare：飞书侧确证没有任何写入（材料不合格、出口比对命中、读汇总页失败、建文档被拒）。
+    调用方可按存档失败处理；本函数不重试。"""
     stage: str
     reason: str
 
 
 @dataclass(frozen=True)
 class Unknown:
-    """写请求已发出但结果未确认；不重试，交人工核对。"""
+    """写请求已发出后停下（超时、回执不明、建文档之后任何一步被拒或核对不符）。
+    此前可能已有写入：调用方不得重做或补发，按「存档结果未知」不建单、交人工核对。"""
     stage: str
     reason: str
 
@@ -640,16 +642,24 @@ def outlet_guard(config, extra=()):
     return OutletGuard((*values, *extra))
 
 
+_SUMMARY_STAGE = {"定向政策": "summary:targeted", "公开政策": "summary:public"}
+_WRITTEN = "已有写入，不得重做"
+
+
 def publish(batch: PublishBatch, test: bool, *, config: Config, transport: ArchiveTransport | None = None,
             sensitive_values: tuple[str, ...] = (), guard: OutletGuard | None = None) -> Link | Failed | Unknown:
-    """建文档 → 写明细 → 设链接可读 → 核对 → 追加汇总行。test=True 时标题与汇总行标【测试】。"""
+    """建文档 → 写明细 → 设链接可读 → 核对 → 追加汇总行。test=True 时标题与汇总行标【测试】。
+    stage 取值：prepare / create / details / share / verify / summary:targeted / summary:public。"""
+    if type(test) is not bool:
+        return Failed("prepare", "material")
     try:
         batch = deepcopy(batch)
-        title, blocks, summaries = _compose(batch, config, sensitive_values, "【测试】" if test is True else "")
+        title, blocks, summaries = _compose(batch, config, sensitive_values, "【测试】" if test else "")
     except Exception:
         return Failed("prepare", "material")
     guard = guard if guard is not None else outlet_guard(config, sensitive_values)
-    if guard.blocked(title, *blocks, *summaries.values()):
+    # 正文按拼合后的全文比对，覆盖跨分块边界的值；标题与各汇总行分别比对。
+    if guard.blocked(title, "".join(blocks), *summaries.values()):
         _LOG.error("archive_outlet_blocked stage=prepare")
         return Failed("prepare", "outlet")
     try:
@@ -661,10 +671,11 @@ def publish(batch: PublishBatch, test: bool, *, config: Config, transport: Archi
     digest = batch.fingerprint()
     chunks = [blocks[i:i+40] for i in range(0, len(blocks), 40)]
     steps = [("create", None), *(("details", chunk) for chunk in chunks),
-             ("share", None), ("verify", None), *(("summary", k) for k in pages if k in summaries)]
+             ("share", None), ("verify", None), *((_SUMMARY_STAGE[k], k) for k in pages if k in summaries)]
     doc = None
     for index, (stage, arg) in enumerate(steps):
-        key = str(uuid5(NAMESPACE_URL, f"publish/{digest}/{index}"))
+        key = str(uuid5(NAMESPACE_URL, f"publish/{digest}/{'test' if test else 'formal'}/{index}"))
+        perm = f"/open-apis/drive/v2/permissions/{doc}/public"
         try:
             if stage == "create":
                 doc = _token(request("POST", _DOCS, query={}, body={"title": title})["document"]["document_id"])
@@ -673,21 +684,19 @@ def publish(batch: PublishBatch, test: bool, *, config: Config, transport: Archi
             elif stage == "details":
                 _append(request, doc, arg, key)
             elif stage == "share":
-                request("PATCH", f"/open-apis/drive/v2/permissions/{doc}/public", query={"type": "docx"}, body={
+                request("PATCH", perm, query={"type": "docx"}, body={
                     "link_share_entity": "anyone_readable", "external_access_entity": "open",
                 })
             elif stage == "verify":
-                try:
-                    p = request("GET", f"/open-apis/drive/v2/permissions/{doc}/public",
-                                query={"type": "docx"}, body=None)["permission_public"]
-                except ArchiveRejected:
-                    return Unknown(stage, "unconfirmed")
+                p = request("GET", perm, query={"type": "docx"}, body=None)["permission_public"]
                 if p["link_share_entity"] != "anyone_readable" or p["external_access_entity"] != "open":
-                    return Failed(stage, "permission")
+                    return Unknown(stage, f"permission：{_WRITTEN}")
             else:
                 _append(request, pages[arg], [summaries[arg]], key, _url(doc))
         except ArchiveRejected:
-            return Failed(stage, "rejected")
+            if stage == "create":
+                return Failed("prepare", "create_rejected")
+            return Unknown(stage, f"rejected：{_WRITTEN}")
         except Exception:
-            return Unknown(stage, "unconfirmed")
+            return Unknown(stage, "unconfirmed" if stage == "create" else f"unconfirmed：{_WRITTEN}")
     return Link(_url(doc))
