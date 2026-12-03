@@ -1626,3 +1626,18 @@ def test_reread_failure_still_freezes_and_logs(journey, monkeypatch, caplog):
     assert trial.box()["state"] == "frozen" and trial.box()["reason"] == "mapping"
     assert "E-TRIAL-FREEZE 原因=mapping 位置=reread 异常类型=MailError 已冻结=否" in caplog.text
     assert len(requests) == 1 and not any(card for card, _ in cards)
+
+
+def test_search_failure_after_snapshot_still_freezes(tmp_path, monkeypatch, caplog):
+    # 界线另一侧（审核 P2）：本轮首次读取成功、已写入观察状态后，区间搜索失败仍按 mapping 冻结。
+    trial, _, _ = _flaky_trial(tmp_path, monkeypatch)
+    box = trial.connector(None).__enter__()
+    box.add(synthetic(2, "new"))
+
+    def broken(first, last):
+        raise MailError("synthetic")
+    monkeypatch.setattr(box, "interval", broken)
+    with caplog.at_level(logging.ERROR):
+        trial.poll()
+    assert trial.box()["state"] == "frozen" and trial.box()["reason"] == "mapping" and trial.unread == 0
+    assert "E-TRIAL-FREEZE 原因=mapping 位置=scan 异常类型=MailError" in caplog.text
