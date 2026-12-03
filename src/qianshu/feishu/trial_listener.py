@@ -110,7 +110,8 @@ def checked_transport(settings, private_dir=None):
                 value = cookie["value"]
                 if not isinstance(value, str):
                     raise ValueError
-                if value.strip():
+                # 会话 cookie 都远长于片段宽度；统计用的短值（如「1」）不是秘密，登记后会拦下任何含该数字的群消息（G572）。
+                if len(value.strip()) >= _FRAGMENT:
                     credentials[("cookie", directory, index)] = value
         except FileNotFoundError:
             if directory == settings.trial_login_dir:
@@ -119,8 +120,13 @@ def checked_transport(settings, private_dir=None):
             complete = False
     # 网址按整值核对（与转交脱敏 exact_urls 一致）：网址前缀「https://」等公共片段会命中每个飞书请求地址，
     # 按 8 字片段登记会把出卡档的全部群消息拦下（G572）。
-    urls = set(settings.handoff_sensitive_urls) | {
-        value for key, value in settings.trial_credentials if isinstance(key, str) and key.endswith("_URL")}
+    # 按来源键判断：与非网址字段同值的仍按片段核对（README「其他敏感字段即使与网址类字段取值相同，仍按原规则匹配」）。
+    url_values = set(settings.handoff_sensitive_urls) | {
+        value for key, value in settings.trial_credentials if key.endswith("_URL")}
+    plain = {settings.app_id, settings.app_secret, settings.chat_id, *settings.handoff_sensitive_values,
+             *(value for key, value in settings.trial_credentials if not key.endswith("_URL")),
+             *(value for owner, value in credentials.items() if isinstance(owner, tuple) and owner[0] == "cookie")}
+    urls = url_values - plain
     guard.configure({owner: value for owner, value in credentials.items() if value not in urls})
     guard.credentials.update({owner: value for owner, value in credentials.items() if value in urls})
     lock = Lock()
@@ -162,8 +168,7 @@ def checked_transport(settings, private_dir=None):
             for item in value:
                 check_content(item)
         elif isinstance(value, str):
-            # 短于片段宽度的值（如统计用 cookie「1」、文件夹名）不是可识别的秘密，与片段检查同一下限（G572）。
-            if any(len(secret) >= _FRAGMENT and secret in value for raw in guard.credentials.values()
+            if any(secret and secret in value for raw in guard.credentials.values()
                    for secret in (raw, raw.strip())):
                 raise OutletConflict()
 

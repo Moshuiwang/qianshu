@@ -187,9 +187,10 @@ def test_trial_outlet_passes_notices_with_url_and_short_private_values(tmp_path,
         trial_credentials_complete=True)
     transport = checked_transport(configured, tmp_path)
     _outgoing(transport, text, "t-q8w7e6r5t4y3u2i1o0p9")
-    # 秘密本身仍拦：网址整值、长 cookie 的片段。
-    for leak in ("见 https://records.example.invalid 。", "片段 session-fragment"):
-        with pytest.raises(Exception):
+    from qianshu.mingdao.create_order import OutletConflict
+    # 网址整值、长 cookie 片段、短配置值整值仍拦。
+    for leak in ("见 https://records.example.invalid 。", "片段 session-fragment", "已存 Sent 夹"):
+        with pytest.raises(OutletConflict):
             _outgoing(transport, leak, "t-q8w7e6r5t4y3u2i1o0p9")
 
 
