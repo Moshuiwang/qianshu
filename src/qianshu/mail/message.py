@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 from email import policy
 from email.errors import MessageError
 from email.message import EmailMessage
@@ -20,6 +21,9 @@ _DIVIDER = re.compile(
     r"\s*(?:-{2,}|[:：])?)",
     re.IGNORECASE,
 )
+# 2026-08 起回复客户端的格式（S-0-2 探针）：新写内容后跟一行「---- 回复的原邮件 ----」，
+# 其后整段为被回复的原文，不带「>」前缀。只认这一种写法，其余分隔线仍按引文前缀核对。
+_REPLY_ORIGINAL_DIVIDER = re.compile(r"-{2,}\s*回复的原邮件\s*-{2,}")
 _HEADER_FIELD = re.compile(r"[^\W\d_][\w-]*\s*[:：]")
 _UNKNOWN_DIVIDER = re.compile(r"(?:(?:[^\w\s]|_)\s*){3}")
 
@@ -43,6 +47,29 @@ def message_id(message: EmailMessage) -> str | None:
     # Python 3.12.3 展开冒号后的折行时会保留续行开头的空格或制表符。
     value = str(fields[0]).lstrip(" \t")
     return value if _MESSAGE_ID.fullmatch(value) else None
+
+
+def in_reply_to(message: EmailMessage) -> str | None:
+    """返回唯一的 In-Reply-To 目标；缺失、多值或格式不明时返回 None（#221 A1）。"""
+    fields = message.get_all("In-Reply-To", [])
+    if len(fields) != 1:
+        return None
+    found = _MESSAGE_ID.findall(str(fields[0]))
+    return found[0] if len(found) == 1 else None
+
+
+def sent_at(message: EmailMessage) -> datetime | None:
+    """按 Date 头返回 UTC 时刻；缺失、多值、无时区或不可解析时返回 None。"""
+    fields = message.get_all("Date", [])
+    if len(fields) != 1:
+        return None
+    try:
+        value = fields[0].datetime
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if value is None or value.tzinfo is None:
+        return None
+    return value.astimezone(timezone.utc)
 
 
 def is_reply(message: EmailMessage, request_id: str) -> bool:
@@ -275,6 +302,8 @@ def authored_reply(kind: str, content: str) -> str | None:
         stripped = line.strip()
         if stripped.startswith(_QUOTE_PREFIXES):
             return None
+        if _REPLY_ORIGINAL_DIVIDER.fullmatch(stripped):
+            return "\n".join(lines[:index]).strip()
         if _DIVIDER.fullmatch(stripped) or _ATTRIBUTION.fullmatch(stripped):
             # 连续分隔线可来自同一个 HTML 回复头（如 hr 紧接 Outlook 回复头）。
             for offset in range(index + 1, len(lines)):

@@ -2,6 +2,8 @@
 
 import re
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -189,3 +191,137 @@ def _approval_switches(values, result):
         if not re.fullmatch(r"[1-9][0-9]{0,2}", readback or "") or int(readback) > 600:
             raise ConfigError("建单回读等待上限须为 1 至 600 秒。")
         result["MAIL_TRIAL_READBACK_SECONDS"] = readback
+
+
+# ---- 060 已发送同意建单（Trace #221）：私有档位文件 ----
+
+APPROVAL_MODES = ("off", "dryrun", "test", "live")
+_APPROVAL_PREFIX = "QIANSHU_APPROVAL_"
+_APPROVAL_KEYS = frozenset({
+    "QIANSHU_APPROVAL_MODE",
+    "QIANSHU_APPROVAL_OWNER_ADDRESS",
+    "QIANSHU_APPROVAL_TARGETS",
+    "QIANSHU_APPROVAL_LIVE_SINCE",
+    "QIANSHU_APPROVAL_DAILY_PARSE_LIMIT",
+    "QIANSHU_APPROVAL_STATE_PATH",
+    "QIANSHU_APPROVAL_REPLAY_DAYS",
+    "QIANSHU_APPROVAL_REPLAY_LIMIT",
+    "QIANSHU_APPROVAL_DRILL_DIR",
+})
+_MESSAGE_ID_SHAPE = re.compile(r"<[!-;=?-~]+>")
+_ADDRESS_SHAPE = re.compile(r"[^\s@<>\"]+@[^\s@<>\"]+\.[^\s@<>\"]+")
+
+
+@dataclass(frozen=True, repr=False)
+class ApprovalSettings:
+    """060 档位与主路参数。repr 不展示地址与 Message-ID。"""
+
+    mode: str
+    owner_address: str = ""
+    targets: tuple[str, ...] = ()
+    live_since: datetime | None = None
+    daily_parse_limit: int = 30
+    state_path: Path | None = None
+    replay_days: int = 365
+    replay_limit: int = 100
+    drill_dir: Path | None = None
+
+    def __repr__(self) -> str:
+        return (f"ApprovalSettings(mode={self.mode}, targets={len(self.targets)}, "
+                f"daily_parse_limit={self.daily_parse_limit}, replay_days={self.replay_days}, "
+                f"replay_limit={self.replay_limit})")
+
+
+def _read_private_values(path: Path) -> dict[str, str | None]:
+    try:
+        with path.open(encoding="utf-8-sig") as stream:
+            values: dict[str, str | None] = {}
+            for binding in parse_stream(stream):
+                if binding.error:
+                    raise ConfigError("档位私有文件格式不明。")
+                if binding.key is None:
+                    continue
+                if binding.key in values and (binding.key.startswith(_APPROVAL_PREFIX)
+                                              or binding.key.startswith("MAIL_TRIAL_")):
+                    raise ConfigError("档位私有文件有重复键。")
+                values[binding.key] = binding.value
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError):
+        raise ConfigError("无法读取档位私有文件。") from None
+    return values
+
+
+def _trial_switch_on(values: Mapping[str, str | None]) -> bool:
+    return any(key.startswith("MAIL_TRIAL_") and key.endswith("_ENABLED")
+               and (value or "").strip().lower() != "false" and (value or "").strip() != ""
+               for key, value in values.items())
+
+
+def _positive(values, key, default, *, upper):
+    raw = values.get(key)
+    if raw is None or raw == "":
+        return default
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 9 or not 1 <= int(raw) <= upper:
+        raise ConfigError(f"{key} 须为 1 至 {upper} 的整数。")
+    return int(raw)
+
+
+def approval_config(path: Path, *, trial_path: Path | None = None) -> ApprovalSettings:
+    """读取 060 档位私有文件。
+
+    档位不为 off 时，若本文件或 050 试运行开关文件（trial_path）里任一 MAIL_TRIAL_*_ENABLED
+    为开，拒绝启动，避免新旧两条路径同时处理同一收信邮箱。
+    """
+    values = _read_private_values(path)
+    unknown = sorted(key for key in values if key.startswith(_APPROVAL_PREFIX) and key not in _APPROVAL_KEYS)
+    if unknown:
+        raise ConfigError(f"档位私有文件含未知键：{'、'.join(unknown)}")
+    mode = (values.get("QIANSHU_APPROVAL_MODE") or "off").strip()
+    if mode not in APPROVAL_MODES:
+        raise ConfigError("QIANSHU_APPROVAL_MODE 须为 off、dryrun、test 或 live。")
+    if mode == "off":
+        return ApprovalSettings(mode="off")
+    trial_values = dict(values)
+    if trial_path is not None:
+        trial_values.update(_read_private_values(trial_path))
+    if _trial_switch_on(trial_values):
+        raise ConfigError("050 试运行开关（MAIL_TRIAL_*_ENABLED）仍为开，060 档位不能同时启用。")
+
+    owner = (values.get("QIANSHU_APPROVAL_OWNER_ADDRESS") or "").strip()
+    if not _ADDRESS_SHAPE.fullmatch(owner):
+        raise ConfigError("请配置有效的 QIANSHU_APPROVAL_OWNER_ADDRESS。")
+    raw_targets = [item.strip() for item in (values.get("QIANSHU_APPROVAL_TARGETS") or "").split(",") if item.strip()]
+    if any(not _MESSAGE_ID_SHAPE.fullmatch(item) for item in raw_targets) or len(set(raw_targets)) != len(raw_targets):
+        raise ConfigError("QIANSHU_APPROVAL_TARGETS 须为逗号分隔、不重复的 <Message-ID>。")
+    state = (values.get("QIANSHU_APPROVAL_STATE_PATH") or "").strip()
+    if not state:
+        raise ConfigError("请配置 QIANSHU_APPROVAL_STATE_PATH。")
+    live_since = None
+    raw_since = (values.get("QIANSHU_APPROVAL_LIVE_SINCE") or "").strip()
+    if raw_since:
+        try:
+            live_since = datetime.fromisoformat(raw_since.replace("Z", "+00:00"))
+        except ValueError:
+            raise ConfigError("QIANSHU_APPROVAL_LIVE_SINCE 须为带时区的 ISO 时刻。") from None
+        if live_since.tzinfo is None:
+            raise ConfigError("QIANSHU_APPROVAL_LIVE_SINCE 须为带时区的 ISO 时刻。")
+        live_since = live_since.astimezone(timezone.utc)
+    if mode == "live" and live_since is None:
+        raise ConfigError("正式档须配置 QIANSHU_APPROVAL_LIVE_SINCE（水位）。")
+    if mode == "test" and not raw_targets:
+        raise ConfigError("测试档须登记 QIANSHU_APPROVAL_TARGETS。")
+    drill = (values.get("QIANSHU_APPROVAL_DRILL_DIR") or "").strip()
+    if mode == "dryrun" and not drill:
+        raise ConfigError("演练档须配置 QIANSHU_APPROVAL_DRILL_DIR。")
+    return ApprovalSettings(
+        mode=mode,
+        owner_address=owner,
+        targets=tuple(raw_targets),
+        live_since=live_since,
+        daily_parse_limit=_positive(values, "QIANSHU_APPROVAL_DAILY_PARSE_LIMIT", 30, upper=1000),
+        state_path=Path(state),
+        replay_days=_positive(values, "QIANSHU_APPROVAL_REPLAY_DAYS", 365, upper=3660),
+        replay_limit=_positive(values, "QIANSHU_APPROVAL_REPLAY_LIMIT", 100, upper=100000),
+        drill_dir=Path(drill) if drill else None,
+    )
