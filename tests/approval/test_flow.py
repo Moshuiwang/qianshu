@@ -204,17 +204,18 @@ def test_test_mode_prefix_one_create_and_single_delete(world):
     assert ("【测试】甲国-二", "测试档每次至多建 1 张") in world.reporter.of(NotBuilt)[0].reasons
 
 
-def test_test_mode_deletes_once_even_after_mismatch(world):
+def test_test_mode_keeps_record_after_mismatch(world):
+    """审核 P1-6 改判：回读不一致的测试单保留不删。"""
     world.mode, world.targets = "test", ("<rep1@example.com>",)
     world.mingdao.readback_result = Mismatch(("user_tags",))
     _live_app(world, 1)
     world.run()
-    assert world.mingdao.count("delete") == 1 and world.ledger.stop_active() is not None
+    assert world.mingdao.count("delete") == 0 and world.ledger.stop_active() is not None
 
 
 def test_test_mode_refuses_item_without_prefix(world):
     world.mode, world.targets = "test", ("<rep1@example.com>",)
-    world.mingdao.plan = lambda drafts, mode, country, today: __import__(
+    world.mingdao.plan = lambda *args: __import__(
         "qianshu.approval.ports", fromlist=["Plan"]).Plan((__import__("approval_fakes").item(),))
     _live_app(world, 1)
     world.run()
@@ -368,7 +369,7 @@ def test_test_mode_refuses_unshifted_item(world):
     from approval_fakes import item
     from qianshu.approval.ports import Plan
     world.mode, world.targets = "test", ("<rep1@example.com>",)
-    world.mingdao.plan = lambda drafts, mode, country, today: Plan((item(name=TEST_PREFIX + "未平移"),))
+    world.mingdao.plan = lambda *args: Plan((item(name=TEST_PREFIX + "未平移"),))
     _live_app(world, 1)
     world.run()
     assert world.mingdao.count("create") == 0
@@ -382,7 +383,7 @@ def test_live_mode_uses_real_today_without_shift(world):
     world.run()
     [built] = world.reporter.of(Built)
     assert built.shift_days is None and world.parser.todays == [world.clock.value.date()]
-    world.mingdao.plan = lambda drafts, mode, country, today: Plan((item(name="被平移", shift_days=3),))
+    world.mingdao.plan = lambda *args: Plan((item(name="被平移", shift_days=3),))
     _live_app(world, 2, when=T0 + timedelta(minutes=5))
     world.run()
     assert world.mingdao.count("create") == 1

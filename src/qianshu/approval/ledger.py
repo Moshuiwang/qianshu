@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import stat
@@ -27,11 +28,13 @@ CREATE TABLE IF NOT EXISTS reply_done (
     PRIMARY KEY (scope, reply_id));
 CREATE TABLE IF NOT EXISTS application (
     scope TEXT NOT NULL, application_id TEXT NOT NULL, reply_id TEXT NOT NULL, at TEXT NOT NULL,
+    authored TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (scope, application_id));
 CREATE TABLE IF NOT EXISTS send (
     id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, application_id TEXT NOT NULL,
     item_key TEXT NOT NULL, name TEXT NOT NULL, test INTEGER NOT NULL, status TEXT NOT NULL,
-    record_id TEXT, detail TEXT, at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    record_id TEXT, detail TEXT, at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    country TEXT, company TEXT, item_json TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS stop_write (
     id INTEGER PRIMARY KEY AUTOINCREMENT, set_at TEXT NOT NULL, reason TEXT NOT NULL,
     cleared_at TEXT, cleared_note TEXT);
@@ -42,7 +45,8 @@ CREATE TABLE IF NOT EXISTS read_health (
 CREATE TABLE IF NOT EXISTS test_quota_reset (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, note TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS replay_reply (
-    reply_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, application_id TEXT, sent_at TEXT, at TEXT NOT NULL);
+    reply_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, application_id TEXT, sent_at TEXT, at TEXT NOT NULL,
+    authored_json TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS replay_app (
     application_id TEXT PRIMARY KEY, reply_id TEXT NOT NULL, status TEXT NOT NULL,
     country TEXT, failure TEXT, at TEXT NOT NULL);
@@ -51,7 +55,7 @@ CREATE TABLE IF NOT EXISTS replay_item (
     benefit_type TEXT, buildable INTEGER NOT NULL, duplicate INTEGER NOT NULL, reason_code TEXT,
     reason TEXT, compared TEXT NOT NULL, company TEXT, category TEXT NOT NULL,
     tags_total INTEGER NOT NULL, tags_available INTEGER NOT NULL, tags_unknown INTEGER NOT NULL,
-    name_checked INTEGER NOT NULL, name_match INTEGER NOT NULL,
+    name_checked INTEGER NOT NULL, name_match INTEGER NOT NULL, same_tag TEXT NOT NULL,
     PRIMARY KEY (application_id, item_key));
 CREATE TABLE IF NOT EXISTS replay_reset (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, note TEXT NOT NULL);
@@ -161,13 +165,30 @@ class Ledger:
         return self.db.execute("SELECT 1 FROM application WHERE scope=? AND application_id=?",
                                (scope, application_id)).fetchone() is not None
 
-    def claim_application(self, scope: str, application_id: str, reply_id: str, now: datetime) -> None:
+    def claim_application(self, scope: str, application_id: str, reply_id: str, now: datetime,
+                          authored: str = "") -> None:
         """同一事务内：占用申请、标记回复已处理、当日解析计数 +1。之后崩溃也不会重解析或重建。"""
         with self.tx() as db:
-            db.execute("INSERT INTO application VALUES (?, ?, ?, ?)", (scope, application_id, reply_id, _iso(now)))
+            db.execute("INSERT INTO application (scope, application_id, reply_id, at, authored) VALUES (?, ?, ?, ?, ?)",
+                       (scope, application_id, reply_id, _iso(now), authored))
             db.execute("INSERT OR IGNORE INTO reply_done VALUES (?, ?, 'claimed', ?)", (scope, reply_id, _iso(now)))
             day = now.date().isoformat()
             db.execute("INSERT INTO parse_count VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET count=count+1", (day,))
+
+    def finish_application(self, scope: str, application_id: str) -> None:
+        with self.tx() as db:
+            db.execute("UPDATE application SET finished=1 WHERE scope=? AND application_id=?", (scope, application_id))
+
+    def unfinished_applications(self) -> list[sqlite3.Row]:
+        return list(self.db.execute("SELECT * FROM application WHERE finished=0 ORDER BY at"))
+
+    def application_row(self, scope: str, application_id: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM application WHERE scope=? AND application_id=?",
+                               (scope, application_id)).fetchone()
+
+    def count(self, folder: str, message_id: str) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM header_index WHERE folder=? AND message_id=?",
+                               (folder, message_id)).fetchone()[0]
 
     def parses_on(self, day: str) -> int:
         row = self.db.execute("SELECT count FROM parse_count WHERE day=?", (day,)).fetchone()
@@ -175,13 +196,14 @@ class Ledger:
 
     # ---- 建单记录 ----
     def register_send(self, scope: str, application_id: str, item_key: str, name: str, test: bool,
-                      now: datetime) -> int:
-        """create 之前持久登记「已发送」。"""
+                      now: datetime, *, country: str | None = None, company: str | None = None,
+                      item_json: str = "{}") -> int:
+        """create 之前持久登记「已发送」，连同重启后回读要用的条目信息。"""
         with self.tx() as db:
             cursor = db.execute(
-                "INSERT INTO send (scope, application_id, item_key, name, test, status, at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'sent', ?, ?)",
-                (scope, application_id, item_key, name, int(test), _iso(now), _iso(now)))
+                "INSERT INTO send (scope, application_id, item_key, name, test, status, at, updated_at, "
+                "country, company, item_json) VALUES (?, ?, ?, ?, ?, 'sent', ?, ?, ?, ?, ?)",
+                (scope, application_id, item_key, name, int(test), _iso(now), _iso(now), country, company, item_json))
             return cursor.lastrowid
 
     def update_send(self, send_id: int, status: str, now: datetime, *, record_id: str | None = None,
@@ -251,10 +273,11 @@ class Ledger:
         return self.db.execute("SELECT * FROM replay_reply WHERE reply_id=?", (reply_id,)).fetchone()
 
     def mark_replay_reply(self, reply_id: str, outcome: str, application_id: str | None,
-                          sent_at: datetime | None, now: datetime) -> None:
+                          sent_at: datetime | None, now: datetime, authored: tuple[str, ...] = ()) -> None:
         with self.tx() as db:
-            db.execute("INSERT OR REPLACE INTO replay_reply VALUES (?, ?, ?, ?, ?)",
-                       (reply_id, outcome, application_id, _iso(sent_at) if sent_at else None, _iso(now)))
+            db.execute("INSERT OR REPLACE INTO replay_reply VALUES (?, ?, ?, ?, ?, ?)",
+                       (reply_id, outcome, application_id, _iso(sent_at) if sent_at else None, _iso(now),
+                        json.dumps(list(authored), ensure_ascii=False)))
 
     def replay_replies(self) -> list[sqlite3.Row]:
         return list(self.db.execute("SELECT * FROM replay_reply ORDER BY reply_id"))
@@ -268,14 +291,17 @@ class Ledger:
                        (application_id, reply_id, _iso(now)))
 
     def replay_parsed(self) -> int:
-        return self.db.execute("SELECT COUNT(*) FROM replay_app").fetchone()[0]
+        """计入回放上限的申请数：读不出、带附件、切不准等未调用解析的不计。"""
+        return self.db.execute(
+            "SELECT COUNT(*) FROM replay_app WHERE status NOT IN "
+            "('unreadable', 'attachments', 'no_separation', 'no_body', 'no_reply_time')").fetchone()[0]
 
     def finish_replay(self, application_id: str, status: str, country: str | None, failure: str | None,
                       items: list[tuple]) -> None:
         with self.tx() as db:
             db.execute("UPDATE replay_app SET status=?, country=?, failure=? WHERE application_id=?",
                        (status, country, failure, application_id))
-            db.executemany("INSERT OR REPLACE INTO replay_item VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            db.executemany("INSERT OR REPLACE INTO replay_item VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            [(application_id, *item) for item in items])
 
     def replay_apps(self) -> list[sqlite3.Row]:

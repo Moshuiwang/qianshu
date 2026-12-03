@@ -32,9 +32,10 @@ def test_html_only_reply_needs_cut():
     assert not verdict.approved and verdict.authored is None
 
 
-def test_plain_part_preferred_over_html():
+def test_every_visible_part_must_be_cut():
+    """审核 P1-2 改判：纯文本段与 HTML 段一起判，任一段切不准就不算同意。"""
     verdict = judge_reply((("text/plain", "同意"), ("text/html", "<div data-x='1'>同意</div>")))
-    assert verdict.approved and verdict.authored == "同意"
+    assert not verdict.approved
 
 
 def test_every_plain_part_must_agree():

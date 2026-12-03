@@ -33,6 +33,8 @@ class Parsed:
     drafts: tuple[Any, ...]
     country: str | None = None
     failure: str | None = None
+    # 与 drafts 一一对应的原始 (开始, 结束) 日期，取自未经 R1 改写的解析草稿（审核 P1-5）。
+    original_dates: tuple[tuple[str | None, str | None], ...] = ()
 
 
 class ParserPort(Protocol):
@@ -101,6 +103,10 @@ class PlanItem:
     shift_days: int | None = None
     original_start: str | None = None
     original_end: str | None = None
+    # G626：同一公司已有使用同一标签的政策（记录 ID, 开始日期, 结束日期）。演练 / 测试档 plan 不拦截，
+    # 在可建条目上带回；正式档拦截时（原因码以「平台已有同标签政策」开头）也尽量带回。S-1-2 的
+    # Buildable.existing_same_tag 与 Skip.existing 都映射到这里。
+    existing_same_tag: tuple[tuple[str | None, str | None, str | None], ...] = ()
 
 
 def shift_to_today(start: str, end: str | None, today: date) -> tuple[str, str | None, int]:
@@ -184,11 +190,14 @@ CompareResult = Union[Comparison, NotFound, Failed, Unknown]
 
 
 class MingdaoPort(Protocol):
-    def plan(self, drafts: Sequence[Any], mode: Mode, country: str | None, today: date) -> Plan:
+    def plan(self, drafts: Sequence[Any], mode: Mode, country: str | None, today: date,
+             original_dates: Sequence[tuple[str | None, str | None]] = ()) -> Plan:
         """只读：逐条判可建 / 不建（含按名称查重）。dryrun 下也会调用。
 
         today 为 R1～R8 的日期基准（G622）：演练档 = 同意回复发送日；测试档 = 真实当天，且先平移日期
         （见 PlanItem.shift_days）；正式档 = 真实当天，不平移。
+        original_dates 与 drafts 一一对应，是未经 R1 改写的原始起止日期；测试档必须以它为平移基准，
+        平移后再跑 R1～R8。主路会核对 PlanItem.original_start 属于这些原始开始日期。
         """
 
     def create(self, item: PlanItem, approval_url: str | None) -> CreateResult:
@@ -273,10 +282,13 @@ class ResultUnknown:
 
 @dataclass(frozen=True)
 class StopWrite:
+    """回读不一致或无法完成：已置停写位。test=True 时该测试单保留不删，交守望者核对。"""
+
     application_id: str
     name: str
     record_id: str
     fields: tuple[str, ...]
+    test: bool = False
 
 
 @dataclass(frozen=True)
@@ -351,5 +363,9 @@ class MailReader(Protocol):
         """按 UID 闭区间只取索引头部。"""
 
     def body_parts(self, folder: str, uidvalidity: int, uid: int) -> tuple[tuple[str, str], ...]:
-        """按 UID 只读取正文文本段；UIDVALIDITY 与索引不符时抛 MailError。"""
+        """按 UID 只读取正文文本段。连接层或整箱问题（含 UIDVALIDITY 与索引不符）抛 MailUnavailable，
+        整轮重试；单封确定读不出抛其他 MailError，主路按 Message-ID 登记「读不出，交人工」。"""
+
+    def attachments(self, folder: str, uidvalidity: int, uid: int) -> tuple[tuple[str, int], ...]:
+        """按 BODYSTRUCTURE 列出解析不了的附件与内嵌业务图片 (类型, 字节数)；签名小图已排除。"""
 

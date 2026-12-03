@@ -36,7 +36,7 @@
 | `reply_sent_at` | str \| null | 回复 Date 头的 UTC ISO 时刻 |
 | `today` | str \| null | 本封判定基准日（G622：同意回复发送时刻的 UTC 日期），R1～R8 均以它为准 |
 | `country` | str \| null | plan 给出的国家，缺省取解析结果 |
-| `status` | str | `parsed` / `parse_failed` / `plan_failed` / `no_body` / `no_reply_time` |
+| `status` | str | `parsed` / `parse_failed` / `plan_failed` / `no_body` / `no_reply_time`；另在台账 replay_app 中记 `unreadable`（读不出）/ `attachments`（含附件或图片，交人工）/ `no_separation`（新写部分与原文没有分隔），这三类不产出 json |
 | `failure` | str \| null | 非 parsed 时的原因文字 |
 | `items` | list | 每条草稿一项，见下 |
 
@@ -56,6 +56,7 @@
 | `missing` | list[str] | 缺的前置 |
 | `tags` | list | 每个标签 `{name, created_at, status}`：`created_at` 为标签行创建时间（UTC ISO，查不到为 null）；`status` 为 `available`（早于同意回复时间，同意时刻可查到）/ `missing`（当时缺标签）/ `unknown`（回复时间未知） |
 | `values` | object | 拟写入值（字段名 → 值） |
+| `same_tag` | object \| null | G626：正式档会被同标签门禁拦下的条目（`PlanItem.existing_same_tag` 非空，或不建原因以「平台已有同标签政策」开头）：`{verdict, records, periods}`；`verdict` 为 `renewal`（与现有同标签政策日期都不重叠，实为续期）/ `overlap` / `unknown`（拿不到日期，无法判定）；`records` 为 (记录 ID, 开始, 结束)；日期取 `existing_same_tag`，其次 compare_existing 的 start_date / end_date 现值 |
 | `name_check` | object \| null | G624：`{robot, configurator, match}`，机器人政策名 / 对照记录（配置人最终名）/ 按 `name_key`（NFKC、空白折叠）归一后是否一致；对照不到为 null |
 | `comparison` | object \| null | 每条都尝试对照（同名命中或其他方式可对照到）；对照不到且非 duplicate 时为 null；`{status, record_id, fields[], reason?}`；`status` 为 `compared` / `not_found` / `failed` / `unknown`；`fields[]` 为 `{field, status, planned, existing}`，`status` 为 `same`（相同）/ `different`（不同）/ `missing`（对照记录缺该字段） |
 
@@ -70,8 +71,9 @@
 | `generated_at` | UTC ISO 时刻 |
 | `source` | `window`（回放窗口）/ `targets`（登记目标） |
 | `window_days` / `replay_limit` | 本轮参数 |
-| `replies` | 回复计数，按逻辑回复（同一 Message-ID 的多份副本算一封）：`logical`（逻辑回复数）、`extra_copies`（多出的副本份数，另列）、`approved`、`unmatched`（判为同意但对不上原申请）、`not_approved`、`not_owner`、`missing_target` |
+| `replies` | 回复计数，按逻辑回复（同一 Message-ID 的多份副本算一封）：`logical`（逻辑回复数）、`extra_copies`（多出的副本份数，另列）、`approved`、`unmatched`（判为同意但对不上原申请）、`not_approved`、`not_owner`、`not_unique`（收件箱同一 Message-ID 多份）、`unreadable`（读不出）、`missing_target` |
 | `applications` | `parsed`（完成）、`failed`（按 status 计数）、`interrupted`（已占用但中途中断，不重跑） |
+| `same_tag` | G626：`{blocked, renewal, overlap, undetermined}`，正式档会被同标签门禁拦下的条数（演练档 plan 不拦，按 existing_same_tag 计），其中续期 / 重叠 / 无法判定 |
 | `limit_reached` / `remaining` | 是否达到回放上限、剩余未跑封数；达到时另有 `note`：「已达回放上限，余 N 封未跑」 |
 | `by_country` / `by_combo` / `by_company` | 键为国家（缺省「国家不明」）/「政策类型 × 优惠类型」/ 公司（缺省「公司不明」）；值为 `{items, buildable, blocked, rate, compared, compared_with_diff, names_compared, names_matched, name_match_rate, reasons{原因码: 计数}, categories{needs_applicant, needs_configurer, other}, tags_total, tags_available, tags_unknown, tag_rate}`；`rate` = buildable / items，对照（duplicate）条目不计入 blocked；`tag_rate` = tags_available / (tags_total − tags_unknown)，即「同意时刻标签可查率」；`name_match_rate` = names_matched / names_compared（G624，按公司看 `by_company`） |
 
@@ -88,5 +90,16 @@
 - 「今天」（G622）：演练档 = 同意回复发送时刻的 UTC 日期；测试档 = 真实当天，plan 用 `ports.shift_to_today`
   把起止日期整体平移到今天起算后照常判 R1～R8，`Built` 事件带 `shift_days`、`original_start`、`original_end`；
   正式档 = 真实当天，不平移（带平移信息的条目不建）。
-- 「已发送」同一 Message-ID 多份副本只处理一次。
+- 「已发送」同一 Message-ID 多份副本只处理一次；收件箱同一 Message-ID 多于一份时不建（「申请邮件不唯一，交人工」）。
+- 判同意时纯文本段与 HTML 段一起判：任一段切不准、为空、含否定 / 疑问 / 条件句式，或各段不一致，都不算同意。
+  排除词在附录 A1 的 9 个之外另有「不予同意」「拒绝同意」「不太同意」；「待…同意」「如果…同意」「同意后再」判为不确定。
+  任意「… wrote:」「…写道：」行按引文头处理；含「回复的原邮件 / 转发的原邮件」但写法不规范的行、
+  新写部分里出现原申请整行文字（没有分隔）都判为切不准。
+- 原申请含解析不了的附件或内嵌业务图片（签名小图按 image/* 且小于 30000 字节排除）：存档前停下，「申请含附件 / 图片未解析，交人工」。
+- 单封确定读不出（MIME 解析失败等）：按 Message-ID 登记「邮件读不出，交人工」，提示一次后继续；连接层失败整轮重试。
+- 每轮开头收尾：`sent` 无记录 ID → 按名回读一次报结果未知，不重发；`created` 未回读 → 补回读，不一致置停写位；
+  测试单 `match` 未删 → 删一次；`deleting` → 报删除结果未知，不重发；申请已占用但未完成 → 发一次「申请已占用但未完成：需人工核对」。
+  重启后条目从台账还原（`payload=None`），回读端口须能按 `values` 核对，做不到返回 Failed / Unknown（按不一致处理）。
+- 测试单回读不一致或无法完成：保留不删，台账状态 `pending_guardian`（待守望者核对，`status` 命令可见），置停写位，群告警只附名称与不一致字段名。
+- 测试档平移基准取未经 R1 改写的原始起止日期（`Parsed.original_dates` → `plan(..., original_dates)`），主路核对 `original_start` 属于原始开始日期。
 - 测试批与正式批同一条路（G610）：先建存档（测试批标【测试】），任务审批链接填本批存档链接；存档失败或结果未知整批不建，链接为空不调 create。

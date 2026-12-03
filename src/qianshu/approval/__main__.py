@@ -44,6 +44,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"停写位：{'生效（' + active['set_at'] + '）' if active else '无'}")
             print(f"测试档本轮已建：{ledger.test_sends_since_reset()}")
             print(f"建单记录：{len(ledger.sends())} 条；回放已解析：{ledger.replay_parsed()} 封")
+            for row in ledger.sends():
+                if row["status"] == "pending_guardian":
+                    print(f"待守望者核对：测试单 {row['name']}，记录 {row['record_id']}，不一致字段 {row['detail']}")
     finally:
         ledger.close()
     return 0

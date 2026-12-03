@@ -44,12 +44,16 @@ class FakeMail:
         self.fail = False
         self.header_calls = 0
         self.body_calls = 0
+        self.attachments_by_mid: dict[str, list] = {}
+        self.broken: dict[str, Exception] = {}
 
     def add(self, folder: str, mid: str, sender: str, when: datetime, body: str = "",
-            reply_to: str | None = None, kind: str = "text/plain") -> int:
+            reply_to: str | None = None, kind: str = "text/plain", parts: tuple | None = None) -> int:
         box = self.folders[folder]
         uid = box.uidnext
-        box.messages[uid] = (raw_headers(mid, sender, when, reply_to), ((kind, body),) if body else ())
+        if parts is None:
+            parts = ((kind, body),) if body else ()
+        box.messages[uid] = (raw_headers(mid, sender, when, reply_to), parts, mid)
         return uid
 
     def application(self, mid: str, text: str = "申请正文：合成政策一条", when: datetime = T0) -> None:
@@ -74,8 +78,15 @@ class FakeMail:
         self.body_calls += 1
         box = self.folders[folder]
         if box.uidvalidity != uidvalidity:
-            raise MailError("编号有效期变化")
+            raise MailUnavailable("编号有效期变化")
+        error = self.broken.get(box.messages[uid][2])
+        if error is not None:
+            raise error
         return box.messages[uid][1]
+
+    def attachments(self, folder, uidvalidity, uid):
+        box = self.folders[folder]
+        return tuple(self.attachments_by_mid.get(box.messages[uid][2], ()))
 
     @contextmanager
     def open(self):
@@ -119,15 +130,18 @@ class FakeMingdao:
         self.existing_names: dict[str, str] = {}
         self._next = 100
 
-    def plan(self, drafts, mode, country, today):
+    def plan(self, drafts, mode, country, today, original_dates=()):
         self.calls.append(("plan", mode, today))
+        self.original_dates = original_dates
         items = list(self.items)
         if mode is Mode.TEST:
             shifted = []
-            for i in items:
-                start, end, days = shift_to_today(i.values["start_date"], i.values["end_date"], today)
-                i = replace(i, name=TEST_PREFIX + i.name, shift_days=days, original_start=i.values["start_date"],
-                            original_end=i.values["end_date"],
+            for index, i in enumerate(items):
+                base = original_dates[index] if index < len(original_dates) else (
+                    i.values["start_date"], i.values["end_date"])
+                start, end, days = shift_to_today(base[0], base[1], today)
+                i = replace(i, name=TEST_PREFIX + i.name, shift_days=days, original_start=base[0],
+                            original_end=base[1],
                             values={**i.values, "start_date": start, "end_date": end})
                 shifted.append(i)
             items = shifted

@@ -15,7 +15,8 @@ _HEADERS = BytesHeaderParser(policy=policy.default)
 _PARSER = BytesParser(policy=policy.default)
 _MESSAGE_ID = re.compile(r"<[!-;=?-~]+>")
 _QUOTE_PREFIXES = (">", "＞")
-_ATTRIBUTION = re.compile(r"(?:On .+ wrote\s*:|.+写道\s*[:：])", re.IGNORECASE)
+# 任意「… wrote:」「…写道：」行都当作引文头（#221 审核 P2-2，更保守）。
+_ATTRIBUTION = re.compile(r"(?:.*\bwrote\s*[:：]|.+写道\s*[:：])", re.IGNORECASE)
 _DIVIDER = re.compile(
     r"(?:-{4,}|(?:-{2,}\s*)?(?:original message|(?:begin )?forwarded message|原始邮件|转发邮件)"
     r"\s*(?:-{2,}|[:：])?)",
@@ -304,6 +305,9 @@ def authored_reply(kind: str, content: str) -> str | None:
             return None
         if _REPLY_ORIGINAL_DIVIDER.fullmatch(stripped):
             return "\n".join(lines[:index]).strip()
+        if "回复的原邮件" in stripped or "转发的原邮件" in stripped:
+            # 含这类字样但写法不规范（全角破折号、与正文同行等），边界确定不了。
+            return None
         if _DIVIDER.fullmatch(stripped) or _ATTRIBUTION.fullmatch(stripped):
             # 连续分隔线可来自同一个 HTML 回复头（如 hr 紧接 Outlook 回复头）。
             for offset in range(index + 1, len(lines)):

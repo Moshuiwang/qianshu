@@ -22,7 +22,8 @@ from typing import TYPE_CHECKING, Any
 
 from ..mail.message import request_text
 from .redact import redact_quoted_headers
-from .judge import judge_reply
+from ..mail.imap import MailError, MailUnavailable
+from .judge import contains_original, judge_reply
 from .ports import (
     NEEDS_APPLICANT, NEEDS_CONFIGURER, OTHER_REASON, Comparison, DrillSummary, Failed, MailReader, NotFound,
     PlanItem, name_key, reason_category,
@@ -70,16 +71,26 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
         if row.sender != engine.owner:
             ledger.mark_replay_reply(row.message_id, "not_owner", None, row.sent_at, engine.now())
             continue
-        verdict = judge_reply(reader.body_parts("sent", validity["sent"], row.uid))
+        authored: tuple[str, ...] = ()
+        try:
+            verdict = judge_reply(reader.body_parts("sent", validity["sent"], row.uid))
+        except MailUnavailable:
+            raise
+        except MailError:
+            ledger.mark_replay_reply(row.message_id, "unreadable", None, row.sent_at, engine.now())
+            continue
         if not verdict.approved:
             outcome, app_id = "not_approved", None
         else:
+            authored = verdict.authored_parts
             app_row = ledger.find("inbox", row.in_reply_to) if row.in_reply_to else None
             if app_row is None or not app_row.message_id:
                 outcome, app_id = "unmatched", None
+            elif ledger.count("inbox", app_row.message_id) > 1:
+                outcome, app_id = "not_unique", app_row.message_id
             else:
                 outcome, app_id = "approved", app_row.message_id
-        ledger.mark_replay_reply(row.message_id, outcome, app_id, row.sent_at, engine.now())
+        ledger.mark_replay_reply(row.message_id, outcome, app_id, row.sent_at, engine.now(), authored)
 
     # 第二段：按申请去重后逐封解析、plan、对照，受回放上限约束。
     pending: dict[str, Any] = {}
@@ -95,9 +106,23 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
         app_row = ledger.find("inbox", app_id)
         if app_row is None:
             continue  # 索引正在重建，下轮再跑。
-        text = redact_quoted_headers(request_text(reader.body_parts("inbox", validity["inbox"], app_row.uid)))
+        try:
+            attachments = reader.attachments("inbox", validity["inbox"], app_row.uid)
+            raw = "" if attachments else request_text(reader.body_parts("inbox", validity["inbox"], app_row.uid))
+        except MailUnavailable:
+            raise
+        except MailError:
+            ledger.claim_replay(app_id, reply["reply_id"], engine.now())
+            ledger.finish_replay(app_id, "unreadable", None, "邮件读不出，交人工", [])
+            continue
         ledger.claim_replay(app_id, reply["reply_id"], engine.now())
-        _replay_one(engine, app_id, reply, text)
+        if attachments:
+            ledger.finish_replay(app_id, "attachments", None, "申请含附件 / 图片未解析，交人工", [])
+            continue
+        if contains_original(tuple(json.loads(reply["authored_json"] or "[]")), raw):
+            ledger.finish_replay(app_id, "no_separation", None, "新写部分与原文之间没有分隔", [])
+            continue
+        _replay_one(engine, app_id, reply, redact_quoted_headers(raw))
     remaining = sum(1 for app_id in pending if ledger.replay_app(app_id) is None)
     if remaining and ledger.replay_parsed() >= settings.replay_limit:
         limit_reached = True
@@ -152,7 +177,8 @@ def _replay_one(engine: Engine, app_id: str, reply: Mapping[str, Any], text: str
                                  item.reason_code, item.reason, compared, item.company, entry["category"] or "",
                                  len(statuses), statuses.count("available"), statuses.count("unknown"),
                                  int(entry["name_check"] is not None),
-                                 int(bool(entry["name_check"] and entry["name_check"]["match"]))))
+                                 int(bool(entry["name_check"] and entry["name_check"]["match"])),
+                                 entry["same_tag"]["verdict"] if entry["same_tag"] else ""))
     status = "done" if record["status"] == "parsed" else record["status"]
     engine.ledger.finish_replay(app_id, status, record["country"], record["failure"], rows)
     directory = engine.settings.drill_dir
@@ -195,6 +221,7 @@ def _item(engine: Engine, item: PlanItem, approved_at: datetime | None = None) -
         "comparison": None,
         "name_check": None,
     }
+    entry["same_tag"] = _same_tag(item, None)
     compared = "none"
     # G624：每条都尝试对照（同名命中或其他方式可对照到的记录）。
     try:
@@ -206,6 +233,8 @@ def _item(engine: Engine, item: PlanItem, approved_at: datetime | None = None) -
                   for f in result.fields]
         entry["comparison"] = {"status": "compared", "record_id": result.record_id, "fields": fields}
         compared = "same" if all(f.status == "same" for f in result.fields) else "diff"
+        if entry["same_tag"] is not None and entry["same_tag"]["verdict"] == "unknown":
+            entry["same_tag"] = _same_tag(item, result)
         if result.existing_name is not None:
             entry["name_check"] = {"robot": item.name, "configurator": result.existing_name,
                                    "match": name_key(item.name) == name_key(result.existing_name)}
@@ -219,6 +248,44 @@ def _item(engine: Engine, item: PlanItem, approved_at: datetime | None = None) -
                                "reason": getattr(result, "reason", "")}
         compared = status
     return entry, compared
+
+
+SAME_TAG_PREFIX = "平台已有同标签政策"
+
+
+def _day(value: Any):
+    try:
+        return datetime.fromisoformat(str(value)[:10]).date() if value else None
+    except ValueError:
+        return None
+
+
+def _same_tag(item: PlanItem, comparison: Comparison | None) -> dict[str, Any] | None:
+    """G626：统计「正式档会被同标签门禁拦下」的条目，并判它是否其实是续期（与现有同标签政策起止日期都不重叠）。
+
+    命中条件：PlanItem.existing_same_tag 非空（演练档 plan 不拦，在可建条目上带回），或不建原因以
+    「平台已有同标签政策」开头。现有记录日期取 existing_same_tag；没有时取 compare_existing 的
+    start_date / end_date 现值；任一侧日期拿不到即「无法判定」。
+    """
+    flagged = any((text or "").startswith(SAME_TAG_PREFIX) for text in (item.reason_code, item.reason))
+    records = [tuple(record) for record in item.existing_same_tag]
+    if not records and not flagged:
+        return None
+    periods = [(record[1], record[2]) for record in records if len(record) >= 3]
+    if not periods and comparison is not None:
+        found = {f.field: f.existing for f in comparison.fields}
+        if "start_date" in found or "end_date" in found:
+            periods = [(found.get("start_date"), found.get("end_date"))]
+    start, end = _day(item.values.get("start_date")), _day(item.values.get("end_date"))
+    spans = [(_day(a), _day(b)) for a, b in periods]
+    if start is None or end is None or not spans or any(a is None or b is None for a, b in spans):
+        verdict = "unknown"
+    elif all(b < start or a > end for a, b in spans):
+        verdict = "renewal"
+    else:
+        verdict = "overlap"
+    return {"verdict": verdict, "records": [list(record) for record in records],
+            "periods": [[a, b] for a, b in periods]}
 
 
 def _bucket() -> dict[str, Any]:
@@ -272,6 +339,11 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
             names = bucket["names_compared"]
             bucket["name_match_rate"] = round(bucket["names_matched"] / names, 4) if names else None
             bucket["reasons"] = dict(bucket["reasons"])
+    same_tag = defaultdict(int)
+    for row in ledger.replay_items():
+        if row["same_tag"]:
+            same_tag["blocked"] += 1
+            same_tag[row["same_tag"]] += 1
     copies = ledger.sent_copies()
     replayed = [row["reply_id"] for row in ledger.replay_replies() if row["outcome"] != "missing_target"]
     stats = {
@@ -287,6 +359,8 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
             "unmatched": replies["unmatched"],
             "not_approved": replies["not_approved"],
             "not_owner": replies["not_owner"],
+            "not_unique": replies["not_unique"],
+            "unreadable": replies["unreadable"],
             "missing_target": replies["missing_target"],
         },
         "applications": {
@@ -294,6 +368,8 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
             "failed": dict(failed),
             "interrupted": interrupted,
         },
+        "same_tag": {"blocked": same_tag["blocked"], "renewal": same_tag["renewal"],
+                     "overlap": same_tag["overlap"], "undetermined": same_tag["unknown"]},
         "limit_reached": limit_reached,
         "remaining": remaining,
         "by_country": {key: dict(value) for key, value in sorted(by_country.items())},
@@ -317,6 +393,9 @@ def default_markdown(record: Mapping[str, Any]) -> str:
         if item["tags"]:
             marks = {"available": "同意时刻可查到", "missing": "当时缺标签", "unknown": "未知"}
             lines.append("- 标签：" + "；".join(f"{t['name']}（{marks[t['status']]}）" for t in item["tags"]))
+        if item.get("same_tag"):
+            marks = {"renewal": "续期（与现有同标签政策日期不重叠）", "overlap": "日期重叠", "unknown": "无法判定"}
+            lines.append(f"- 同标签拦截：{marks[item['same_tag']['verdict']]}")
         if item["missing"]:
             lines.append(f"- 缺的前置：{'、'.join(item['missing'])}")
         if item["comparison"]:

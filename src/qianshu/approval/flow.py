@@ -1,11 +1,13 @@
 """060 主路：由「已发送」同意回复驱动的单线程建单（Trace #221 §0、附录 A1–A3）。
 
-一轮 run_once：只读同步头部索引 → 按档位挑回复 → 关键词判同意 → 找所回复的收件箱申请 →
-解析 → plan → 演练（写入 0）/ 测试（至多 1 张，建后删一次）/ 正式（存档后逐条串行建单）。
+一轮 run_once：先收尾台账里未完成的申请 → 只读同步头部索引 → 按档位挑回复 → 关键词判同意 →
+找所回复的收件箱申请 → 解析 → plan → 演练（写入 0）/ 测试（至多 1 张，回读一致才删一次）/
+正式（存档后逐条串行建单）。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -14,26 +16,52 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from ..config import ApprovalSettings
-from ..mail.imap import MailError
+from ..mail.imap import MailError, MailUnavailable
 from ..mail.message import request_text
 from . import drill
-from .judge import judge_reply
+from .judge import contains_original, judge_reply
 from .ledger import HeaderRow, Ledger
 from .mailbox import sync_index
-from .redact import redact_quoted_headers
 from .ports import (
     TEST_PREFIX, ArchiveBatch, ArchiveOutcome, ArchivePort, Built, Created, DailyParseLimit, Failed, Link,
     MailReader, Match, MingdaoPort, Mode, NotApproved, NotBuilt, NotFound, Parsed, ParserPort, Plan, PlanItem,
-    ReadFailing, ReadRecovered, ReportPort, ResultUnknown, StopWrite, TestDeleteResult, Unknown, reason_category,
+    Mismatch, ReadFailing, ReadRecovered, ReportPort, ResultUnknown, StopWrite, TestDeleteResult, Unknown, name_key,
+    reason_category,
 )
+from .redact import redact_quoted_headers
 
 _LOG = logging.getLogger(__name__)
 READ_FAILURE_NOTICE = timedelta(hours=1)
 WHOLE = "整封"
+UNREADABLE = "邮件读不出，交人工"
+ATTACHMENTS = "申请含附件 / 图片未解析，交人工"
+NOT_UNIQUE = "申请邮件不唯一，交人工"
+ORPHAN = "申请已占用但未完成：需人工核对"
+PARTIAL = "重启前本批未处理完，未发出的条目需人工核对"
+NO_SEPARATION = "新写部分与原文之间没有分隔，切不准，交人工"
+PENDING_GUARDIAN = "pending_guardian"  # 测试单回读不一致：保留不删，待守望者核对
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _item_json(item: PlanItem) -> str:
+    return json.dumps({"key": item.key, "name": item.name, "country": item.country,
+                       "policy_type": item.policy_type, "benefit_type": item.benefit_type,
+                       "company": item.company, "values": dict(item.values),
+                       "shift_days": item.shift_days, "original_start": item.original_start,
+                       "original_end": item.original_end}, ensure_ascii=False, default=str)
+
+
+def _item_from_ledger(row: Any) -> PlanItem:
+    """重启后从台账还原条目（payload 为 None）；回读端口须能按 values 核对，做不到就返回 Failed/Unknown。"""
+    data = json.loads(row["item_json"] or "{}")
+    return PlanItem(key=row["item_key"], name=row["name"], country=data.get("country"),
+                    policy_type=data.get("policy_type"), benefit_type=data.get("benefit_type"),
+                    values=data.get("values") or {}, buildable=True, company=data.get("company"),
+                    shift_days=data.get("shift_days"), original_start=data.get("original_start"),
+                    original_end=data.get("original_end"))
 
 
 class Engine:
@@ -60,6 +88,8 @@ class Engine:
     def run_once(self) -> None:
         if self.mode is Mode.OFF:
             return
+        if self.mode is not Mode.DRYRUN:
+            self.recover()
         try:
             with self.open_mail() as reader:
                 validity = sync_index(reader, self.ledger, self.report)
@@ -91,6 +121,36 @@ class Engine:
         if state and state[1]:
             self.report(ReadRecovered(state[0], self.now()))
 
+    # ---------- 收尾（审核 P1-1）：每轮开头扫台账，单线程下此刻没有进行中的申请 ----------
+    def recover(self) -> None:
+        for row in self.ledger.sends():
+            status = row["status"]
+            if status not in ("sent", "created", "deleting") and not (status == "match" and row["test"]):
+                continue
+            item = _item_from_ledger(row)
+            app = self.ledger.application_row(row["scope"], row["application_id"])
+            authored = app["authored"] if app is not None else ""
+            if status == "sent":
+                # 发出后结果不明：不重发，只按名称回读一次并汇报。
+                self.ledger.update_send(row["id"], "unknown", self.now(), detail="重启前结果未知")
+                self.report(ResultUnknown(row["application_id"], row["name"], self._lookup(item), authored))
+            elif status == "created":
+                matched = self._readback(row["id"], row["application_id"], item, row["record_id"],
+                                         bool(row["test"]), authored)
+                if matched and row["test"]:
+                    self._delete_once(row["id"], item, row["record_id"])
+            elif status == "match":
+                self._delete_once(row["id"], item, row["record_id"])
+            else:  # deleting：删除请求可能已发出，不重发
+                self.ledger.update_send(row["id"], "delete_unknown", self.now(), detail="重启前删除结果未知")
+                self.report(TestDeleteResult(row["name"], row["record_id"], "unknown", "重启前删除结果未知，不重发"))
+        for app in self.ledger.unfinished_applications():
+            has_sends = any(r["application_id"] == app["application_id"] and r["scope"] == app["scope"]
+                            for r in self.ledger.sends())
+            self.report(NotBuilt(app["reply_id"], app["application_id"],
+                                 ((WHOLE, PARTIAL if has_sends else ORPHAN),), app["authored"]))
+            self.ledger.finish_application(app["scope"], app["application_id"])
+
     # ---------- 测试 / 正式：挑回复 ----------
     def _approvals(self, reader: MailReader, validity: dict[str, int]) -> None:
         scope = self.mode.value
@@ -117,7 +177,14 @@ class Engine:
             seen.add(row.message_id)
             if self.ledger.reply_done(scope, row.message_id):
                 continue
-            self._handle(reader, validity, scope, row)
+            try:
+                self._handle(reader, validity, scope, row)
+            except MailUnavailable:
+                raise  # 连接层：整轮重试
+            except MailError:
+                # 单封确定读不出：登记交人工，提示一次，继续下一封（审核 P1-7）。
+                self.report(NotBuilt(row.message_id, None, ((WHOLE, UNREADABLE),)))
+                self.ledger.mark_reply(scope, row.message_id, "unreadable", self.now())
 
     def _handle(self, reader: MailReader, validity: dict[str, int], scope: str, row: HeaderRow) -> None:
         reply = row.message_id
@@ -133,52 +200,59 @@ class Engine:
             self.ledger.mark_reply(scope, reply, "not_approved", self.now())
             return
         authored = verdict.authored or ""
+
+        def stop(reason: str, outcome: str, app_id: str | None) -> None:
+            self.report(NotBuilt(reply, app_id, ((WHOLE, reason),), authored))
+            self.ledger.mark_reply(scope, reply, outcome, self.now())
+
         app_row = self.ledger.find("inbox", row.in_reply_to) if row.in_reply_to else None
         if app_row is None or not app_row.message_id:
-            self.report(NotBuilt(reply, None, ((WHOLE, "找不到所回复的收件箱申请邮件"),), authored))
-            self.ledger.mark_reply(scope, reply, "unmatched", self.now())
-            return
+            return stop("找不到所回复的收件箱申请邮件", "unmatched", None)
         app_id = app_row.message_id
+        if self.ledger.count("inbox", app_id) > 1:
+            return stop(NOT_UNIQUE, "not_unique", app_id)
         if self.ledger.application_claimed(scope, app_id):
-            self.report(NotBuilt(reply, app_id, ((WHOLE, "该申请已处理过，重复同意不再建单"),), authored))
-            self.ledger.mark_reply(scope, reply, "duplicate", self.now())
-            return
+            return stop("该申请已处理过，重复同意不再建单", "duplicate", app_id)
         if self.ledger.stop_active() is not None:
             # 不占用申请：守望者清除停写位后下一轮自动续上。
             if self.ledger.notice_once(f"stop:{scope}:{reply}", self.now()):
                 self.report(NotBuilt(reply, app_id, ((WHOLE, "停写位生效，待守望者核实清除后再处理"),), authored))
             return
         if self.mode is Mode.TEST and self.ledger.test_sends_since_reset() >= 1:
-            self.report(NotBuilt(reply, app_id, ((WHOLE, "测试档已建过 1 张，本轮不再建"),), authored))
-            self.ledger.mark_reply(scope, reply, "test_quota", self.now())
-            return
+            return stop("测试档已建过 1 张，本轮不再建", "test_quota", app_id)
         day = self.now().date().isoformat()
         if self.ledger.parses_on(day) >= self.settings.daily_parse_limit:
             # 不占用申请，次日自动续上；当日只提示一次。
             if self.ledger.notice_once(f"parse-limit:{day}", self.now()):
                 self.report(DailyParseLimit(day, self.settings.daily_parse_limit))
             return
-        text = redact_quoted_headers(request_text(reader.body_parts("inbox", validity["inbox"], app_row.uid)))
-        if not text.strip():
-            self.report(NotBuilt(reply, app_id, ((WHOLE, "申请邮件没有可读正文"),), authored))
-            self.ledger.mark_reply(scope, reply, "no_body", self.now())
+        if reader.attachments("inbox", validity["inbox"], app_row.uid):
+            return stop(ATTACHMENTS, "attachments", app_id)
+        raw = request_text(reader.body_parts("inbox", validity["inbox"], app_row.uid))
+        if not raw.strip():
+            return stop("申请邮件没有可读正文", "no_body", app_id)
+        if contains_original(verdict.authored_parts, raw):
+            self.report(NotApproved(reply, NO_SEPARATION, authored))
+            self.ledger.mark_reply(scope, reply, "no_separation", self.now())
             return
+        text = redact_quoted_headers(raw)
         # 之后不再读邮箱：占用申请、计数解析在同一事务里先落盘。
-        self.ledger.claim_application(scope, app_id, reply, self.now())
+        self.ledger.claim_application(scope, app_id, reply, self.now(), authored)
         today = self.now().date()  # 测试 / 正式档以真实当天为基准（G622）
         parsed = self.parse(text, today)
         if parsed.failure or not parsed.drafts:
             self.report(NotBuilt(reply, app_id, ((WHOLE, parsed.failure or "没有解析出政策"),), authored))
-            return
-        plan = self.plan(parsed, today)
-        if plan is None:
-            self.report(NotBuilt(reply, app_id, ((WHOLE, "建单前置核对异常"),), authored))
-            return
-        batch = ArchiveBatch(app_id, text, authored, plan.items)
-        if self.mode is Mode.TEST:
-            self._test(reply, batch, plan)
         else:
-            self._live(reply, batch, plan)
+            plan = self.plan(parsed, today)
+            if plan is None:
+                self.report(NotBuilt(reply, app_id, ((WHOLE, "建单前置核对异常"),), authored))
+            else:
+                batch = ArchiveBatch(app_id, text, authored, plan.items)
+                if self.mode is Mode.TEST:
+                    self._test(reply, batch, plan, parsed)
+                else:
+                    self._live(reply, batch, plan, parsed)
+        self.ledger.finish_application(scope, app_id)
 
     # ---------- 端口调用（异常一律走保守方向） ----------
     def parse(self, text: str, today: date) -> Parsed:
@@ -189,13 +263,14 @@ class Engine:
 
     def plan(self, parsed: Parsed, today: date) -> Plan | None:
         try:
-            return self.mingdao.plan(parsed.drafts, self.mode, parsed.country, today)
+            return self.mingdao.plan(parsed.drafts, self.mode, parsed.country, today, parsed.original_dates)
         except Exception:
             _LOG.warning("approval_plan_failed count=1")
             return None
 
-    def eligible(self, plan: Plan) -> tuple[list[PlanItem], list[tuple[str, str]]]:
-        names = Counter(item.name for item in plan.items)
+    def eligible(self, plan: Plan, parsed: Parsed) -> tuple[list[PlanItem], list[tuple[str, str]]]:
+        names = Counter(name_key(item.name) for item in plan.items)
+        originals = {start for start, _ in parsed.original_dates if start}
         ok, reasons = [], []
         for item in plan.items:
             if not item.buildable:
@@ -204,12 +279,14 @@ class Engine:
                     reason = f"{item.reason_code}｜{reason}"
             elif item.duplicate:
                 reason = "平台已有同名记录"
-            elif names[item.name] > 1:
+            elif names[name_key(item.name)] > 1:
                 reason = "同一申请内有重名条目"
             elif self.mode is Mode.TEST and not item.name.startswith(TEST_PREFIX):
                 reason = "测试单名称缺「【测试】」前缀"
             elif self.mode is Mode.TEST and item.shift_days is None:
                 reason = "测试单日期未平移到今天起算"
+            elif self.mode is Mode.TEST and originals and item.original_start not in originals:
+                reason = "测试单平移基准不是申请的原始日期"
             elif self.mode is Mode.LIVE and item.shift_days is not None:
                 reason = "正式单不得平移日期"
             elif self.mode is Mode.LIVE and item.name.startswith(TEST_PREFIX):
@@ -235,14 +312,15 @@ class Engine:
         return result
 
     def _create_one(self, scope: str, reply: str, batch: ArchiveBatch, item: PlanItem, test: bool,
-                    approval_url: str | None) -> str | None:
-        """登记「已发送」→ create（只发一次）→ 回读。返回记录 ID（建成时），否则 None。"""
+                    approval_url: str | None) -> tuple[int, str, bool] | None:
+        """登记「已发送」→ create（只发一次）→ 回读。建成返回 (登记号, 记录 ID, 回读是否一致)，否则 None。"""
         app_id = batch.application_id
         if not approval_url:
             # 测试单与正式单都填本批存档链接（G610）；链接为空直接判失败，不调用 create、不占额度。
             self.report(NotBuilt(reply, app_id, ((item.name, "存档链接为空，未建"),), batch.authored_reply))
             return None
-        send_id = self.ledger.register_send(scope, app_id, item.key, item.name, test, self.now())
+        send_id = self.ledger.register_send(scope, app_id, item.key, item.name, test, self.now(),
+                                            country=item.country, company=item.company, item_json=_item_json(item))
         try:
             result = self.mingdao.create(item, approval_url)
         except Exception:
@@ -257,20 +335,26 @@ class Engine:
             return None
         record_id = result.record_id
         self.ledger.update_send(send_id, "created", self.now(), record_id=record_id)
+        return send_id, record_id, self._readback(send_id, app_id, item, record_id, test, batch.authored_reply)
+
+    def _readback(self, send_id: int, app_id: str, item: PlanItem, record_id: str, test: bool,
+                  authored: str) -> bool:
         try:
             check = self.mingdao.readback(record_id, item)
         except Exception:
             check = Unknown("回读调用异常")
         if isinstance(check, Match):
             self.ledger.update_send(send_id, "match", self.now())
-            self.report(Built(app_id, item.name, record_id, test, batch.authored_reply,
+            self.report(Built(app_id, item.name, record_id, test, authored,
                               item.shift_days, item.original_start, item.original_end))
-        else:
-            fields = check.fields if hasattr(check, "fields") else ("回读未完成",)
-            self.ledger.set_stop(f"回读不一致：{item.name}", self.now())
-            self.ledger.update_send(send_id, "mismatch", self.now(), detail="、".join(fields))
-            self.report(StopWrite(app_id, item.name, record_id, tuple(fields)))
-        return record_id
+            return True
+        fields = tuple(check.fields) if isinstance(check, Mismatch) and check.fields else ("回读未完成",)
+        self.ledger.set_stop(f"回读不一致：{item.name}", self.now())
+        # 测试单回读不一致：保留不删，台账标「待守望者核对」，记下记录 ID 与不一致字段名（不记字段值）。
+        status = PENDING_GUARDIAN if test else "mismatch"
+        self.ledger.update_send(send_id, status, self.now(), detail="、".join(fields))
+        self.report(StopWrite(app_id, item.name, record_id, fields, test))
+        return False
 
     def _lookup(self, item: PlanItem) -> str:
         try:
@@ -282,8 +366,8 @@ class Engine:
         return "not_found" if isinstance(found, NotFound) else "unknown"
 
     # ---------- 测试档 ----------
-    def _test(self, reply: str, batch: ArchiveBatch, plan: Plan) -> None:
-        ok, reasons = self.eligible(plan)
+    def _test(self, reply: str, batch: ArchiveBatch, plan: Plan, parsed: Parsed) -> None:
+        ok, reasons = self.eligible(plan, parsed)
         if not ok:
             self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
             return
@@ -295,28 +379,28 @@ class Engine:
             why = "【测试】存档失败，本批不建" if isinstance(published, Failed) else "【测试】存档结果未知，本批不建"
             reasons = [(item.name, why), *reasons]
         else:
-            record_id = self._create_one("test", reply, batch, item, True, published.url)
-            if record_id is not None:
-                self._delete_once(item, record_id)
+            created = self._create_one("test", reply, batch, item, True, published.url)
+            if created is not None and created[2]:
+                # 只有回读一致才删；不一致已保留并置停写位（审核 P1-6）。
+                self._delete_once(created[0], item, created[1])
         if reasons:
             self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
 
-    def _delete_once(self, item: PlanItem, record_id: str) -> None:
+    def _delete_once(self, send_id: int, item: PlanItem, record_id: str) -> None:
+        # 先登记「删除已发出」，重启后见到这个状态不重发。
+        self.ledger.update_send(send_id, "deleting", self.now())
         try:
             result = self.mingdao.delete_test(record_id, item.name)
         except Exception:
             result = Unknown("删除调用异常")
         outcome = {"Deleted": "deleted", "Failed": "failed"}.get(type(result).__name__, "unknown")
         reason = getattr(result, "reason", "")
-        row = next((r for r in reversed(self.ledger.sends()) if r["record_id"] == record_id), None)
-        if row is not None:
-            self.ledger.update_send(row["id"], f"delete_{outcome}", self.now(),
-                                    detail=(row["detail"] or "") + (f"｜删除：{reason}" if reason else ""))
+        self.ledger.update_send(send_id, f"delete_{outcome}", self.now(), detail=reason or None)
         self.report(TestDeleteResult(item.name, record_id, outcome, reason))
 
     # ---------- 正式档 ----------
-    def _live(self, reply: str, batch: ArchiveBatch, plan: Plan) -> None:
-        ok, reasons = self.eligible(plan)
+    def _live(self, reply: str, batch: ArchiveBatch, plan: Plan, parsed: Parsed) -> None:
+        ok, reasons = self.eligible(plan, parsed)
         if ok and self.ledger.stop_active() is not None:
             reasons += [(item.name, "停写位生效") for item in ok]
             ok = []

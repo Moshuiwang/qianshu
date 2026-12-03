@@ -37,7 +37,7 @@ class PipelineParser:
             return Parsed(tuple(policies), failure="需人工核对全文")
         if not policies:
             return Parsed((), failure="没有解析出政策")
-        return Parsed(tuple(policies), country=_country(drafts))
+        return Parsed(tuple(policies), country=_country(drafts), original_dates=_original_dates(drafts, policies))
 
 
 def _country(drafts: Any) -> str | None:
@@ -49,3 +49,16 @@ def _country(drafts: Any) -> str | None:
             return None
         values.add(value)
     return values.pop() if len(values) == 1 else None
+
+
+def _value(draft: Any, name: str) -> str | None:
+    value = getattr(getattr(draft, name, None), "value", None)
+    return value if isinstance(value, str) else None
+
+
+def _original_dates(drafts: Any, policies: Any) -> tuple[tuple[str | None, str | None], ...]:
+    """解析草稿（未经 _review_mutex 与 R1 改写）与 policies 一一对应；数量不符时不给，plan 应拒绝平移。"""
+    drafts = list(drafts or ())
+    if len(drafts) != len(policies):
+        return ()
+    return tuple((_value(draft, "start_date"), _value(draft, "end_date")) for draft in drafts)
