@@ -238,6 +238,10 @@ class Engine:
                     approval_url: str | None) -> str | None:
         """登记「已发送」→ create（只发一次）→ 回读。返回记录 ID（建成时），否则 None。"""
         app_id = batch.application_id
+        if not approval_url:
+            # 测试单与正式单都填本批存档链接（G610）；链接为空直接判失败，不调用 create、不占额度。
+            self.report(NotBuilt(reply, app_id, ((item.name, "存档链接为空，未建"),), batch.authored_reply))
+            return None
         send_id = self.ledger.register_send(scope, app_id, item.key, item.name, test, self.now())
         try:
             result = self.mingdao.create(item, approval_url)
@@ -285,10 +289,15 @@ class Engine:
             return
         item, rest = ok[0], ok[1:]
         reasons += [(other.name, "测试档每次至多建 1 张") for other in rest]
-        self._publish(batch, True)
-        record_id = self._create_one("test", reply, batch, item, True, None)
-        if record_id is not None:
-            self._delete_once(item, record_id)
+        # 测试批与正式批同一条路：先建【测试】存档，任务审批链接填它；失败或未知整批不建（G610）。
+        published = self._publish(batch, True)
+        if not isinstance(published, Link):
+            why = "【测试】存档失败，本批不建" if isinstance(published, Failed) else "【测试】存档结果未知，本批不建"
+            reasons = [(item.name, why), *reasons]
+        else:
+            record_id = self._create_one("test", reply, batch, item, True, published.url)
+            if record_id is not None:
+                self._delete_once(item, record_id)
         if reasons:
             self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
 

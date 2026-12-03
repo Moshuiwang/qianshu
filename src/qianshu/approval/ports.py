@@ -192,7 +192,7 @@ class MingdaoPort(Protocol):
         """
 
     def create(self, item: PlanItem, approval_url: str | None) -> CreateResult:
-        """建一张「新建」单，只发一次。approval_url：live 为本批存档链接；test 为 None（照抄模板链接）。"""
+        """建一张「新建」单，只发一次。approval_url：本批存档链接（测试档为【测试】存档链接，G610），主路保证非空。"""
 
     def lookup(self, item: PlanItem) -> LookupResult:
         """只读：create 结果未知后按名称回读一次。"""

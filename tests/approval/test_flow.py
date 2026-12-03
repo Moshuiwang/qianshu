@@ -194,7 +194,7 @@ def test_test_mode_prefix_one_create_and_single_delete(world):
     _live_app(world, 1, when=T0 - timedelta(days=200))  # 历史回复，不受水位限制
     world.run(times=3)
     creates = [c for c in world.mingdao.calls if c[0] == "create"]
-    assert creates == [("create", TEST_PREFIX + "甲国-一", None)]
+    assert creates == [("create", TEST_PREFIX + "甲国-一", "https://docs.example.invalid/archive")]
     assert world.archive.calls == [("<app1@example.org>", True)]
     deletes = [c for c in world.mingdao.calls if c[0] == "delete"]
     assert deletes == [("delete", "rec101", TEST_PREFIX + "甲国-一")]
@@ -407,3 +407,28 @@ def test_application_headers_masked_before_parse(world):
     world.run()
     [text] = world.parser.calls
     assert "@" not in text and "名单甲" not in text and "正文" in text
+
+
+@pytest.mark.parametrize("result, why", [(Failed("合成失败"), "【测试】存档失败，本批不建"),
+                                         (Unknown("超时"), "【测试】存档结果未知，本批不建")])
+def test_test_mode_archive_failure_blocks_create(world, result, why):
+    """反向：测试档存档失败或未知 → create 0 次，额度不占用。"""
+    world.mode, world.targets = "test", ("<rep1@example.com>",)
+    world.archive.result = result
+    _live_app(world, 1)
+    world.run(times=2)
+    assert world.archive.calls == [("<app1@example.org>", True)]
+    assert world.mingdao.count("create") == 0 and world.mingdao.count("delete") == 0
+    assert world.reporter.of(NotBuilt)[0].reasons[0] == ("【测试】甲国-合成政策", why)
+    assert world.ledger.test_sends_since_reset() == 0
+
+
+@pytest.mark.parametrize("mode", ["test", "live"])
+def test_empty_archive_link_never_calls_create(world, mode):
+    from qianshu.approval.ports import Link
+    world.mode, world.targets = mode, (("<rep1@example.com>",) if mode == "test" else ())
+    world.archive.result = Link("")
+    _live_app(world, 1)
+    world.run()
+    assert world.mingdao.count("create") == 0 and world.ledger.sends() == []
+    assert any("存档链接为空" in r for e in world.reporter.of(NotBuilt) for _, r in e.reasons)
