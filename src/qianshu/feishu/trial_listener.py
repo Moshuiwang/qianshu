@@ -86,7 +86,8 @@ def send_trial_message(transport, content, request_id, card, check, fresh=False)
 
 
 _FRAGMENT = 8  # 与 Outlet.configure 的片段宽度一致
-_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}")
+_SECRET_KEY = re.compile(r"PASSWORD|SECRET|TOKEN|KEY|COOKIE|PASS\b|PWD", re.IGNORECASE)
 
 
 def checked_transport(settings, private_dir=None):
@@ -94,9 +95,9 @@ def checked_transport(settings, private_dir=None):
     credentials = {"FEISHU_APP_ID": settings.app_id, "FEISHU_APP_SECRET": settings.app_secret,
                    "FEISHU_CHAT_ID": settings.chat_id}
     names = tuple(getattr(settings, "handoff_sensitive_names", ()))
-    handoff = [("handoff:" + (names[i] if i < len(names) else str(i)), value)
+    handoff = [(("handoff", i, names[i] if i < len(names) else str(i)), value)
                for i, value in enumerate(settings.handoff_sensitive_values)]
-    handoff += [(f"handoff:URL:{i}", value) for i, value in enumerate(sorted(settings.handoff_sensitive_urls))]
+    handoff += [(("handoff", f"URL{i}", "URL"), value) for i, value in enumerate(sorted(settings.handoff_sensitive_urls))]
     for owner, value in handoff:
         if value not in credentials.values():
             credentials[owner] = value
@@ -134,7 +135,17 @@ def checked_transport(settings, private_dir=None):
     urls = url_values - plain
     # 邮箱地址形态的值只按整值（不分大小写）核对：地址不是秘密，「@」后的域名是同公司所有人共用的公开片段，
     # 按 8 字片段登记会拦下任何引用同事邮件的申请原文（G583/G584）。令牌、密钥、cookie、网址等规则不变。
-    emails = {value for value in credentials.values() if _EMAIL.fullmatch(value.strip())}
+    def key_of(owner):
+        if isinstance(owner, str):
+            return owner
+        if owner[0] in ("handoff", "setting"):
+            return owner[2]
+        return owner[0]  # cookie 等
+    # 同一个值只要登记在密钥类键名下（或是飞书应用凭据、cookie），就仍按片段核对（审核 P2）。
+    secret_valued = {value for owner, value in credentials.items()
+                     if _SECRET_KEY.search(key_of(owner)) or key_of(owner) in ("FEISHU_APP_ID", "FEISHU_CHAT_ID")}
+    emails = {value for value in credentials.values()
+              if _EMAIL.fullmatch(value.strip()) and value not in secret_valued}
     whole = urls | emails
     guard.configure({owner: value for owner, value in credentials.items() if value not in whole})
     guard.credentials.update({owner: value for owner, value in credentials.items() if value in whole})

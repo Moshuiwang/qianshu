@@ -322,7 +322,8 @@ def test_handoff_startup_never_initializes_application_pipeline(tmp_path, monkey
     path = tmp_path / "private" / "synthetic.sqlite3"
     with config.open("a", encoding="utf-8") as stream:
         stream.write(f"FEISHU_MENTION_LOG={path}\nFEISHU_TENANT_KEY=synthetic-tenant\n"
-                     "MINGDAO_PASSWORD=synthetic-business-value\n")
+                     "MINGDAO_PASSWORD=synthetic-business-value\n"
+                     "MAIL_USER=same@corp-example.com\nMAIL_APPROVER=same@corp-example.com\n")
     watcher_settings, _ = load_handoff_settings(config)
     listener_settings, _ = load_handoff_settings(config, for_listener=True)
     assert not watcher_settings.handoff_sensitive_values
@@ -331,6 +332,7 @@ def test_handoff_startup_never_initializes_application_pipeline(tmp_path, monkey
     named = dict(zip(listener_settings.handoff_sensitive_values, listener_settings.handoff_sensitive_names,
                      strict=True))
     assert named["synthetic-business-value"] == "MINGDAO_PASSWORD"
+    assert named["same@corp-example.com"] == "MAIL_USER"  # 同值只记首个键名（文件中先出现的 MAIL_USER）
 
     def forbidden(*args, **kwargs):
         pytest.fail("仅转交模式调用了申请专用组件")

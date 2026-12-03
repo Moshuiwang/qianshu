@@ -282,6 +282,37 @@ def test_trial_outlet_email_values_match_whole_address_only(tmp_path):
     assert labels[f"令牌 {token[2:12]}"] == ("tenant",)
 
 
+@pytest.mark.parametrize("key,value", [
+    ("MINGDAO_PASSWORD", "owner.person@corp-example.com"),      # 邮箱形态但登记在密码键下
+    ("MAIL_TEST_MARKER", "Pa55Zq@Wxyzuv.2026Kk"),               # 含 @ 与点，但末段不是字母顶级域
+    ("MAIL_TEST_MARKER", "https://svcuser:Sup3rSecretPw@proxy.corp-example.com:8443/v1"),
+])
+def test_trial_outlet_email_rule_keeps_fragments_for_other_secrets(tmp_path, key, value):
+    # 审核 P2：只有真正的邮箱形态、且不在密钥类键名下的值才降为整值核对；其余仍按 8 字片段拦。
+    from qianshu.mingdao.create_order import OutletConflict
+    base = settings()
+    configured = ApprovalSettings(base.app_id, base.app_secret, base.chat_id, base.bot_open_id, base.allowed_senders,
+                                  trial_credentials=((key, value),), trial_credentials_complete=True)
+    transport = checked_transport(configured, tmp_path)
+    with pytest.raises(OutletConflict):
+        _outgoing(transport, "片段 " + value[3:15], "t-q8w7e6r5t4y3u2i1o0p9")
+
+
+def test_trial_outlet_same_handoff_key_with_two_values_keeps_both(tmp_path):
+    # 审核 P2：两份配置同一键名取值不同时，两个值各自登记，不互相覆盖。
+    from qianshu.mingdao.create_order import OutletConflict
+    base = settings()
+    configured = ApprovalSettings(base.app_id, base.app_secret, base.chat_id, base.bot_open_id, base.allowed_senders,
+                                  handoff_sensitive_values=("first-secret-value-abc", "second-secret-value-xyz"),
+                                  handoff_sensitive_names=("MAIL_PASSWORD", "MAIL_PASSWORD"),
+                                  trial_credentials=(), trial_credentials_complete=True)
+    transport = checked_transport(configured, tmp_path)
+    for leak in ("first-secret-value-abc", "second-secret-value-xyz"):
+        with pytest.raises(OutletConflict) as caught:
+            _outgoing(transport, leak, "t-q8w7e6r5t4y3u2i1o0p9")
+        assert caught.value.labels == ("handoff:MAIL_PASSWORD",)
+
+
 def test_trial_outlet_sends_long_quoted_card_with_same_domain_addresses(tmp_path):
     # 今天被拦的卡面结构：来源、处理状态、长申请原文分段；原文引用同域名同事的信头与签名，整卡各页都能发出。
     from dataclasses import replace
