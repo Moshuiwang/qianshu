@@ -11,6 +11,7 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 from qianshu.draft import PolicyDraft, TariffReference
 
 from .evidence import accept, can_use_absence, default, issue, verified_value
+from .package_aliases import normalize_package_name
 from .protocol import Duration, FieldResult, RequestedTariff, ValueSource
 
 _TYPES = {"赠送时长", "升级权益", "特价优惠"}
@@ -46,9 +47,13 @@ DEFAULT_HINTS = {
     "after_offer": "优惠后是否升包按默认填恢复原包",
     "forbid_package_change": "获得优惠后不允许换包按默认填是",
 }
+NAME_FROM_TAG_HINT = "政策名取自标签"
+UPGRADE_COVERS_RECHARGE = "upgrade_covers_recharge"
+UPGRADE_GIFT_HINT = "赠送天数按原文「升级覆盖整个充值期」取充值天数"
 ADJUSTMENT_HINTS = {
     _MONTH_HINT, _DOWNGRADE_HINT, *DEFAULT_HINTS.values(),
     "可看天数按 1 月 = 30 天换算", "罚停天数按 1 月 = 30 天换算",
+    NAME_FROM_TAG_HINT, UPGRADE_GIFT_HINT,
 }
 CONFIRMATION_REASONS = {
     "downgrade_confirmation": _DOWNGRADE_HINT,
@@ -56,6 +61,7 @@ CONFIRMATION_REASONS = {
     "tariff_amount_pending": "须核对关联资费及资费倍数后才能确认充值金额。",
     "tariff_amount_mismatch": "正文金额与资费乘倍数向下取整的结果不一致。",
     "after_offer_package_lookup_unresolved": "到期目标包无法在受信表中唯一确认。",
+    "upgrade_gift_unconfirmed": "赠送天数按「升级覆盖整个充值期」取值，但与充值天数或优惠类型对不上，请人工核对。",
 }
 
 
@@ -106,6 +112,18 @@ def load_benefit_catalog(path: Path = DEFAULT_CATALOG_FILE) -> BenefitCatalog:
         return _CATALOG_SCHEMA.validate_json(path.read_bytes(), strict=True)
     except (OSError, ValidationError):
         return BenefitCatalog()
+
+
+TARGET_NORMALIZED_HINT = "到期目标包 {raw} 按受信表归一取 {name}"
+
+
+def catalog_package(catalog: BenefitCatalog, name: str) -> str | None:
+    """受信表逐字唯一命中，否则按大小写、空格、连字符归一后唯一命中。"""
+    if catalog.package_names.count(name) == 1:
+        return name
+    key = normalize_package_name(name)
+    matches = [item for item in catalog.package_names if normalize_package_name(item) == key]
+    return matches[0] if key and len(matches) == 1 else None
 
 
 def benefit_option(value: str, options: dict[str, str]) -> str | None:
@@ -251,6 +269,15 @@ def apply_benefit_rules(
         results["cancel_on_downgrade"] = issue(downgrade, "downgrade_confirmation")
         hints.append(_DOWNGRADE_HINT)
 
+    gift = results["gift_days"]
+    if verified_value(gift) and gift.statement.reason_code == UPGRADE_COVERS_RECHARGE:
+        # Q3（保守）：原文明确「升级覆盖整个充值期」时，模型按充值天数报赠送天数；程序核对一致才放行。
+        recharge = results["recharge_days"]
+        if kind == "升级权益" and verified_value(recharge) and recharge.value == gift.value:
+            hints.append(UPGRADE_GIFT_HINT)
+        else:
+            results["gift_days"] = issue(gift, "upgrade_gift_unconfirmed")
+
     amount_mode = _checked_value(results, "amount_mode")
     after_offer = _checked_value(results, "after_offer")
     inactive = _inactive_fields(kind, amount_mode, after_offer)
@@ -262,11 +289,13 @@ def apply_benefit_rules(
     if "after_offer_package" not in inactive:
         target = results["after_offer_package"]
         if verified_value(target):
+            name = catalog_package(catalog, target.value)
             results["after_offer_package"] = (
-                accept(target, target.value, ValueSource.LOOKUP, inputs=("after_offer_package",))
-                if catalog.package_names.count(target.value) == 1
-                else issue(target, "after_offer_package_lookup_unresolved")
+                accept(target, name, ValueSource.LOOKUP, inputs=("after_offer_package",))
+                if name is not None else issue(target, "after_offer_package_lookup_unresolved")
             )
+            if name is not None and name != target.value:
+                hints.append(TARGET_NORMALIZED_HINT.format(raw=target.value, name=name))
 
     for name in inactive:
         result = results[name]

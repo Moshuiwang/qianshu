@@ -8,7 +8,8 @@ from qianshu.parse import ParseError, parse_application as parse_with_config
 from tests.protocol_fixtures import fixed_reply, policy, quote, span, statement
 
 FIXTURES = Path(__file__).parent / "fixtures"
-FIRST_UNCERTAIN_FIELDS = {"policy_name", "effective_multiplier", "company", "packages"}
+# 第一条「优惠政策名称」含中文，按标题处理（Q2），取标签名，不再待核。
+FIRST_UNCERTAIN_FIELDS = {"effective_multiplier", "company", "packages"}
 parse_application = partial(parse_with_config, companies_file=FIXTURES / "companies.tsv")
 
 
@@ -243,8 +244,7 @@ def test_six_synthetic_policies_match_manual_expectations(application, recorded_
         assert draft.field_results["maintain_mutual_exclusion_group"].source == "默认规则"
         assert draft.approval_url.value == "https://archive.example.invalid/batch"
         assert draft.approval_attachments.value == []
-        if suffix != "甲":
-            assert draft.policy_name.value == f"占位标签{suffix}"
+        assert draft.policy_name.value == f"占位标签{suffix}"
         assert draft.user_tags.evidence[0].start == application.index(f"占位标签{suffix}")
     first = drafts[0]
     assert set(first.uncertain_fields()) == FIRST_UNCERTAIN_FIELDS

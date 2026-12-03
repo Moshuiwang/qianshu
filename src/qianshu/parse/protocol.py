@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, WrapValidator, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, WrapValidator, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from qianshu.draft import YesNo
@@ -198,6 +198,7 @@ class Findings(Declaration):
     after_offer_package: OptionalOffer[str] = Field(default_factory=OfferFinding)
     forbid_package_change: OptionalOffer[YesNo] = Field(default_factory=OfferFinding)
     first_recharge_day_only: OptionalOffer[Literal["是"]] = Field(default_factory=OfferFinding)
+    applicable_conditions: OptionalOffer[list[str]] = Field(default_factory=OfferFinding)
 
     @field_validator("policy_short_name", mode="wrap")
     @classmethod
@@ -208,12 +209,45 @@ class Findings(Declaration):
             return ShortNameFinding()
 
 
+# G623：罚停天数是明道云隐藏字段，近 12 个月政策全部留空。模型漏报时按「原文未写」处理，留空、不拦截；
+# 报了值、歧义或其他状态时照常核对。原因码保留 field_not_reported 以便回查。
+_UNWRITTEN_WHEN_OMITTED = ("penalty_days",)
+
+
+def _omitted_as_unwritten(fields: object) -> object:
+    if not isinstance(fields, dict):
+        return fields
+    patched = None
+    for name in _UNWRITTEN_WHEN_OMITTED:
+        value = fields.get(name)
+        unwritten = {"status": StatementStatus.UNWRITTEN.value, "reason_code": "field_not_reported",
+                     "value": None, "candidates": [], "evidence": []}
+        if value is None:
+            patched = {**(patched or fields), name: unwritten}
+        elif (isinstance(value, dict) and value.get("status") == StatementStatus.UNWRITTEN.value
+              and value.get("value") is None and not value.get("evidence") and not value.get("candidates")
+              and not {"value", "evidence", "candidates"} <= value.keys()):
+            # 报了「原文未写」但省略了空的值、证据或候选，等同于漏报。
+            patched = {**(patched or fields), name: {**unwritten, **value, "value": None,
+                                                     "candidates": [], "evidence": []}}
+    return patched or fields
+
+
 class Policy(Declaration):
     id: Identifier
     main: PolicyAnchor
     continuations: list[PolicyAnchor]
     has_title: bool
     fields: Findings
+
+    @model_validator(mode="before")
+    @classmethod
+    def _penalty_omitted(cls, data):
+        if isinstance(data, dict) and "fields" in data:
+            fields = _omitted_as_unwritten(data["fields"])
+            if fields is not data["fields"]:
+                return {**data, "fields": fields}
+        return data
 
 
 class UnusedPassage(Declaration):
@@ -262,6 +296,7 @@ class FieldResult:
     input_fields: tuple[str, ...] = ()
     rule: str | None = None
     evidence: tuple[Evidence, ...] = ()
+    detail: str | None = None
 
     @property
     def evidence_verified(self) -> bool:

@@ -48,10 +48,11 @@ def test_policy_type_follows_confirmed_user_tags(tags, statement, expected):
 
 @pytest.mark.parametrize(
     ("value", "tag", "expected"),
-    [("占位名称", "占位标签甲", None), ("占位标签甲", "占位标签甲", "占位标签甲"), (None, "占位标签甲", "占位标签甲")],
+    [("PLACEHOLDER_NAME", "占位标签甲", None), ("占位标签甲", "占位标签甲", "占位标签甲"),
+     (None, "占位标签甲", "占位标签甲"), ("占位名称", "占位标签甲", "占位标签甲")],
 )
 def test_policy_name_requires_one_confirmed_tag_without_a_conflicting_name(value, tag, expected):
-    body = "占位名称，标签占位标签甲。"
+    body = f"{value or '占位名称'}，标签占位标签甲。"
     draft, = parse(body, {
         "policy_name": field(value, value) if value else field(None),
         "user_tags": field([tag], tag),

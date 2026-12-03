@@ -397,6 +397,12 @@ def test_optional_offer_field_failure_stays_local(name, shape):
     else:
         fields[name]["evidence"] = [None] if shape == "invalid_subfield" else None
     draft = parsed(body, reply)
+    if name == "penalty_days" and shape in ("missing", "null"):
+        # G623：罚停天数漏报按原文未写处理，留空、不拦截。
+        assert not draft.uncertain_fields() and draft.penalty_days.value is None
+        statement = draft.field_results[name].statement
+        assert (statement.status, statement.reason_code) == (StatementStatus.UNWRITTEN, "field_not_reported")
+        return
     applicable = {"after_offer", "forbid_package_change", "penalty_days"}
     expected = set() if shape == "missing" and name not in applicable else {name}
     assert set(draft.uncertain_fields()) == expected
@@ -516,7 +522,6 @@ def test_omitting_branch_still_checks_trusted_catalog(branch, dependent, invalid
 
 
 @pytest.mark.parametrize(("kind", "inactive", "active"), [
-    ("赠送时长", "after_offer", "penalty_days"),
     ("升级权益", "watch_days", "after_offer"),
     ("特价优惠", "tariff", "watch_days"),
 ])
