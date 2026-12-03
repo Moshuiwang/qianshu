@@ -323,3 +323,15 @@ def test_g475_private_window_cap(tmp_path):
     path.write_text(f"{key}=121\n")
     with pytest.raises(ConfigError):
         trial_config(path, approval=True)
+
+
+def test_cli_cards_interrupt_removes_dirty_marker(tmp_path):
+    # G588：出卡档 INT 停机，父进程须等审批子进程收尾并回收，收信线程正常关库后删掉 .dirty。
+    case = scenario(tmp_path, "first", "slow_stop")
+    dirty = tmp_path / "private/trial-050.dirty"
+    with cli(case) as proc:
+        ready(case, proc)
+        assert dirty.exists()
+        os.killpg(proc.pid, signal.SIGINT)
+        proc.wait(20)
+    assert not dirty.exists()

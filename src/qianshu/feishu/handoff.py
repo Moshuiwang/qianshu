@@ -674,6 +674,11 @@ def run_trial_handoff(service):
                 supervisor = service._sidecar
                 if supervisor is not None and supervisor.mode == "receive" and not supervisor.receive_closed.wait(3):
                     supervisor.close_failed = True
+                # 出卡档：等审批子进程收尾并被回收（回收方 2 秒后强杀），再退出父进程（G588）。
+                if (supervisor is not None and supervisor.mode == "cards"
+                        and getattr(supervisor, "child_closed", None) is not None
+                        and not supervisor.child_closed.wait(5)):
+                    supervisor.close_failed = True
     finally:
         signal.signal(signal.SIGINT, previous)
     if logs.thread.is_alive():

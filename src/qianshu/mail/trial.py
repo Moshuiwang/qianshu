@@ -20,7 +20,7 @@ from qianshu.feishu.trial_approval import Journal
 from qianshu.feishu.trial_listener import MessageNotSent, approval_setup
 
 from . import _fingerprint
-from .imap import MailError, trial_connect
+from .imap import MailError, MailUnavailable, trial_connect
 from .segmented import read_segmented
 from .triage import MailItem, TriageTrace, classify, input_limit, trial_model
 from .trial_diagnostics import CLOSE_FAILED, CLOSE_TIMEOUT, fault_writer, listener_logs
@@ -58,7 +58,11 @@ _UNREADABLE_ROUNDS = 10  # 连续读不到邮箱 10 轮（约 5 分钟）才发�
 
 
 class _Unreadable(Exception):
-    """本轮在写入任何收信状态之前就读不到邮箱：跳过本轮、下轮重试，不冻结。"""
+    """本轮读不到邮箱且未推进水位或登记：跳过本轮、下轮重试，不冻结。"""
+
+    def __init__(self, where):
+        super().__init__(where)
+        self.where = where
 
 
 class Recovery:
@@ -209,23 +213,31 @@ class Trial:
                 self.unreadable("connect", exc)
                 return
             self.seen = {}
+            aborted = None
             try:
                 self.scan(mailbox)
             except _Unreadable as exc:
-                self.unreadable("snapshot", exc.__cause__)
+                aborted = exc
             except MailError as exc:
                 self.store.freeze(self.scope, "mapping", "scan", exc)
                 self.flush()
+            else:
+                self.readable()
             finally:
                 for uid, seen in self.seen.items():
                     try:
                         mailbox.check_seen(uid, seen)
                     except MailError as exc:
-                        self.store.freeze(self.scope, "seen", "check_seen", exc)
+                        if aborted is None or not isinstance(exc, MailUnavailable):
+                            self.store.freeze(self.scope, "seen", "check_seen", exc)
+                        # 本轮已因读不到中止时，核对本身连接层读不到同属暂时不可读，下一轮重读时照常核对；
+                        # 已读位确实变化仍冻结（G588 审核 P2-3）。
                         break
+            if aborted is not None:
+                self.unreadable(aborted.where, aborted.__cause__)
 
     def unreadable(self, where, error):
-        """写入任何收信状态之前读不到邮箱：只计数，连续满 10 轮发一条不含内容的提示（G587）。"""
+        """连接层读不到邮箱且未推进水位或登记：只计数，连续满 10 轮发一条不含内容的提示（G587、G588）。"""
         self.unread += 1
         _LOG.warning("E-TRIAL-UNREADABLE 位置=%s 异常类型=%s 连续=%d", where,
                      type(error).__name__ if error is not None else "-", self.unread)
@@ -246,8 +258,7 @@ class Trial:
                 snapshot = mailbox.snapshot(self.folder)
             except MailError as exc:
                 # 此前本轮没有写过任何收信状态，读不到只说明邮箱暂时不可读，不证明对应关系变了（G586/G587）。
-                raise _Unreadable() from exc
-            self.readable()
+                raise _Unreadable("snapshot") from exc
             validity, next_uid, history = snapshot
             action = self.store.scan_action(self.scope, validity, next_uid)
             if action == "activate":
@@ -263,7 +274,12 @@ class Trial:
         self.store.peak(self.scope, next_uid)
         if box["cursor"] < next_uid and not self.store.row("SELECT 1 FROM observed_range WHERE scope=?", self.scope):
             self.store.searching(self.scope, gen, box["cursor"], next_uid - 1)
-            uids = mailbox.interval(box["cursor"], next_uid - 1)
+            try:
+                uids = mailbox.interval(box["cursor"], next_uid - 1)
+            except MailUnavailable as exc:
+                # 搜索没有结果可用：撤回刚写的搜索标记，水位未推进，下一轮从同一水位重搜（G588 路径 1）。
+                self.store.abort_search(self.scope, gen, box["cursor"], next_uid - 1)
+                raise _Unreadable("interval") from exc
             self.store.observe(self.scope, gen, box["cursor"], next_uid, uids)
         fresh = {}
         for uid in self.store.pending(self.scope, gen):
@@ -274,7 +290,10 @@ class Trial:
                 if not self.verify_generation(mailbox):
                     return
             except MailError as exc:
-                # 无法确定已经观察到的定位指向谁，整代待对账。
+                # 只有连接或服务器层面读不到，且单独搜这个编号仍在（或搜索也读不到）时，按暂时不可读、下一轮重读；
+                # 信件结构或响应形状有问题、或编号明确不在，照旧整代待对账（G588 路径 2）。
+                if isinstance(exc, MailUnavailable) and self.still_listed(mailbox, uid):
+                    raise _Unreadable("pending_read") from exc
                 self.store.freeze(self.scope, "missing", "pending_read", exc)
                 self.flush()
                 return
@@ -314,6 +333,15 @@ class Trial:
             else:
                 self.triage(row, gen, item)
         self.flush()
+
+    @staticmethod
+    def still_listed(mailbox, uid):
+        try:
+            return uid in mailbox.interval(uid, uid)
+        except MailUnavailable:
+            return True
+        except MailError:
+            return False
 
     def verify_generation(self, mailbox):
         validity, next_uid, _ = mailbox.snapshot(self.folder)
