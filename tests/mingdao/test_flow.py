@@ -74,7 +74,7 @@ def config():
             "origin": ORIGIN, "token_key": "PLACEHOLDER_TOKEN", "app_id_key": "PLACEHOLDER_APP",
             "status_control": "c_status",
             "status_map": {"st_new": "新建", "新建": "新建", "st_pending": "待审批", "待审批": "待审批",
-                           "st_done": "配置完成", "配置完成": "配置完成"},
+                           "st_done": "配置完成", "配置完成": "配置完成", "st_cfg": "待配置", "待配置": "待配置"},
             "read": {"path": ROWS + "/{record_id}", "missing_status": 200, "missing_key": ["error_code"],
                      "missing_value": 12345},
             "search": {"path": ROWS + "/list", "name_control": "c_name", "view_ids": ["view_all"]},
@@ -176,6 +176,15 @@ class Server:
         self.response_shape = "recorded"
         self.requests = []
         self.payload = None
+        self.fail_relations = set()
+        self.tag_names = {TAG_ID: "合成标签"}
+        self.logs = [self.log_entry("", "", "st_new", "新建")]
+
+    @staticmethod
+    def log_entry(old_value, old_text, new_value, new_text):
+        return {"operator": {}, "content": {"type": 1, "_createdAt": "2026-11-20 08:00:00", "logData": [{
+            "id": "c_status", "name": "政策状态", "type": 11, "editType": 1, "isDeleted": False,
+            "oldValue": old_value, "oldText": old_text, "newValue": new_value, "newText": new_text}]}}
 
     def package_rows(self, row):
         return [{"rowId": PKG_ROW, "k_cur": [{"sid": row["_cur"], "name": "合成当前包"}],
@@ -206,7 +215,10 @@ class Server:
                     return httpx.Response(503, json={"success": False})
                 rows, total = page
                 return self.ok({"rows": rows, "total": total})
-            rows = [r for r in self.existing if r["c_name"] == condition["value"]]
+            if condition["operator"] == "contains":
+                rows = [r for r in self.existing if condition["value"] in r["c_name"]]
+            else:
+                rows = [r for r in self.existing if r["c_name"] == condition["value"]]
             return self.ok({"rows": rows, "total": len(rows)})
         if method == "GET" and path == f"/v3/app/worksheets/{WS}":
             return self.ok({"fields": self.schema_fields})
@@ -214,6 +226,8 @@ class Server:
             base = f"{ROWS}/{row['rowId']}"
             if path == base:
                 return self.ok(self.public(row))
+            if path == base + "/relations/c_pkgs" and row["rowId"] in self.fail_relations:
+                return httpx.Response(503, json={"success": False})
             if path == base + "/relations/c_pkgs":
                 rows = self.package_rows(row)
                 return self.ok({"rows": rows, "total": len(rows)})
@@ -221,6 +235,10 @@ class Server:
                 rows = self.tags[row["rowId"]]
                 return self.ok({"rows": rows, "total": len(rows)})
         if path.startswith(f"{ROWS}/{CREATED}"):
+            if path.endswith("/logs"):
+                if self.logs is None:
+                    return httpx.Response(503, json={"success": False})
+                return self.ok({"logs": self.logs})
             if "/relations/" in path:
                 rows = self.created_relations.get(path.rsplit("/", 1)[-1], [])
                 return self.ok({"rows": rows, "total": len(rows)})
@@ -271,7 +289,9 @@ class Server:
                     kind = spec[control]["type"]
                     if kind == 29:
                         items = json.loads(value)
-                        server.created_relations[control] = [{"rowId": i["sid"]} for i in items]
+                        server.created_relations[control] = [
+                            {"rowId": i["sid"], **({"k_tagname": server.tag_names[i["sid"]]} if control == "c_tags"
+                                                   else {})} for i in items]
                         record[control] = len(items)
                     elif kind == 34:
                         server.created_relations[control] = [
@@ -505,7 +525,7 @@ def tariff_env(env, monkeypatch):
     def with_tariff(*args, **kwargs):
         values, inactive, adjustments, excerpts, pending = original(*args, **kwargs)
         values.update(amount_mode="节目包资费",
-                      tariff={"base_package": "合成当前包", "price_plan": "套餐A", "unit": "月"})
+                      tariff={"base_package": "合成当前包", "price_plan": "套餐A", "unit": "月", "version": "v1"})
         return values, set(inactive) - {"amount_mode", "tariff"}, adjustments, excerpts, pending
     monkeypatch.setattr(O, "order_fields", with_tariff)
     for row in env.server.history:
@@ -514,17 +534,17 @@ def tariff_env(env, monkeypatch):
     return env
 
 
-def test_tariff_reused_from_history(tariff_env):
+def test_tariff_history_fallback_not_built(tariff_env):
+    """历史复用拿不到资费生效区间，证据不足不建（审核第 4 项）。"""
     result = only(tariff_env.make(web=None, tag_lookup=stub_tags).plan(tariff_env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "资费生效区间无法核对"
+
+
+def test_web_tariff_written_with_amount_mode(tariff_env):
+    result = only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A))
     cells = {c["controlId"]: c["value"] for c in result.item.controls}
     assert json.loads(cells["c_tariff"]) == [{"sid": TARIFF_ID}]
     assert cells["c_amount_mode"] == '["opt_tariff"]'
-
-
-def test_new_tariff_row_not_built(tariff_env):
-    tariff_env.server.history[1]["c_tariff"] = [{"sid": TARIFF_ID, "name": "合成当前包-月-套餐B"}]
-    result = only(tariff_env.make(web=None, tag_lookup=stub_tags).plan(tariff_env.export(), "正式", COMPANY_A))
-    assert isinstance(result, F.Skip) and "新资费行，资费表无读权限" in result.reason
 
 
 def test_test_mode_skips_combination_list_and_prefixes_name(env):
@@ -730,13 +750,16 @@ WEB_TABLES = {name: {"worksheet_id": "ws_web_" + name, "app_id": "app_other", "v
               for name in W.TABLES}
 COMPANY_COLS = {"name_cn": "f_name_cn", "code": "f_code", "id": "f_id"}
 TAG_COLS = {"name": "f_tag_name", "end": "f_tag_end"}
-TARIFF_COLS = {"display": "f_rate", "company_id": "f_rate_company"}
+TARIFF_COLS = {"company": "f_rate_company", "package": "f_pkg", "price_plan": "f_plan",
+               "unit": "f_unit", "version": "f_ver", "start": "f_rate_start", "end": "f_rate_end"}
 
 
 class Web:
     """合成网页读接口：GetWorksheetInfo / GetFilterRows（count 总数，无续页标志）。"""
 
     def __init__(self, today):
+        rate = {"f_pkg": "合成当前包", "f_plan": "套餐A", "f_unit": "月", "f_ver": "v1",
+                "f_rate_start": "2026-01-01 00:00:00", "f_rate_end": (today + timedelta(days=365)).isoformat() + " 00:00:00"}
         self.tokens = ["tok-old-aaaaaaaaaaaa", "tok-new-bbbbbbbbbbbb"]
         self.valid = {"tok-old-aaaaaaaaaaaa"}
         self.relogins = 0
@@ -746,8 +769,8 @@ class Web:
             "company": [{"rowid": COMPANY_ID, "f_name_cn": COMPANY_A, "f_code": "AA", "f_id": "101"}],
             "tag": [{"rowid": TAG_ID, "f_tag_name": "合成标签", "ctime": "2026-11-29 08:00:00",
                      "f_tag_end": (today + timedelta(days=30)).isoformat() + " 00:00:00"}],
-            "tariff": [{"rowid": TARIFF_ID, "f_rate": "合成当前包-月-套餐A", "f_rate_company": "101"},
-                       {"rowid": OTHER_COMPANY, "f_rate": "合成当前包-月-套餐A", "f_rate_company": "202"}],
+            "tariff": [{"rowid": TARIFF_ID, "f_rate_company": json.dumps([{"sid": COMPANY_ID}]), **rate},
+                       {"rowid": OTHER_COMPANY, "f_rate_company": json.dumps([{"sid": OTHER_COMPANY}]), **rate}],
         }
 
     def token(self):
@@ -854,7 +877,7 @@ def test_web_tariff_found_and_missing(tariff_env, web):
     result = web_plan(tariff_env, web)
     assert isinstance(result, F.Buildable), result
     assert json.loads({c["controlId"]: c["value"] for c in result.item.controls}["c_tariff"]) == [{"sid": TARIFF_ID}]
-    web.tables["tariff"][0]["f_rate_company"] = "303"
+    web.tables["tariff"][0]["f_rate_company"] = json.dumps([{"sid": OTHER_COMPANY}])
     assert web_plan(tariff_env, web).reason == "本条资费行查不到或不唯一"
 
 
@@ -889,3 +912,97 @@ def test_history_row_with_empty_company_id_still_selected(env, web, with_web):
     assert cells["c_company_id"] == "101"                  # 取自 H2（最近一条非空）
     env.server.history[1]["c_company_id"] = None
     assert only(env.make().plan(env.export(), "正式", COMPANY_A)).reason == "本条公司ID不唯一或缺失"
+
+
+
+# ---------------------------------------------------------------- 第一轮审核修复（每项一例）
+
+def test_review1_cross_country_whole_letter_not_built(env):
+    """1. 整封出现第二个国家：整封不建。"""
+    export = add_named_draft(env.export(), "p2", "合成政策乙", 1)
+    result = export["drafts"][1]["field_results"]["country"]
+    result["value"] = COMPANY_B
+    result["statement"]["value"] = COMPANY_B
+    results = env.make().plan(export, "正式", COMPANY_A)
+    assert len(results) == 2 and all(isinstance(r, F.Skip) and r.reason == "跨国申请，整封不建" for r in results)
+
+
+def test_review1_dedupe_covers_normalized_same_name(env):
+    """2. 平台已有全角变体「合成政策Ａ」，本条「合成政策A」按 name_key 同名，须查得到。"""
+    env.server.existing.append({"rowId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "c_name": "合成政策Ａ"})
+    result = only(env.make().plan(env.export(policy_name="合成政策A"), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and "平台已有同名记录" in result.reason
+
+
+def test_review1_package_read_failure_does_not_fall_back(env):
+    """3. 最新一条历史的节目包关联读取 503：本条不建，不回退到更早一条。"""
+    env.server.fail_relations = {H1}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "节目包读取未确认"
+
+
+def test_review1_tariff_requires_unique_applicable_row(tariff_env):
+    """4. 资费按公司、包、计划、单位与开始日所在区间唯一定位；区间不含开始日即不建。"""
+    for row in tariff_env.web.tables["tariff"]:
+        row.update(f_rate_end=(tariff_env.today - timedelta(days=1)).isoformat() + " 00:00:00")
+    result = only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and "资费" in result.reason
+
+
+def test_review1_draft_controls_cannot_be_excluded(tariff_env):
+    """5. 声明了 draft 的控件（含优惠扩展字段）出现在 workflow_filled / skip_write 即拒绝装配。"""
+    for key in ("workflow_filled", "skip_write"):
+        bad = deepcopy(tariff_env.config)
+        bad["flow"][key] = ["c_tariff"]
+        with pytest.raises(O.Stop, match="清单无效"):
+            tariff_env.make(config=bad)
+
+
+def test_review1_tag_readback_checks_full_name(env):
+    """6. 标签回读按（ID, 全名）成对核对：ID 相同但全名不同判不一致。"""
+    flow, item = created_item(env)
+    env.server.created_relations["c_tags"] = [{"rowId": TAG_ID, "k_tagname": "合成标签_改名"}]
+    assert flow.readback(CREATED, item) == F.Mismatch(("用户标签",))
+    env.server.created_relations["c_tags"] = [{"rowId": TAG_ID}]
+    assert flow.readback(CREATED, item) == F.Mismatch(("用户标签",))
+
+
+@pytest.mark.parametrize("history", ["configured", "unreadable"])
+def test_review1_delete_requires_status_history(env, history):
+    """7. 状态历史曾进入「待配置」或读不到：不删。"""
+    flow, item = created_item(env)
+    env.server.logs = None if history == "unreadable" else [
+        Server.log_entry("", "", "st_new", "新建"), Server.log_entry("st_new", "新建", "st_cfg", "待配置"),
+        Server.log_entry("st_cfg", "待配置", "st_new", "新建")]
+    result = flow.delete_test(CREATED, item.name)
+    assert result == F.Failed("状态历史无法证明未提交")
+    assert env.server.counts["delete"] == 0
+
+
+def test_review1_single_company_row_still_checks_code(env):
+    """8. company_codes 登记了该公司时，只命中一行也要求代码相等。"""
+    env.config["flow"]["company_codes"] = {"合成公司": "ZZ"}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == F.UNCERTAIN_COMPANY
+
+
+# ---------------------------------------------------------------- G623 _image 影子标签（第 9 项）
+
+def test_g623_base_and_image_shadow_tag_not_built(env):
+    shadow = dict(env.web.tables["tag"][0], rowid="cccccccc-cccc-4ccc-8ccc-cccccccccccc", f_tag_name="合成标签_image")
+    env.web.tables["tag"].append(shadow)
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "标签存在 _image 影子版本：需人工选择"
+
+
+def test_g623_base_tag_only_built(env):
+    assert [row["f_tag_name"] for row in env.web.tables["tag"]] == ["合成标签"]
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert result.item.tags == ((TAG_ID, "合成标签"),)
+
+
+def test_g623_image_shadow_only_not_built(env):
+    env.web.tables["tag"][0]["f_tag_name"] = "合成标签_image"
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "标签存在 _image 影子版本：需人工选择"
