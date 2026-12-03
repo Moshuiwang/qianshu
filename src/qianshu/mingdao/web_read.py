@@ -91,15 +91,25 @@ class WebReader:
         O.require(isinstance(data, dict), "表结构读取未确认", Incomplete)
         return data
 
-    def rows(self, table, keyword=""):
-        """按关键词读该表全部命中行（逐页直到读完）；条数须等于 count。"""
+    def rows(self, table, keyword="", *, equals=None):
+        """按关键词或列精确等于筛选读该表全部命中行（逐页直到读完）；条数须等于 count。
+
+        `equals=(控件 ID, 值, dataType)` 生成 filterControls 一项 `{controlId, dataType, spliceType: 1, filterType: 2,
+        values: [值]}`；S-0-6 探针在公司表文本列（dataType 2）上实测为精确等于，其他列类型待演练验证。"""
         spec = self.tables[table]
+        filters = []
+        if equals is not None:
+            control, value, data_type = equals
+            if not (O.receipt(control) and isinstance(value, str) and value and type(data_type) is int):
+                raise Refused("网页只读筛选条件无效")
+            filters = [{"controlId": control, "dataType": data_type, "spliceType": 1, "filterType": 2,
+                        "values": [value]}]
         result, total = [], None
         for page in range(1, PAGE_LIMIT + 1):
             data = self.post(ROWS, {
                 "worksheetId": spec["worksheet_id"], "appId": spec["app_id"], "viewId": spec["view_id"],
                 "pageSize": self.page_size, "pageIndex": page, "searchType": 1, "keyWords": keyword,
-                "filterControls": [], "fastFilters": [], "sortControls": [], "status": 1, "isUnRead": False,
+                "filterControls": filters, "fastFilters": [], "sortControls": [], "status": 1, "isUnRead": False,
                 "notGetTotal": False})
             if not (isinstance(data, dict) and data.get("resultCode") == 1 and type(data.get("count")) is int
                     and isinstance(data.get("data"), list) and (total is None or data["count"] == total)):
