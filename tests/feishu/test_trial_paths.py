@@ -213,9 +213,15 @@ def test_trial_outlet_survives_tenant_token_rotation(tmp_path):
             _outgoing(transport, leak, new)
         assert caught.value.labels == ("tenant",)  # 日志只给类别，不带令牌值
     # 兜底重试的新检查器：不带运行中累积的令牌片段，但旧令牌整值仍按内容检查拦下。
-    _outgoing(transport, "登记 2 的试运行消息在本地被拦截，未建单，转人工核对私有登记。", new, fresh=True)
+    # 用与旧令牌无共有片段的令牌，确保拦下来自整值内容检查而不是片段检查。
+    third = "t-ZZ99plmoknijbuhvygctfxrdesz"
+    _outgoing(transport, "登记 2 的试运行消息在本地被拦截，未建单，转人工核对私有登记。", third, fresh=True)
+    with pytest.raises(OutletConflict) as caught:
+        _outgoing(transport, f"旧令牌 {old}", third, fresh=True)
+    assert caught.value.labels == ("tenant",)
+    # 新检查器内取到的令牌同步登记到主检查器：其片段出现在主路径正文里仍拦。
     with pytest.raises(OutletConflict):
-        _outgoing(transport, f"旧令牌 {old}", new, fresh=True)
+        _outgoing(transport, "片段 plmoknijbuhv", new)
 
 
 def test_consumer_log_records_outlet_block_without_values(tmp_path):
@@ -241,6 +247,7 @@ def test_consumer_log_records_outlet_block_without_values(tmp_path):
     text = log.read_text()
     assert "E-TRIAL-MANUAL 出口=card 登记=2 类别=setting:MAIL_SENT_FOLDER,tenant" in text
     assert "t-synthetic-token" not in text and "synthetic-secret-value" not in text
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
 
 
 def test_single_connection_callback_then_disabled_cli_recovery(tmp_path, monkeypatch):

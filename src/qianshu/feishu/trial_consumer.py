@@ -196,6 +196,9 @@ def _log_to(path, sensitive):
     root.addHandler(_JsonFileHandler(str(path), sensitive))
     if root.level > logging.INFO or root.level == logging.NOTSET:
         root.setLevel(logging.INFO)
+    # HTTP 客户端日志会写出完整地址与查询串（服务地址、消息与记录 ID），与 sdk.py、anthropic.py 一样关掉。
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 @contextmanager

@@ -153,6 +153,9 @@ def checked_transport(settings, private_dir=None):
         with lock:
             checker = current.get()
             checker.sdk(outlet, value)
+            if outlet == "tenant_credential" and checker.fragments is not guard.fragments:
+                # 新检查器内取到的令牌同样登记到主检查器（换代规则相同），此后主路径照样拦它的泄漏。
+                copy(guard).check_sdk_fields(outlet, value)
             if outlet == "message":
                 check_content(decode(value["content"]))
             elif outlet == "http" and value[1] in ("message", "patch"):
