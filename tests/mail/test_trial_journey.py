@@ -17,7 +17,7 @@ from trial_segments import Inbox, Segments, fixture_item, synthetic
 
 from qianshu.ai import anthropic
 from qianshu.config import ConfigError, trial_config
-from qianshu.mail.imap import MailError, ReadOnlyMailbox
+from qianshu.mail.imap import MailError, MailUnavailable, ReadOnlyMailbox
 from qianshu.mail.trial import Trial
 from qianshu.mail.trial_state import Hold, Store
 
@@ -1628,16 +1628,116 @@ def test_reread_failure_still_freezes_and_logs(journey, monkeypatch, caplog):
     assert len(requests) == 1 and not any(card for card, _ in cards)
 
 
-def test_search_failure_after_snapshot_still_freezes(tmp_path, monkeypatch, caplog):
-    # 界线另一侧（审核 P2）：本轮首次读取成功、已写入观察状态后，区间搜索失败仍按 mapping 冻结。
+def _inbox_of(trial):
+    return trial.connector(None).__enter__()
+
+
+def test_interval_failure_once_retries_without_freezing(tmp_path, monkeypatch, caplog):
+    # G588 路径 1：有新信时区间搜索一次读不到，撤回搜索标记、不冻结；下一轮从同一水位重搜并登记。
     trial, _, _ = _flaky_trial(tmp_path, monkeypatch)
-    box = trial.connector(None).__enter__()
+    box = _inbox_of(trial)
+    box.add(synthetic(2, "new"))
+    real = box.interval
+    calls = []
+
+    def flaky(first, last):
+        calls.append((first, last))
+        if len(calls) == 1:
+            raise MailUnavailable("synthetic")
+        return real(first, last)
+    monkeypatch.setattr(box, "interval", flaky)
+    with caplog.at_level(logging.WARNING):
+        trial.poll()
+    assert trial.box()["state"] == "active" and trial.unread == 1
+    assert not trial.store.row("SELECT 1 FROM scan_range") and not trial.store.row("SELECT 1 FROM location")
+    assert "E-TRIAL-UNREADABLE 位置=interval" in caplog.text and "E-TRIAL-FREEZE" not in caplog.text
+    trial.poll()
+    assert trial.box()["state"] == "active" and trial.unread == 0
+    assert trial.store.row("SELECT count(*) FROM registration")[0] == 1
+
+
+def test_pending_read_failure_once_retries_without_freezing(tmp_path, monkeypatch, caplog):
+    # G588 路径 2：新到的信读不到、但编号仍在：不冻结，下一轮重读并登记。
+    trial, _, _ = _flaky_trial(tmp_path, monkeypatch)
+    box = _inbox_of(trial)
+    box.add(synthetic(2, "new"))
+    real = box.read_seen
+    calls = []
+
+    def flaky(uid):
+        calls.append(uid)
+        if len(calls) == 1:
+            raise MailUnavailable("synthetic")
+        return real(uid)
+    monkeypatch.setattr(box, "read_seen", flaky)
+    with caplog.at_level(logging.WARNING):
+        trial.poll()
+    assert trial.box()["state"] == "active" and trial.unread == 1
+    assert trial.store.pending(trial.scope, 1) == [2]
+    assert "E-TRIAL-UNREADABLE 位置=pending_read" in caplog.text and "E-TRIAL-FREEZE" not in caplog.text
+    trial.poll()
+    assert trial.box()["state"] == "active" and trial.unread == 0
+    assert trial.store.row("SELECT count(*) FROM registration")[0] == 1
+
+
+def test_pending_read_failure_of_vanished_uid_still_freezes(tmp_path, monkeypatch, caplog):
+    # 路径 2 另一侧：观察到的编号在邮箱里已不存在（搜索明确不在），仍按 missing 冻结。
+    trial, _, _ = _flaky_trial(tmp_path, monkeypatch)
+    box = _inbox_of(trial)
     box.add(synthetic(2, "new"))
 
-    def broken(first, last):
-        raise MailError("synthetic")
-    monkeypatch.setattr(box, "interval", broken)
+    def vanish(uid):
+        box.messages.pop(uid, None)
+        raise MailUnavailable("synthetic")
+    monkeypatch.setattr(box, "read_seen", vanish)
     with caplog.at_level(logging.ERROR):
         trial.poll()
-    assert trial.box()["state"] == "frozen" and trial.box()["reason"] == "mapping" and trial.unread == 0
+    assert trial.box()["state"] == "frozen" and trial.box()["reason"] == "missing"
+    assert "E-TRIAL-FREEZE 原因=missing 位置=pending_read 异常类型=MailUnavailable" in caplog.text
+
+
+def test_pending_read_failure_ten_rounds_notifies(tmp_path, monkeypatch):
+    # 同一封新信连续 10 轮读不到：第 10 轮提示一次，不冻结（计数不因本轮开头读到代次而归零）。
+    from qianshu.mail.trial import _NOTICES
+    trial, _, sent = _flaky_trial(tmp_path, monkeypatch)
+    box = _inbox_of(trial)
+    box.add(synthetic(2, "new"))
+
+    def broken(uid):
+        raise MailUnavailable("synthetic")
+    monkeypatch.setattr(box, "read_seen", broken)
+    for round_ in range(1, 11):
+        trial.poll()
+        trial.flush()
+    assert trial.unread == 10 and sent.count(_NOTICES["unreadable"]) == 1
+    assert trial.box()["state"] == "active"
+
+
+def test_pending_read_shape_error_still_freezes(tmp_path, monkeypatch, caplog):
+    # 路径 2 另一侧：信件结构或响应形状有问题（非连接层）不按暂时读不到，照旧按 missing 冻结。
+    trial, _, _ = _flaky_trial(tmp_path, monkeypatch)
+    box = _inbox_of(trial)
+    box.add(synthetic(2, "new"))
+
+    def malformed(uid):
+        raise MailError("synthetic")
+    monkeypatch.setattr(box, "read_seen", malformed)
+    with caplog.at_level(logging.ERROR):
+        trial.poll()
+    assert trial.box()["state"] == "frozen" and trial.box()["reason"] == "missing"
+    assert "E-TRIAL-FREEZE 原因=missing 位置=pending_read 异常类型=MailError" in caplog.text
+
+
+def test_interval_shape_error_still_freezes(tmp_path, monkeypatch, caplog):
+    # 路径 1 另一侧：搜索结果形状异常（如返回区间外的编号）照旧按 mapping 冻结。
+    trial, _, _ = _flaky_trial(tmp_path, monkeypatch)
+    box = _inbox_of(trial)
+    box.add(synthetic(2, "new"))
+
+    def outside(first, last):
+        raise MailError("synthetic")
+    monkeypatch.setattr(box, "interval", outside)
+    with caplog.at_level(logging.ERROR):
+        trial.poll()
+    assert trial.box()["state"] == "frozen" and trial.box()["reason"] == "mapping"
     assert "E-TRIAL-FREEZE 原因=mapping 位置=scan 异常类型=MailError" in caplog.text

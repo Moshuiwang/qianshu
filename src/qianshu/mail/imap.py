@@ -22,6 +22,10 @@ class MailError(RuntimeError):
     """可记录的邮件错误，内容由本模块固定。"""
 
 
+class MailUnavailable(MailError):
+    """连接或服务器层面读不到（网络、协议、服务器拒绝），不是信件内容或响应形状有问题（G588）。"""
+
+
 def _number(value, *, zero=False):
     if (not isinstance(value, bytes) or not 1 <= len(value) <= 10 or not value.isdigit()
             or not zero and value.startswith(b"0")):
@@ -73,9 +77,9 @@ class ReadOnlyMailbox:
         try:
             status, data = call(*args, **kwargs)
         except (imaplib.IMAP4.error, OSError, TypeError, IndexError, ValueError, OverflowError):
-            raise MailError("IMAP 读取失败。") from None
+            raise MailUnavailable("IMAP 读取失败。") from None
         if status != "OK":
-            raise MailError("IMAP 读取被服务器拒绝。")
+            raise MailUnavailable("IMAP 读取被服务器拒绝。")
         if not isinstance(data, (list, tuple)):
             raise MailError("IMAP 响应形状无效。")
         return data

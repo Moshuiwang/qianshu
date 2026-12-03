@@ -177,6 +177,9 @@ def boot():
                         db.execute("INSERT INTO trial_known_record VALUES(?,1,'offline-record')", (key,))
         publish_registration(reg)
         worker.stop.wait()
+        if fault == "slow_stop":
+            # 模拟停机时收信线程正在收尾（如邮箱登出走网络），仍在收信关库时限内（G588）。
+            time.sleep(.8)
 
     original = trial_consumer.running
 

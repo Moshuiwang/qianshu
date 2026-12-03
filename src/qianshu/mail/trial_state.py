@@ -277,6 +277,12 @@ class Store:
         with self.write() as db:
             db.execute("INSERT INTO scan_range VALUES(?,?,?,?)", (scope, generation, first, last))
 
+    def abort_search(self, scope, generation, first, last):
+        """区间搜索本身没读到结果时撤回本轮刚写的搜索标记：水位与定位都未推进，下一轮从同一水位重搜（G588）。"""
+        with self.write() as db:
+            db.execute("DELETE FROM scan_range WHERE scope=? AND generation=? AND first=? AND last=?",
+                       (scope, generation, first, last))
+
     def activate(self, scope, validity, cursor, history):
         stamp = now()
         with self.write() as db:

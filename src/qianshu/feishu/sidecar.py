@@ -109,6 +109,10 @@ class Sidecar:
         self.stopping = Event()
         self.rejected = self.failures = self.unconfirmed = self.card_drops = 0
         self.alive = False
+        # 子进程已回收（未启动视同已回收）：出卡档停机时父进程须等它，否则父进程一退出，
+        # PDEATHSIG 立即强杀子进程，收信线程来不及收尾、删不掉 .dirty（G588）。
+        self.child_closed = Event()
+        self.child_closed.set()
         self.process_identity = None
         self.last_snapshot = 0.0
         self.io_errors = 0
@@ -220,7 +224,12 @@ class Sidecar:
         with parent, child:
             for endpoint in (parent, child):
                 endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * PACKET_LIMIT)
-            child_pid = self._launch(child)
+            self.child_closed.clear()
+            try:
+                child_pid = self._launch(child)
+            except BaseException:
+                self.child_closed.set()
+                raise
             child.close()
             self.serial += 1
             gen = Generation(epoch, self.serial, parent)
@@ -269,6 +278,7 @@ class Sidecar:
                                 kill_failed = True
                     time.sleep(POLL)
                 self.alive = False
+                self.child_closed.set()
             return gen.snapshot > started + 30
 
     def _supervise(self):
