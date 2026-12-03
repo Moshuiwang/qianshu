@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import signal
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -51,7 +51,14 @@ _NOTICES = {
     "fee15": "开发与试运行已花及已预占费用合计达到 15 美元报告线。",
     "parse8": "试运行解析已花及已预占费用合计超过 8 美元报告线。",
     "stop20": "费用停线，请守望者核对预算及开关。",
+    "unreadable": "收信暂时读不到邮箱，正在每 30 秒重试。",
+    "readable": "收信已恢复读取邮箱。",
 }
+_UNREADABLE_ROUNDS = 10  # 连续读不到邮箱 10 轮（约 5 分钟）才发一次提示（G587）
+
+
+class _Unreadable(Exception):
+    """本轮在写入任何收信状态之前就读不到邮箱：跳过本轮、下轮重试，不冻结。"""
 
 
 class Recovery:
@@ -142,6 +149,7 @@ class Trial:
         self.approval_setup = approval_setup
         self.legacy_path = legacy_path
         self.input_limits = {}
+        self.unread, self.unread_since = 0, None  # 连续读不到邮箱的轮数与本次提示时刻（只在内存，重启归零）
         self.recovery = Recovery(config, connector, self.enabled)
         self.scope = self.recovery.scope
         self.folder = self.recovery.folder
@@ -194,24 +202,52 @@ class Trial:
         if state == "folder_conflict":
             self.flush()
             return
-        with self.connector(self.config) as mailbox:
+        with ExitStack() as stack:
+            try:
+                mailbox = stack.enter_context(self.connector(self.config))
+            except MailError as exc:
+                self.unreadable("connect", exc)
+                return
             self.seen = {}
             try:
                 self.scan(mailbox)
-            except MailError:
-                self.store.freeze(self.scope, "mapping")
+            except _Unreadable as exc:
+                self.unreadable("snapshot", exc.__cause__)
+            except MailError as exc:
+                self.store.freeze(self.scope, "mapping", "scan", exc)
                 self.flush()
             finally:
                 for uid, seen in self.seen.items():
                     try:
                         mailbox.check_seen(uid, seen)
-                    except MailError:
-                        self.store.freeze(self.scope, "seen")
+                    except MailError as exc:
+                        self.store.freeze(self.scope, "seen", "check_seen", exc)
                         break
+
+    def unreadable(self, where, error):
+        """写入任何收信状态之前读不到邮箱：只计数，连续满 10 轮发一条不含内容的提示（G587）。"""
+        self.unread += 1
+        _LOG.warning("E-TRIAL-UNREADABLE 位置=%s 异常类型=%s 连续=%d", where,
+                     type(error).__name__ if error is not None else "-", self.unread)
+        if self.unread == _UNREADABLE_ROUNDS:
+            self.unread_since = now()
+            with self.store.write():
+                self.store.notice(f"unreadable:{self.scope}:{self.unread_since}", self.scope, None, "unreadable")
+
+    def readable(self):
+        if self.unread_since is not None:
+            with self.store.write():
+                self.store.notice(f"readable:{self.scope}:{self.unread_since}", self.scope, None, "readable")
+        self.unread, self.unread_since = 0, None
 
     def scan(self, mailbox):
         with self.store.gate():
-            snapshot = mailbox.snapshot(self.folder)
+            try:
+                snapshot = mailbox.snapshot(self.folder)
+            except MailError as exc:
+                # 此前本轮没有写过任何收信状态，读不到只说明邮箱暂时不可读，不证明对应关系变了（G586/G587）。
+                raise _Unreadable() from exc
+            self.readable()
             validity, next_uid, history = snapshot
             action = self.store.scan_action(self.scope, validity, next_uid)
             if action == "activate":
@@ -237,9 +273,9 @@ class Trial:
                 item, _ = self.read(mailbox, uid)
                 if not self.verify_generation(mailbox):
                     return
-            except MailError:
+            except MailError as exc:
                 # 无法确定已经观察到的定位指向谁，整代待对账。
-                self.store.freeze(self.scope, "missing")
+                self.store.freeze(self.scope, "missing", "pending_read", exc)
                 self.flush()
                 return
             self.store.register(self.scope, gen, uid, item, seen=self.seen[uid])
@@ -264,12 +300,12 @@ class Trial:
                 if not self.verify_generation(mailbox):
                     break
                 mailbox.check_seen(uid, self.seen[uid])
-            except MailError:
-                self.store.freeze(self.scope, "mapping")
+            except MailError as exc:
+                self.store.freeze(self.scope, "mapping", "reread", exc)
                 break
             if (item.key, item.digest, item.candidate, item.attachments) != (
                     row["msgkey"], row["digest"], row["candidate"], row["attachments"]):
-                self.store.freeze(self.scope, "mapping")
+                self.store.freeze(self.scope, "mapping", "fingerprint")
                 break
             if card:
                 if self.approval_setup and not Journal(self.store.db).session():
