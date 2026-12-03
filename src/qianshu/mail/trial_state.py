@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -18,6 +19,8 @@ from qianshu.feishu.handoff import _file
 from . import _fingerprint
 from .triage import BodyShape
 from .trial_diagnostics import CLOSE_FAILED, fault_writer
+
+_LOG = logging.getLogger(__name__)
 
 
 FORMAT_VERSION = 1
@@ -329,8 +332,11 @@ class Store:
         return [r[0] for r in self.db.execute("""SELECT uid FROM location WHERE scope=? AND generation=?
             AND status='pending' ORDER BY uid""", (scope, generation))]
 
-    def _freeze(self, scope, reason):
+    def _freeze(self, scope, reason, where="state", error=None):
         box = self.row("SELECT * FROM mailbox WHERE scope=?", scope)
+        # 冻结判定落一行日志（G586/G587）：只记原因、位置、异常类型，不记值。
+        _LOG.error("E-TRIAL-FREEZE 原因=%s 位置=%s 异常类型=%s 已冻结=%s", reason, where,
+                   type(error).__name__ if error is not None else "-", "是" if box and box["state"] == "frozen" else "否")
         allowed = reason in _FROZEN - {"reconciling"}
         action = transition(box, "freeze", freeze_reason=allowed,
                             legacy_requested=reason == "legacy",
@@ -357,9 +363,9 @@ class Store:
             event += f":{self.row('SELECT count(*) FROM notice WHERE scope=? AND kind=?', scope, 'freeze')[0]}"
         self.notice(event, scope, None, "freeze", count)
 
-    def freeze(self, scope, reason):
+    def freeze(self, scope, reason, where="state", error=None):
         with self.write():
-            self._freeze(scope, reason)
+            self._freeze(scope, reason, where, error)
 
     def uncovered(self, scope):
         # 旧归档补出的索引无法证明登记当时的身份，只认登记本身的 v2 证据。

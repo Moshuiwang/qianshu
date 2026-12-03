@@ -1543,3 +1543,86 @@ def test_blocked_fallback_retries_once_with_fresh_outlet(tmp_path, kind, retried
         assert sent == [_NOTICES["blocked"].format(n=None, registration=reg)] and status == "sent"
     else:
         assert sent == [] and status == "blocked"
+
+
+def _flaky_trial(tmp_path, monkeypatch):
+    box, sent = Inbox(), []
+    store = Store(tmp_path / "transient")
+    trial = Trial(store, dict(MAIL_HOST="synthetic", MAIL_USER="local"),
+                  lambda: {"MAIL_TRIAL_RECEIVE_ENABLED": "true", "MAIL_TRIAL_CARD_ENABLED": "false"},
+                  lambda content, uid, card, check: check() or sent.append(content), Event(),
+                  connector=lambda _: nullcontext(box))
+    trial.poll()
+    assert trial.box()["state"] == "active"
+    failing = [False]
+    real = box.response
+
+    def response(key):
+        if failing[0]:
+            raise OSError("synthetic")
+        return real(key)
+    monkeypatch.setattr(box, "response", response)
+    return trial, failing, sent
+
+
+def test_transient_snapshot_failure_skips_round_without_freezing(tmp_path, monkeypatch, caplog):
+    # G586/G587：本轮写入任何收信状态之前读不到代次与水位，只跳过本轮；下一轮读到即照常，不冻结、不提示。
+    from qianshu.mail.trial import _NOTICES
+    trial, failing, sent = _flaky_trial(tmp_path, monkeypatch)
+    failing[0] = True
+    with caplog.at_level(logging.WARNING):
+        trial.poll()
+        trial.flush()
+    assert trial.box()["state"] == "active" and trial.unread == 1
+    assert "E-TRIAL-UNREADABLE 位置=snapshot 异常类型=MailError 连续=1" in caplog.text
+    failing[0] = False
+    trial.poll()
+    trial.flush()
+    assert trial.box()["state"] == "active" and trial.unread == 0
+    assert _NOTICES["unreadable"] not in sent and _NOTICES["readable"] not in sent
+    assert "E-TRIAL-FREEZE" not in caplog.text
+
+
+def test_unreadable_for_ten_rounds_notifies_once_then_recovers(tmp_path, monkeypatch):
+    # 连续第 10 轮读不到才发一条不含内容的提示；恢复后发一条「已恢复」；始终不冻结。
+    from qianshu.mail.trial import _NOTICES
+    trial, failing, sent = _flaky_trial(tmp_path, monkeypatch)
+    failing[0] = True
+    for round_ in range(1, 13):
+        trial.poll()
+        trial.flush()
+        assert sent.count(_NOTICES["unreadable"]) == (round_ >= 10)
+    assert trial.box()["state"] == "active"
+    failing[0] = False
+    trial.poll()
+    trial.flush()
+    trial.poll()
+    trial.flush()
+    assert sent.count(_NOTICES["unreadable"]) == 1 and sent.count(_NOTICES["readable"]) == 1
+    assert trial.box()["state"] == "active"
+
+
+def test_connect_failure_counts_as_unreadable(tmp_path, monkeypatch):
+    from qianshu.mail.imap import MailError
+    trial, _, sent = _flaky_trial(tmp_path, monkeypatch)
+
+    def refuse(_):
+        raise MailError("无法建立 IMAP 会话。")
+    trial.connector = refuse
+    trial.poll()
+    trial.poll()
+    assert trial.unread == 2 and trial.box()["state"] == "active"
+
+
+def test_reread_failure_still_freezes_and_logs(journey, monkeypatch, caplog):
+    # 重读已登记原信失败仍按 mapping 冻结，冻结判定落一行日志（只记原因、位置、异常类型）。
+    trial, inbox, requests, cards = journey(synthetic(2, "CURRENT"), "是")
+
+    def broken(uid):
+        raise MailError("synthetic")
+    monkeypatch.setattr(inbox, "read_seen", broken)
+    with caplog.at_level(logging.ERROR):
+        trial.poll()
+    assert trial.box()["state"] == "frozen" and trial.box()["reason"] == "mapping"
+    assert "E-TRIAL-FREEZE 原因=mapping 位置=reread 异常类型=MailError 已冻结=否" in caplog.text
+    assert len(requests) == 1 and not any(card for card, _ in cards)
