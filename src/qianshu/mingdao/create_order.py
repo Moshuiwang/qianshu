@@ -2442,7 +2442,8 @@ def read_create_response(response):
 class CreateRequest:
     """单跳、预建连，只有一个不可撤销的请求交付点。"""
 
-    def __init__(self, spec, evidence, token, *, connect=http.client.HTTPSConnection, app_owner=None):
+    def __init__(self, spec, evidence, token, *, connect=http.client.HTTPSConnection, app_owner=None,
+                 response_check=None):
         endpoint = spec["endpoint"]
         require(endpoint == {"host": _CREATE_HOST, "method": "POST", "path": _CREATE_PATH}
                 and endpoint == evidence["create_endpoint"], "建单写入入口与授权登记不符")
@@ -2451,6 +2452,8 @@ class CreateRequest:
         self.started = False
         # 正式单（#154）：建单请求体的 appId 与官方应用 ID 同值时，按该凭据的自有位置放行（字段级豁免）；不同值不豁免、照常检查。
         self.app_owner = app_owner
+        # 060 flow：取记录 ID 前先核对回执外层（state、resultCode）；未传时行为不变。
+        self.response_check = response_check
 
     def _app_fields(self, guard, body):
         """app_owner 登记时：凭据短于 8 字符即按凭据冲突停；顶层 appId 与该凭据逐字相等才豁免这一个字段，
@@ -2529,7 +2532,10 @@ class CreateRequest:
                 response = connection.getresponse()
                 raw = read_create_response(response)
                 check_outlet(raw)
-                record_id = at(decode(raw), self.spec["response_id"])
+                parsed = decode(raw)
+                if self.response_check is not None:
+                    self.response_check(parsed)
+                record_id = at(parsed, self.spec["response_id"])
                 require(uuid_record(record_id), "建单记录编号未确认")
                 return record_id
 

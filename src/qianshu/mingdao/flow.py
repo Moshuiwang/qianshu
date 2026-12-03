@@ -1,0 +1,845 @@
+"""060 新主路的明道云侧（Trace #221 S-1-2）：判定、建单、回读、删测试单。
+
+四个入口都在 `Flow` 上（S-1-1 按此对接）：
+
+- `plan(drafts, mode, company)`：只读。`company` 是申请所指公司的识别名（申请里俗称「国家」，即明道云 / BOSS 的「公司」；
+  取解析结果的国家名，按 rules/countries.txt 识别）。逐条给出 `Buildable`（含拟写入值）或 `Skip`（原因）。
+- `create(item)`：沿用网页会话建单请求，只发一次；返回 `Created` / `Failed` / `Unknown`。台账由调用方先登记。
+- `readback(record_id, item)`：官方接口逐字段回读全部已写字段，工作流回填字段按私有配置排除并计数；
+  返回 `Match` / `Mismatch`。拿不准按不一致处理。
+- `delete_test(record_id, ledger_name)`：删前回读名称、记录 ID 与状态「新建」，官方删除只发一次，
+  再回读到「记录不存在」才算 `Deleted`；被拒返回 `Failed`（不重试），不确定返回 `Unknown`。
+
+不依赖 X8a/X8b、`config_sha256` 正式授权登记、在途槽、人工移交与销清、断线判序和卡片截止（合同 §6.2）。
+建单前置按公司现查（合同 §6.4，G599、G616）：不读 `template.row_id`、`template.country` 和单国公司快照；
+公司表、标签表、资费表现有凭据不可读（S-0-5），一律从政策表的同公司历史政策现查与复用。
+"""
+
+import http.client
+import time
+import unicodedata
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from urllib.parse import urlsplit
+
+import httpx
+
+from qianshu.mingdao import create_order as O
+from qianshu.mingdao import web_read as W
+from qianshu.mingdao.offer_fields import WEB_TYPES
+from qianshu.parse.benefits import OFFER_FIELD_LABELS
+
+MODES = ("演练", "测试", "正式")
+TEST_PREFIX = O._PREFIX
+# 0.1.0 X5 录制（2026-11-18）的建单回执外形：`{state:1, data:{resultCode:1, data:{rowid,...}}}`。
+# 记录 ID 固定按此路径取，不再读私有配置里的 `create.response_id`（0.1.0 即因该项写成 ["data"] 而未识别）。
+RECORD_ID_PATH = ("data", "data", "rowid")
+APPROVAL_PENDING = "\0待绑定本批存档链接\0"
+# G620：国家名对应多家公司、关键词也区分不开时的固定原因码（不猜、不默认取其中一家）。
+UNCERTAIN_COMPANY = "公司不确定：需申请人补充"
+LOGIN_EXPIRED = "明道云网页登录失效，重新登录一次后仍失效，本批不建"
+_RELATION = 29
+_SUBTABLE = 34
+
+
+# ---------------------------------------------------------------- 结果类型
+
+@dataclass(frozen=True)
+class Item:
+    """一条可建政策的拟写入值。`controls` 即建单请求的 receiveControls。"""
+    index: int
+    policy_id: str
+    name: str
+    company: str
+    mode: str
+    controls: tuple
+    preview: tuple
+    values: dict = field(repr=False)
+    approval_control: str = field(repr=False, default="")
+    # 每个标签的（全名, 标签行创建时间）。现查得到时为网页 ctime 原串；历史复用兜底时为 None（G620 第 2 条）。
+    tag_created: tuple = ()
+    # #225「建单时现查 / 必须预配」清单在本公司、本组合下合并后的条目（组合级覆盖公司级）；清单缺失时为空。
+    checklist: dict = field(default_factory=dict)
+
+    @property
+    def is_test(self):
+        return self.mode == "测试"
+
+    @property
+    def approval_bound(self):
+        return all(cell["value"] != APPROVAL_PENDING for cell in self.controls)
+
+    @property
+    def written(self):
+        """应回读的字段（控件 ID）：全部已写控件。"""
+        return tuple(cell["controlId"] for cell in self.controls)
+
+
+@dataclass(frozen=True)
+class Buildable:
+    item: Item
+
+
+@dataclass(frozen=True)
+class Skip:
+    index: int
+    policy_id: str | None
+    name: str | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class Created:
+    record_id: str
+
+
+@dataclass(frozen=True)
+class Failed:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Unknown:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Match:
+    checked: int
+    excluded: tuple  # 工作流回填、按私有配置排除的字段名
+
+
+@dataclass(frozen=True)
+class Mismatch:
+    fields: tuple
+    reason: str = "回读与写入值不一致"
+
+
+@dataclass(frozen=True)
+class Deleted:
+    record_id: str
+
+
+class Missing(O.Stop):
+    """本公司或本条缺建单前置；原因写「本公司缺 X」或「本条缺 X」。"""
+
+
+def name_key(name):
+    """政策名归一：全半角统一、空白折叠、区分大小写（与 #154 `name_key` 同口径）。"""
+    return " ".join(unicodedata.normalize("NFKC", name).split()) if isinstance(name, str) else ""
+
+
+# ---------------------------------------------------------------- 主体
+
+class Flow:
+    """060 明道云侧。`config` 为私有建单配置（X5 结构加 `flow` 段，见 CREATE_ORDER.md「060 flow」）。"""
+
+    def __init__(self, config, *, official_token, official_app_id, login_token, options_data,
+                 transport=None, connect=http.client.HTTPSConnection, clock=time.time, template_rule=None,
+                 tag_lookup=None, web=None, checklist=None):
+        self.config = config
+        self.flow = config["flow"]
+        self.official = (official_token, official_app_id)
+        self.login = login_token
+        self.options = options_data
+        self.transport = transport
+        self.connect = connect
+        self.clock = clock
+        # 表单级照抄来源的现查规则（S-0-5）：同公司 + 同政策类型 + 同优惠类型 + 状态「配置完成」，取创建时间最新 1 条。
+        # 可替换：`template_rule(lookup, context, values, controls)` 返回 rowId；返回 None 时再用私有配置按公司登记的兜底。
+        self.template_rule = template_rule or latest_same_type_done
+        # 标签查找接口：默认从同公司历史政策复用（全名逐字相同）；标签表有读权限后可替换为按表现查。
+        # 签名 `tag_lookup(lookup, context, names, end_date) -> 已编码的关联单元格`，缺失抛 Missing。
+        self.tag_lookup = tag_lookup or default_tags
+        # 网页只读客户端（web_read.WebReader，只放行公司、标签、资费三张表的两个读接口）；None 时全部走历史复用。
+        self.web = web
+        # #225 清单（结构见 `checklist_items`）；None 时按现查与历史复用规则执行。
+        self.checklist = checklist
+        if web is not None:
+            columns = {"company": ("name_cn", "code", "id"), "tag": ("name", "end"), "tariff": ("display", "company_id")}
+            spec = self.flow.get("web")
+            O.require(isinstance(spec, dict) and all(
+                isinstance(spec.get(t), dict) and isinstance(spec[t].get("columns"), dict)
+                and all(O.receipt(spec[t]["columns"].get(c)) for c in cols) for t, cols in columns.items()),
+                "网页只读表列配置无效")
+        self._check_config()
+
+    # ------------------------------------------------------------ 配置
+
+    def _check_config(self):
+        flow = self.flow
+        fields = self.config["fields"]
+        reason = "flow 私有配置无效"
+        O.require(isinstance(flow, dict), reason)
+        pairs = flow.get("verified_combinations", [])
+        O.require(isinstance(pairs, list) and all(isinstance(p, list) and len(p) == 2 and all(O.receipt(x) for x in p)
+                                                  for p in pairs), reason)
+        templates = flow.get("templates", {})
+        O.require(isinstance(templates, dict) and all(O.receipt(k) and O.uuid_record(v) for k, v in templates.items()),
+                  reason)
+        names = flow.get("company_names", {})
+        O.require(isinstance(names, dict) and all(O.receipt(k) and O.receipt(v) for k, v in names.items()), reason)
+        history = flow.get("history")
+        O.require(isinstance(history, dict) and all(O.receipt(history.get(k)) for k in
+                                                    ("view", "company_name_control", "company_id_control")), reason)
+        O.require(history["company_id_control"] in fields, reason)
+        # 优惠扩展字段（资费等）不进 X5 草稿映射校验，与 x5_projection 同口径。
+        self.draft_controls = O.cell_schema({c: ({k: v for k, v in spec.items() if k != "draft"}
+                                                 if spec.get("draft") in OFFER_FIELD_LABELS else spec)
+                                             for c, spec in fields.items()}, [])
+        O.require(history["company_id_control"] not in self.draft_controls.values(), reason)
+        O.require(fields[self.draft_controls["company"]]["type"] == _RELATION, "公司字段须为关联控件")
+        fixed = O.fixed_cells(self.config, fields, self.draft_controls)
+        protected = set(self.draft_controls.values()) | fixed.keys() | {history["company_id_control"]}
+        filled = flow.get("workflow_filled", [])
+        O.require(isinstance(filled, list) and all(c in fields for c in filled) and not (set(filled) & protected),
+                  "工作流回填排除清单无效：不得含草稿、固定或公司ID字段")
+        unwritten = flow.get("skip_write", [])
+        O.require(isinstance(unwritten, list) and all(c in fields for c in unwritten)
+                  and not (set(unwritten) & protected), "不写字段清单无效：不得含草稿、固定或公司ID字段")
+        O.require(not any(spec["label"] in WEB_TYPES for spec in fields.values()),
+                  "表单含网页公式字段，060 flow 未接入，整体不装配建单")
+
+    def _client(self):
+        options = {} if self.transport is None else {"transport": self.transport}
+        return httpx.Client(timeout=httpx.Timeout(O._READ_TIMEOUT, connect=O._CONNECT_TIMEOUT),
+                            follow_redirects=False, trust_env=False, **options)
+
+    def _api(self, client):
+        return O.Official(self.config["official"], *self.official, client)
+
+    def _request(self):
+        spec = {**self.config["create"], "response_id": list(RECORD_ID_PATH)}
+        endpoint = spec["endpoint"]
+        return O.CreateRequest(spec, {"create_endpoint": endpoint}, self.login, connect=self.connect,
+                               app_owner=self.config["official"]["app_id_key"], response_check=check_create_envelope)
+
+    # ------------------------------------------------------------ plan
+
+    def plan(self, drafts, mode, company):
+        """只读判定。`drafts` 为整封解析结果（sources、drafts、requires_full_review、structure_issues）。"""
+        O.require(mode in MODES, "档位须为 演练 / 测试 / 正式")
+        rows = drafts.get("drafts") if isinstance(drafts, dict) else None
+        if not isinstance(rows, list) or not rows:
+            return []
+        if not O.receipt(company):
+            return [Skip(i, _policy_id(d), _raw_name(d, mode), "公司（国家）不明或跨公司，整封不建") for i, d in enumerate(rows)]
+        names = [name_key(_raw_name(d, mode)) for d in rows]
+        results = []
+        with self._client() as client:
+            lookup = Lookup(self._api(client), self.config, self.web)
+            for index, draft in enumerate(rows):
+                policy_id, name = _policy_id(draft), _raw_name(draft, mode)
+                if names[index] and names.count(names[index]) > 1:
+                    results.append(Skip(index, policy_id, name, "同一申请内有重名条目，这几条都不建"))
+                    continue
+                try:
+                    item = self._plan_one(lookup, drafts, index, policy_id, mode, company)
+                except O.OutletConflict:
+                    results.append(Skip(index, policy_id, name, "凭据冲突，未建单"))
+                except W.LoginExpired:
+                    # 登录失效：重登一次仍失败，本批全部不建（已判可建的也撤回）。
+                    return [Skip(i, _policy_id(d), _raw_name(d, mode), LOGIN_EXPIRED) for i, d in enumerate(rows)]
+                except O.Stop as error:
+                    results.append(Skip(index, policy_id, name, str(error)))
+                except Exception:
+                    results.append(Skip(index, policy_id, name, "判定时读取或解析未确认，未建单"))
+                else:
+                    results.append(Buildable(item))
+        if mode == "测试":
+            seen = False
+            for position, result in enumerate(results):
+                if isinstance(result, Buildable):
+                    if seen:
+                        item = result.item
+                        results[position] = Skip(item.index, item.policy_id, item.name, "测试档每次至多建 1 张")
+                    seen = True
+        return results
+
+    def _plan_one(self, lookup, export, index, policy_id, mode, company):
+        config, fields, controls, flow = self.config, self.config["fields"], self.draft_controls, self.flow
+        draft, sources, owners = O.order_material(export, policy_id)
+        country_result = draft.get("field_results", {}).get("country", {})
+        O.require(country_result.get("value") in (None, company), "本条公司（国家）与整封不一致")
+        today = datetime.fromtimestamp(self.clock(), UTC).date()
+        # R1（开始日期顺延）、R7（互斥组为否转人工）与入口限制（只放定向、触发次数否且倍数 1）都在 order_fields 内。
+        values, inactive, _, _, pending = O.order_fields(draft, sources, owners, today, self.options)
+        O.require(not pending, "降包用户取消优惠须确认具体取值")
+        O.require(values.get("after_offer") != "指定节目包", "指定升包任务的条目暂不建（升包任务表无读权限）")
+        if mode == "测试" and not values["policy_name"].startswith(TEST_PREFIX):
+            values["policy_name"] = TEST_PREFIX + values["policy_name"]
+        if mode != "测试":
+            O.require([values["policy_type"], values["benefit_type"]] in flow.get("verified_combinations", []),
+                      "该类型尚未经真实回读验证")
+        O.x5_projection(values, config, inactive)  # 未登记控件的优惠字段在此停下
+
+        # 本公司 / 本条前置：公司、标签、资费优先经网页只读现查（S-0-6）；没有网页客户端时从政策表同公司历史复用。
+        context = lookup.company(company, flow.get("company_names", {}).get(company, company), values["company"],
+                                 controls["company"], flow["history"])
+        merged = checklist_items(self.checklist, context.company_id, values["policy_type"], values["benefit_type"])
+        template_id = self.template_rule(lookup, context, values, controls)
+        if template_id is None:
+            template_id = flow.get("templates", {}).get(company)
+        if template_id is None:
+            raise Missing("本公司缺该类型历史政策")
+        template = lookup.template_cells(template_id)
+        tag_cell, tag_created = self.tag_lookup(lookup, context, values["user_tags"], values["end_date"])
+        package_cell = lookup.packages(context, controls["packages"], values["packages"])
+        tariff_cell = None
+        if "tariff" in values:
+            control = next((c for c, spec in fields.items() if spec.get("draft") == "tariff"), None)
+            O.require(control is not None and fields[control]["type"] == _RELATION, "表单未登记资费关联字段")
+            display = flow.get("tariff_display", "{base_package}-{unit}-{price_plan}").format(**values["tariff"])
+            if lookup.web is not None:
+                tariff_cell = (control, lookup.web_tariff(context, display))
+            else:
+                tariff_cell = (control, lookup.history_relation(
+                    context, control, display, "新资费行，资费表无读权限"))
+
+        fixed = O.fixed_cells(config, fields, controls)
+        approval_control = controls["approval_url"]
+        company_id_control = flow["history"]["company_id_control"]
+        unwritten = set(flow.get("skip_write", []))
+        written, preview = [], []
+        for control, spec in fields.items():
+            if control in unwritten:
+                preview.append((spec["label"], "（不写，不从模板取）"))
+                continue
+            key = spec.get("draft")
+            shown = None
+            if control in fixed:
+                encoded = fixed[control]
+            elif control == company_id_control:
+                encoded = shown = O.encode_cell(context.company_id, spec)
+            elif control == approval_control:
+                if mode == "测试":
+                    # 附录 A3：测试单照抄模板链接。
+                    link = template.get(control)
+                    O.require(O.receipt(link) and urlsplit(link).scheme in ("http", "https"), "模板任务审批链接无效")
+                    encoded = O.encode_cell(link, spec)
+                else:
+                    encoded, shown = APPROVAL_PENDING, "（本批存档链接）"
+            elif key == "company":
+                encoded, shown = O.encode_cell([{"sid": context.company}], spec), values["company"]
+            elif key == "user_tags":
+                encoded, shown = tag_cell, values["user_tags"]
+            elif key == "packages":
+                encoded, shown = package_cell, values["packages"]
+            elif tariff_cell is not None and control == tariff_cell[0]:
+                encoded, shown = tariff_cell[1], values["tariff"]
+            elif key is not None and key in inactive:
+                encoded, shown = O.encode_cell(None, spec), None
+            elif key is not None and key in values:
+                encoded, shown = self._draft_cell(lookup, control, spec, values[key]), values[key]
+            else:
+                encoded = lookup.template_copy(template_id, template, control, spec)
+            written.append({"controlId": control, "type": spec["type"], "value": encoded})
+            preview.append((spec["label"], shown if shown is not None else encoded))
+        request = self._request()
+        payload = request.payload(written)
+        O.require(O.decode(payload)["receiveControls"] == written, "请求与拟写入值不一致")
+
+        # 平台查重：官方接口按名称查，分页须完整（#62）；归一同名即命中。
+        try:
+            same = lookup.api.find(values["policy_name"], fold=name_key, require_page_signal=True)
+        except O.Stop:
+            raise O.Stop("平台查重分页不完整，未建单") from None
+        O.require(not same, "平台已有同名记录，未建单")
+        return Item(index=index, policy_id=policy_id, name=values["policy_name"], company=company, mode=mode,
+                    controls=tuple(written), preview=tuple(preview), values=values, approval_control=approval_control,
+                    tag_created=tag_created, checklist=merged)
+
+    def _draft_cell(self, lookup, control, spec, value):
+        if spec["type"] in O._SELECT:
+            mapping = spec.get("draft_values") or {}
+            keys = mapping.get(O.compact(value))
+            if keys is None:
+                keys = [lookup.option(control, value, f"本条缺字段「{spec['label']}」的选项")]
+            return O.encode_cell(keys, spec)
+        return O.draft_cell(value, spec)
+
+    def bind_approval(self, item, url):
+        """正式 / 演练：存档成功后把本批存档链接写进任务审批链接（附录 A2）。测试单不改写。"""
+        O.require(not item.is_test, "测试单不得改写任务审批链接")
+        O.require(O.receipt(url) and urlsplit(url).scheme == "https" and bool(urlsplit(url).hostname),
+                  "本批存档链接无效，停单")
+        spec = self.config["fields"][item.approval_control]
+        controls = tuple({**cell, "value": O.encode_cell(url, spec)} if cell["controlId"] == item.approval_control
+                         else cell for cell in item.controls)
+        return replace(item, controls=controls)
+
+    # ------------------------------------------------------------ create
+
+    def create(self, item):
+        """发一次网页建单请求。发出前失败 → Failed；已交给传输后任何异常 → Unknown（不重发）。"""
+        if not isinstance(item, Item) or item.mode == "演练":
+            return Failed("演练档不建单")
+        if not item.approval_bound:
+            return Failed("任务审批链接尚未绑定本批存档，未建单")
+        request = None
+        try:
+            request = self._request()
+            payload = request.payload(list(item.controls))
+            with request.prepare(payload) as (send, read_id):
+                send(lambda: None)
+                return Created(read_id())
+        except KeyboardInterrupt:
+            raise
+        except Exception as error:
+            if request is None or not request.started:
+                return Failed(str(error) if type(error) is O.Stop else "建单请求未发出")
+            return Unknown(str(error) if type(error) is O.Stop else "建单结果未知")
+
+    # ------------------------------------------------------------ readback
+
+    def readback(self, record_id, item):
+        fields = self.config["fields"]
+        filled = set(self.flow.get("workflow_filled", []))
+        try:
+            with self._client() as client:
+                api = self._api(client)
+                raw = api.read(record_id)
+                if raw is O._MISSING:
+                    return Mismatch(("记录",), "回读不到新建记录")
+                cells = api.detail(raw, record_id)
+                differences, excluded, checked = [], [], 0
+                for cell in item.controls:
+                    control = cell["controlId"]
+                    spec = fields[control]
+                    if control in filled:
+                        excluded.append(spec["label"])
+                        continue
+                    checked += 1
+                    if not self._same(api, record_id, cell, cells.get(control, O._NO_CELL), spec, item):
+                        differences.append(spec["label"])
+        except O.OutletConflict:
+            raise
+        except Exception:
+            return Mismatch(("记录",), "回读未确认，按不一致处理")
+        if differences:
+            return Mismatch(tuple(differences))
+        return Match(checked, tuple(excluded))
+
+    def _same(self, api, record_id, cell, actual, spec, item):
+        if actual is O._NO_CELL:
+            return False
+        try:
+            if spec["type"] == _RELATION:
+                expected = {entry["sid"].lower() for entry in O.decode(cell["value"])}
+                if isinstance(actual, list):
+                    if not O.relation_list_matches(actual, [{"rowId": sid} for sid in expected]):
+                        return False
+                    actual = len(actual)
+                if type(actual) is not int or actual != len(expected):
+                    return False
+                rows = api.relations(record_id, cell["controlId"])
+                return len(rows) == len(expected) and {row["rowId"].lower() for row in rows} == expected
+            if spec["type"] == _SUBTABLE:
+                result = O.compare_relation(cell, actual, spec, lambda c: api.relations(record_id, c),
+                                            item.values.get("packages", []), None)
+                return result == "一致"
+            return O.equivalent(cell["value"], O.encode_cell(actual, spec), spec)
+        except O.OutletConflict:
+            raise
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------ delete_test
+
+    def delete_test(self, record_id, ledger_name):
+        """附录 A3：只删台账登记的测试单；删前三项核对，删除只发一次。"""
+        if not (O.uuid_record(record_id) and O.receipt(ledger_name) and ledger_name.startswith(TEST_PREFIX)):
+            return Failed("删除入参无效或名称不是测试单，未删除")
+        with self._client() as client:
+            api = self._api(client)
+            try:
+                raw = api.read(record_id)
+                if raw is O._MISSING:
+                    return Failed("删除前回读不到记录，未删除")
+                current = api.record(api.detail(raw, record_id))
+            except O.OutletConflict:
+                raise
+            except Exception:
+                return Failed("删除前回读未确认，未删除")
+            if current.name != ledger_name:
+                return Failed("删除前名称与台账不一致，未删除")
+            if current.record_id.lower() != record_id.lower():
+                return Failed("删除前记录 ID 与台账不一致，未删除")
+            if current.status != O._NEW:
+                return Failed("删除前状态不是「新建」，未删除")
+            refused = None
+            try:
+                api.delete(replace(current, record_id=record_id))
+            except O.OutletConflict:
+                raise
+            except O.Stop as error:
+                refused = ("官方删除被拒（如 50013 无权限），单据保留，不重试" if str(error) == "官方接口结果未确认"
+                           else "删除请求未确认，回读仍见记录，单据保留，不重试")
+            except Exception:
+                refused = "删除请求未确认，回读仍见记录，单据保留，不重试"
+            # 无论删除调用结果如何都只回读一次：只有登记的「记录不存在」信号才算删除成功。
+            try:
+                after = api.read(record_id)
+            except O.OutletConflict:
+                raise
+            except Exception:
+                return Unknown("删除后回读未确认")
+            if after is O._MISSING:
+                return Deleted(record_id)
+            if refused is not None:
+                return Failed(refused)
+            return Unknown("删除调用成功但回读仍见记录")
+
+
+def check_create_envelope(parsed):
+    """录制外形：state 为 1，data.resultCode 为 1。不符即视为结果未知（已发出，不重发）。"""
+    O.require(isinstance(parsed, dict) and parsed.get("state") == 1 and isinstance(parsed.get("data"), dict)
+              and parsed["data"].get("resultCode") == 1 and isinstance(parsed["data"].get("data"), dict),
+              "建单回执未确认")
+
+
+def _policy_id(draft):
+    return draft.get("policy_id") if isinstance(draft, dict) else None
+
+
+def _raw_name(draft, mode):
+    try:
+        name = draft["policy_name"]["value"]
+    except (KeyError, TypeError):
+        return None
+    if not isinstance(name, str):
+        return None
+    return TEST_PREFIX + name if mode == "测试" and not name.startswith(TEST_PREFIX) else name
+
+
+# ---------------------------------------------------------------- 只读现查（政策表历史）
+
+@dataclass(frozen=True)
+class CompanyContext:
+    """本条公司与其历史政策（新到旧）。"""
+    name: str             # 申请所指公司识别名
+    company: str          # 公司关联行 ID
+    company_id: object    # 隐藏数值字段「公司ID」
+    rows: tuple           # 同公司历史政策列表行，按创建时间新到旧
+
+
+def latest_same_type_done(lookup, context, values, controls):
+    """S-0-5 规则：同公司 + 同政策类型 + 同优惠类型 + 状态「配置完成」，取创建时间最新 1 条；最新时刻并列即不唯一。"""
+    history = lookup.config["flow"]["history"]
+    done = history.get("done_status", "配置完成")
+    status = lookup.config["official"]["status_control"]
+    rows = [row for row in context.rows
+            if _text(row.get(controls["policy_type"])) == values["policy_type"]
+            and _text(row.get(controls["benefit_type"])) == values["benefit_type"]
+            and _text(row.get(status)) == done]
+    if not rows:
+        return None
+    if len(rows) > 1 and lookup.created(rows[0]) == lookup.created(rows[1]):
+        raise Missing("本公司该类型历史政策不唯一（创建时间并列）")
+    return rows[0]["rowId"]
+
+
+def default_tags(lookup, context, names, end_date):
+    """有网页只读客户端时按全名逐字现查标签表，否则从同公司历史复用。返回（已编码关联单元格, ((全名, 创建时间), ...)）。"""
+    if lookup.web is not None:
+        return web_tags(lookup, context, names, end_date)
+    return history_tags(lookup, context, names, end_date)
+
+
+def web_tags(lookup, context, names, end_date):
+    """标签表现查：全名逐字相同（不归一）且唯一；R8 政策结束日期不晚于标签结束日期。"""
+    columns = lookup.config["flow"]["web"]["tag"]["columns"]
+    latest = O.calendar_date(end_date, "政策结束日期无效")
+    selected, created = [], []
+    for name in names:
+        rows = [row for row in lookup.web_rows("tag", name) if row.get(columns["name"]) == name]
+        if not rows:
+            raise Missing("缺标签：需配置人先建")
+        if len(rows) > 1:
+            raise Missing("本条标签不唯一")
+        row, = rows
+        tag_end = row.get(columns["end"])
+        O.require(isinstance(tag_end, str) and len(tag_end) >= 10, "本条缺标签结束日期", Missing)
+        O.require(latest <= O.calendar_date(tag_end[:10], "标签结束日期无效"), "政策结束日期晚于标签最晚结束日期（R8）")
+        selected.append(row["rowid"])
+        created.append((name, row.get("ctime")))
+    O.require(len({s.lower() for s in selected}) == len(selected), "不同用户标签对应同一条记录")
+    return O.compact([{"sid": s} for s in selected]), tuple(created)
+
+
+def history_tags(lookup, context, names, end_date):
+    """兜底：同公司历史政策的标签关联里全名逐字相同的行（不做归一）。没出现过的新标签本条不建；R8 无法核对。"""
+    control = next(c for c, spec in lookup.config["fields"].items() if spec.get("draft") == "user_tags")
+    selected = [lookup.history_relation_id(context, control, name, "新标签，标签表无读权限") for name in names]
+    O.require(len({s.lower() for s in selected}) == len(selected), "不同用户标签对应同一条记录")
+    return O.compact([{"sid": s} for s in selected]), tuple((name, None) for name in names)
+
+
+CHECKLIST_SCHEMA = "qianshu-country-checklist/2"
+
+
+def checklist_items(checklist, company_id, policy_type, benefit_type):
+    """#225「建单时现查 / 必须预配」清单读取入口（#228 合同附录 B，schema /2）。
+
+    结构：`{"schema": "qianshu-country-checklist/2", "countries": [{"key": 公司ID, "names": [...], "items": {项: {...}},
+    "combos": [{"policy_type": …, "offer_type": …, "count": n, "items": {项: {...}}}]}]}`。每个元素是一家公司。
+    同名项组合级覆盖公司级；`hit_rate` / `agree_rate` / `new_value_rate` 只原样带回作记录，不参与建单判定。
+    清单缺失、schema 不符或本公司未登记时返回空字典（调用方按现查与历史复用规则执行）。
+    """
+    if not isinstance(checklist, dict) or checklist.get("schema") != CHECKLIST_SCHEMA:
+        return {}
+    entries = [c for c in checklist.get("countries", []) if isinstance(c, dict)
+               and str(c.get("key")) == str(company_id)]
+    if len(entries) != 1:
+        return {}
+    entry, = entries
+    merged = {k: v for k, v in (entry.get("items") or {}).items() if isinstance(v, dict)}
+    for combo in entry.get("combos") or []:
+        if isinstance(combo, dict) and (combo.get("policy_type"), combo.get("offer_type")) == (policy_type,
+                                                                                              benefit_type):
+            merged.update({k: v for k, v in (combo.get("items") or {}).items() if isinstance(v, dict)})
+    return merged
+
+
+def _text(cell):
+    """选项或文本单元格的显示文本。"""
+    if isinstance(cell, str):
+        if cell.startswith("["):
+            try:
+                cell = O.decode(cell)
+            except Exception:
+                return cell
+        else:
+            return cell
+    if isinstance(cell, list) and len(cell) == 1 and isinstance(cell[0], dict):
+        return cell[0].get("value", cell[0].get("name"))
+    return None
+
+
+class Lookup:
+    """一次 plan 内的只读现查，按公司与记录缓存。"""
+
+    def __init__(self, api, config, web=None):
+        self.api, self.config, self.web = api, config, web
+        self._web_rows = {}
+        self._history = {}
+        self._schema = None
+        self._templates = {}
+        self._relations = {}
+
+    def _list(self, view, control, value):
+        api = self.api
+        condition = {"type": "condition", "field": control, "operator": "eq", "value": value}
+        url = api.origin + api.config["search"]["path"]
+
+        def fetch(page):
+            body = {"viewId": view, "pageSize": api.page_size, "pageIndex": page,
+                    "filter": {"type": "group", "logic": "AND", "children": [condition]}}
+            with api.client.stream("POST", url, json=body, follow_redirects=False, headers=api._headers) as response:
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    raw.extend(chunk)
+                    O.require(len(raw) <= O._LIMIT, "官方接口响应超出限制")
+                status = response.status_code
+            payload = O.decode(raw)
+            O.require(200 <= status < 300 and isinstance(payload, dict) and payload.get("success") is True
+                      and payload.get("error_code", 1) == 1 and isinstance(payload.get("data"), dict),
+                      "官方接口结果未确认")
+            data = dict(payload["data"])
+            for key in ("total", "pageIndex", "pageSize", "hasMore"):
+                if key in payload:
+                    data.setdefault(key, payload[key])
+            return data
+        try:
+            return list(api.page_rows(fetch, api.page_size, require_page_signal=True))
+        except O.Stop:
+            raise O.Stop("历史政策查询分页不完整") from None
+
+    def _get(self, path):
+        api = self.api
+        with api.client.stream("GET", api.origin + path, follow_redirects=False, headers=api._headers) as response:
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                body.extend(chunk)
+                O.require(len(body) <= O._LIMIT, "官方接口响应超出限制")
+            status = response.status_code
+        payload = O.decode(body)
+        O.require(200 <= status < 300 and isinstance(payload, dict) and payload.get("success") is True
+                  and payload.get("error_code", 1) == 1, "官方接口结果未确认")
+        return payload.get("data")
+
+    def option(self, control, value, reason):
+        """选项型草稿字段没有私有映射时，按政策表表结构的选项显示名唯一匹配。"""
+        if self._schema is None:
+            data = self._get(self.api.config["search"]["path"].removesuffix("/rows/list"))
+            O.require(isinstance(data, dict) and isinstance(data.get("fields"), list), "表结构读取未确认")
+            self._schema = {f["id"]: f for f in data["fields"] if isinstance(f, dict) and O.receipt(f.get("id"))}
+        spec = self._schema.get(control)
+        options = spec.get("options") if isinstance(spec, dict) else None
+        matches = [o["key"] for o in options or [] if isinstance(o, dict) and o.get("value") == value
+                   and O.receipt(o.get("key")) and not o.get("isDeleted")]
+        if len(matches) != 1:
+            raise Missing(reason)
+        return matches[0]
+
+    def created(self, row):
+        key = self.config["flow"]["history"].get("created_key", "_createdAt")
+        value = row.get(key, row.get("_createdAt", row.get("ctime")))
+        return O.utc(value, platform=True)
+
+    def relation_items(self, row_id, cell, control):
+        """关联单元格 → [(行 ID, 显示名)]；计数形态改读该记录的关联行。"""
+        if isinstance(cell, str) and cell.startswith("["):
+            cell = O.decode(cell)
+        if isinstance(cell, list):
+            items = []
+            for entry in cell:
+                O.require(isinstance(entry, dict), "关联单元格格式无效")
+                sid = entry.get("sid", entry.get("rowid", entry.get("rowId")))
+                O.require(O.receipt(sid), "关联单元格格式无效")
+                items.append((sid, entry.get("name")))
+            return items
+        if cell in (None, "", 0):
+            return []
+        O.require(type(cell) is int and cell > 0, "关联单元格格式无效")
+        rows = self.relations(row_id, control)
+        O.require(len(rows) == cell, "关联计数与关联行不一致")
+        keys = ("name", *self.config["official"]["tag_relation"]["name_keys"], *self.config["flow"].get(
+            "relation_name_keys", []))
+        return [(row["rowId"], next((row[k] for k in keys if O.receipt(row.get(k))), None)) for row in rows]
+
+    def relations(self, row_id, control):
+        if (row_id, control) not in self._relations:
+            self._relations[(row_id, control)] = self.api.relations(row_id, control)
+        return self._relations[(row_id, control)]
+
+    # 本公司：公司、公司ID ----------------------------------------------
+
+    def web_rows(self, table, keyword):
+        if (table, keyword) not in self._web_rows:
+            self._web_rows[(table, keyword)] = self.web.rows(table, keyword)
+        return self._web_rows[(table, keyword)]
+
+    def web_company(self, lookup_value, company_name):
+        """公司表现查：中文名（Name_CN）或公司代码（Code）精确相等。多家时按 `company_codes`
+        （rules/companies.txt 关键词所得公司显示名 → Code）定位；定位不了即 G620「公司不确定」。"""
+        flow = self.config["flow"]
+        columns = flow["web"]["company"]["columns"]
+        rows = [row for row in self.web_rows("company", lookup_value)
+                if lookup_value in (row.get(columns["name_cn"]), row.get(columns["code"]))]
+        if not rows:
+            raise Missing("本公司在公司表中查不到")
+        if len(rows) > 1:
+            code = flow.get("company_codes", {}).get(company_name)
+            rows = [row for row in rows if code is not None and row.get(columns["code"]) == code]
+            if len(rows) != 1:
+                raise Missing(UNCERTAIN_COMPANY)  # G620：不猜、不默认取其中一家
+        row, = rows
+        O.require(row.get(columns["id"]) not in (None, ""), "本条公司ID缺失", Missing)
+        return row["rowid"], row[columns["id"]]
+
+    def web_tariff(self, context, display):
+        """资费表现查：显示名「包-周期-价格」逐字相同、属本公司且唯一。"""
+        columns = self.config["flow"]["web"]["tariff"]["columns"]
+        rows = [row for row in self.web_rows("tariff", display) if row.get(columns["display"]) == display
+                and str(row.get(columns["company_id"])) == str(context.company_id)]
+        if len(rows) != 1:
+            raise Missing("本条资费行查不到或不唯一")
+        return O.compact([{"sid": rows[0]["rowid"]}])
+
+    def company(self, name, lookup_value, company_name, company_control, history):
+        """政策表查找字段「公司名称」等于 lookup_value 的全部历史政策，按公司关联分组。
+        有网页客户端时公司与公司ID取自公司表现查，历史只用于照抄来源和节目包复用，并核对公司ID一致。"""
+        if lookup_value not in self._history:
+            self._history[lookup_value] = self._list(history["view"], history["company_name_control"], lookup_value)
+        rows = self._history[lookup_value]
+        if self.web is not None:
+            sid, company_id = self.web_company(lookup_value, company_name)
+            own = [row for row in rows if [s.lower() for s, _ in self.relation_items(
+                row["rowId"], row.get(company_control), company_control)] == [sid.lower()]]
+            ordered = sorted(own, key=self.created, reverse=True)
+            written = self._company_id(ordered, history["company_id_control"])
+            O.require(str(written) == str(company_id), "公司ID与公司表不一致", Missing)
+            return CompanyContext(name, sid, written, tuple(ordered))
+        by_company = {}
+        for row in rows:
+            items = self.relation_items(row["rowId"], row.get(company_control), company_control)
+            if len(items) == 1:
+                sid, name = items[0]
+                by_company.setdefault(sid.lower(), {"sid": sid, "names": set(), "rows": []})
+                by_company[sid.lower()]["names"].add(name)
+                by_company[sid.lower()]["rows"].append(row)
+        if not by_company:
+            raise Missing("本公司缺历史政策（查不到公司）")
+        candidates = list(by_company.values())
+        if len(candidates) > 1:
+            # 同一查找值（申请所说的国家）下有多家公司：按 rules/companies.txt 关键词解析出的公司显示名区分。
+            candidates = [c for c in candidates if c["names"] == {company_name}]
+            if len(candidates) != 1:
+                raise Missing(UNCERTAIN_COMPANY)  # G620：不猜、不默认取其中一家
+        chosen = candidates[0]
+        ordered = sorted(chosen["rows"], key=self.created, reverse=True)
+        return CompanyContext(name, chosen["sid"], self._company_id(ordered, history["company_id_control"]),
+                              tuple(ordered))
+
+    @staticmethod
+    def _company_id(ordered, control):
+        """「公司ID」只作待写入值：同公司（按公司关联判定）最近一条非空记录的值，且该公司下非空值唯一。
+        同公司筛选从不用这个数值字段（更早的记录常为空）。"""
+        ids = {O.compact(row.get(control)) for row in ordered if row.get(control) not in (None, "")}
+        if len(ids) != 1:
+            raise Missing("本条公司ID不唯一或缺失")
+        return next(row.get(control) for row in ordered if row.get(control) not in (None, ""))
+
+    def template_cells(self, template_id):
+        if template_id not in self._templates:
+            raw = self.api.read(template_id)
+            if raw is O._MISSING:
+                raise Missing("本公司缺该类型历史政策（照抄来源记录不存在）")
+            self._templates[template_id] = self.api.detail(raw, template_id)
+        return self._templates[template_id]
+
+    def template_copy(self, template_id, template, control, spec):
+        cell = template.get(control, O._NO_CELL)
+        O.require(cell is not O._NO_CELL, f"照抄来源缺字段「{spec['label']}」", Missing)
+        kind = spec["type"]
+        if kind == _RELATION:
+            items = self.relation_items(template_id, cell, control)
+            return O.encode_cell([{"sid": sid} for sid, _ in items], spec)
+        O.require(kind != _SUBTABLE, f"字段「{spec['label']}」为子表，060 flow 未接入", Missing)
+        if kind == 10:
+            items = O.unpack_array(cell)
+            cell = [item["key"] if isinstance(item, dict) else item for item in items]
+        return O.encode_cell(cell, spec)
+
+    # 本条：节目包、标签、资费 ---------------------------------------------
+
+    def packages(self, context, control, packages):
+        """逐包行在同公司最近一条含相同（当前包, 赠送包）的历史政策子表行里找；同名包常有新旧两条产品记录，须取最近。"""
+        spec = self.config["fields"][control]
+        cells = []
+        for package in packages:
+            for row in context.rows:
+                if row.get(control) in (None, "", 0, []):
+                    continue
+                try:
+                    cells.extend(O.select_package_rows(self.relations(row["rowId"], control), spec, [package]))
+                    break
+                except O.OutletConflict:
+                    raise
+                except O.Stop:
+                    continue
+            else:
+                raise Missing("本条缺节目包（同公司历史政策中无该包对）")
+        return O.compact(cells)
+
+    def history_relation_id(self, context, control, name, reason):
+        """同公司历史政策里该关联字段显示名逐字相同的最近一行 ID。"""
+        for row in context.rows:
+            for sid, shown in self.relation_items(row["rowId"], row.get(control), control):
+                if shown == name:
+                    return sid
+        raise Missing(reason)
+
+    def history_relation(self, context, control, name, reason):
+        return O.compact([{"sid": self.history_relation_id(context, control, name, reason)}])

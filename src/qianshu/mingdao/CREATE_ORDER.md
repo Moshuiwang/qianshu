@@ -159,3 +159,31 @@ python -m qianshu.mingdao.config_draft --config <私有X5配置> --env-file <X5�
 - `sources.json` 的 `items` 逐项记录对象类别、UTC 时刻、内容指纹、条目数及缺失标志。定位指纹为路径数组紧凑 JSON 的 SHA-256 前 12 位，根路径名分别为 `config`、`authorization`，模板关联读取另用 `relations`。数组下标从 0 开始。
 
 产物经守望者核结构、产品负责人确认后才落盘为正式配置。补齐占位并按最终字节重算摘要，把登记放入同目录 `create-authorizations.json` 的登记号下。部署后读回 `sha256sum <配置>`，与登记的 `config_sha256` 逐字比对，并核实摘要匹配且 `is_test=false` 的登记只有一条。
+
+## 060 flow（Trace #221）
+
+`flow.py` 是 060 新主路的明道云侧，由常驻服务按档位调用，不经上文 X5 命令行和 050 授权登记。它沿用本文的 `create`、`official`、`fields`、`fixed`、`applicant_control` 段，不读 `template`、`order_snapshot`、`readback_skip` 和 `create-authorizations.json`。
+
+申请里说的「国家」就是明道云和 BOSS 里的「公司」（G616）。`plan` 的第三个入参 `company` 是解析结果的国家名（按 `rules/countries.txt` 识别），所有前置都以公司为键。官方接口凭据读不到公司表、标签表、资费表（S-0-5）；公司、标签、资费改经网页会话只读现查（`web_read.py`，S-0-6），照抄来源与节目包从政策表同公司历史政策取，没有网页客户端时标签、资费、公司也退回历史复用。节目包底表、升包任务表不读。另加 `flow` 段：
+
+| 项 | 内容 |
+| --- | --- |
+| `verified_combinations` | 全局已验证的「政策类型×优惠类型」二元列表，不按公司拆。测试档不查 |
+| `history` | `view`（覆盖全部政策的视图）、`company_name_control`（查找字段「公司名称」）、`company_id_control`（隐藏数值字段「公司ID」）；可选 `done_status`（默认「配置完成」）、`created_key`（默认 `_createdAt`） |
+| `company_names` | 识别名到「公司名称」查找值的全局映射，未登记时按原名查 |
+| `templates` | 按识别名登记的照抄来源 `rowId`，仅在现查规则取不到时兜底 |
+| `workflow_filled` | 工作流回填、回读时排除并按名称计数的控件。不得含草稿、固定和公司ID字段 |
+| `skip_write` | 不写入、不从模板照抄的控件（如通知人群），因此也不回读。不得含草稿、固定和公司ID字段 |
+| `tariff_display` | 资费关联显示名格式，默认 `{base_package}-{unit}-{price_plan}`，用于与历史关联逐字比对 |
+| `relation_name_keys` | 关联行显示名的额外键，可选 |
+| `web` | `company`、`tag`、`tariff` 三张表各登记 `worksheet_id`、`app_id`、`view_id` 与 `columns`：公司 `name_cn`、`code`、`id`；标签 `name`、`end`；资费 `display`、`company_id` |
+| `company_codes` | 公司显示名（`rules/companies.txt` 关键词所得）到公司代码 Code 的映射，用于同一国家名下多家公司 |
+
+- 网页只读客户端只放行 `GetWorksheetInfo`、`GetFilterRows` 两个接口和 `flow.web` 登记的三张表，其余一律拒绝、不发请求。分页按 `count` 总数核对，读到的条数不等于总数即读不完整、本条不建。401 时调用注入的重登函数一次（F4.4），仍失效则本批全部不建。
+- 公司：公司表按中文名或公司代码精确相等，取行 ID 作公司关联。「同公司」筛选一律按政策表的公司关联（行 ID）判定，不用隐藏数值字段「公司ID」（更早的记录常为空）。「公司ID」只作待写入值：取同公司最近一条非空记录的值，该公司下非空值须唯一，取不到本条不建；有网页客户端时还须等于公司表 `ID` 列。同一国家名下多家公司时按 `company_codes` 定位，定位不了固定原因码「公司不确定：需申请人补充」（G620，不猜、不默认取其中一家）。无网页客户端时按「公司名称」查找值读历史政策、按公司关联分组，同样规则。
+- 照抄来源：同公司 + 同政策类型 + 同优惠类型 + 状态「配置完成」，取创建时间最新 1 条，最新时刻并列即不建；取不到再看 `templates`，仍无则「本公司缺该类型历史政策」。只照抄没有草稿来源的表单级字段；降包取消、维护互斥组等草稿字段一律来自解析。
+- 节目包：逐包行在同公司最近一条含相同（当前包, 赠送包）的历史子表行里取。标签：标签表全名逐字相同且唯一，政策结束日期不晚于标签结束日期（R8），查不到原因「缺标签：需配置人先建」；可建条目带回每个标签的行创建时间（`Item.tag_created`），供演练回放与同意时刻比较。资费：资费表显示名「包-周期-价格」逐字相同、属本公司且唯一。无网页客户端时标签、资费退回同公司历史关联逐字复用（此时 R8 无法核对）。`tag_lookup` 可替换。指定升包任务的条目本条不建。
+- #225 清单（合同附录 B，schema `/2`）：`checklist_items` 按公司ID取公司级 `items`，再以同「政策类型×优惠类型」的 `combos[].items` 覆盖，结果放在 `Item.checklist`，三个比率只做记录，不参与判定；清单缺失时为空。
+- 选项型草稿字段先用 `draft_values` 映射，没有映射时按政策表表结构的选项显示名唯一匹配。表单含网页公式字段（`WEB_TYPES`）时整体不装配。
+- 建单回执按录制外形 `{state:1, data:{resultCode:1, data:{rowid,...}}}` 核对外层，记录 ID 固定取 `data.data.rowid`，不读 `create.response_id`。外层不符即按结果未知处理。
+- 删除只对名称以「【测试】」开头的台账单据，删前核对名称、记录 ID、状态「新建」，删除只发一次，回读到登记的「记录不存在」信号才算删除成功。
