@@ -30,6 +30,8 @@ class Settings:
     handoff_sensitive_values: tuple[str, ...] = ()
     handoff_sensitive_urls: frozenset[str] = frozenset()
     handoff_member_open_ids: frozenset[str] = frozenset()
+    # 与 handoff_sensitive_values 一一对应的来源键名，只供出口拦截日志标类别（G584）。
+    handoff_sensitive_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (
@@ -121,6 +123,7 @@ def load_handoff_settings(
     if not path:
         raise ConfigError("FEISHU_MENTION_LOG 须指向私有目录中的日志文件。")
     sensitive_values = ()
+    sensitive_names = ()
     sensitive_urls = frozenset()
     if for_listener:
         business_path = business_env_file or Path(".env")
@@ -132,10 +135,14 @@ def load_handoff_settings(
             if key in _HANDOFF_SENSITIVE_KEYS and value and value.strip()
         ]
         sensitive_urls = frozenset(value for key, value in sensitive if key.endswith("_URL"))
-        matches = [value for key, value in sensitive if not key.endswith("_URL")]
+        matches = [(key, value) for key, value in sensitive if not key.endswith("_URL")]
         if mingdao_config is not None:
-            matches.append(_read_official_token(mingdao_config, business))
-        sensitive_values = tuple(dict.fromkeys(matches))
+            matches.append(("MINGDAO_OFFICIAL_TOKEN", _read_official_token(mingdao_config, business)))
+        named = {}
+        for key, value in matches:
+            named.setdefault(value, key)
+        sensitive_values = tuple(named)
+        sensitive_names = tuple(named.values())
     settings = Settings(
         app_id=(values.get("FEISHU_APP_ID") or "").strip(),
         app_secret=(values.get("FEISHU_APP_SECRET") or "").strip(),
@@ -145,6 +152,7 @@ def load_handoff_settings(
         tenant_key=(values.get("FEISHU_TENANT_KEY") or "").strip() or None,
         handoff_member_open_ids=members,
         handoff_sensitive_values=sensitive_values,
+        handoff_sensitive_names=sensitive_names,
         handoff_sensitive_urls=sensitive_urls,
     )
     return settings, Path(path)

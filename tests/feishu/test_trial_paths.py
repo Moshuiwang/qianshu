@@ -158,12 +158,14 @@ def test_trial_outlet_blocks_before_token_and_sdk(tmp_path):
 
 
 def _outgoing(transport, text, token, fresh=False):
-    """不发网络：按真实出口顺序走一遍令牌请求、消息内容与消息 HTTP 请求的检查。"""
+    """不发网络：按真实出口顺序走一遍令牌请求、消息内容与消息 HTTP 请求的检查。text 为 dict 时按卡片发。"""
     import httpx
     from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
     http = transport.order_http
-    body = (CreateMessageRequestBody.builder().receive_id(transport.settings.chat_id).msg_type("text")
-            .content(json.dumps({"text": text}, ensure_ascii=False)).uuid("fixed-uuid").build())
+    card = isinstance(text, dict)
+    body = (CreateMessageRequestBody.builder().receive_id(transport.settings.chat_id)
+            .msg_type("interactive" if card else "text")
+            .content(json.dumps(text if card else {"text": text}, ensure_ascii=False)).uuid("fixed-uuid").build())
     request = CreateMessageRequest.builder().receive_id_type("chat_id").request_body(body).build()
     with httpx.Client() as client, transport.trial_action(lambda: None, fresh=fresh):
         http.check_request(http.request(client, http.token_request(), "token"))
@@ -248,6 +250,50 @@ def test_consumer_log_records_outlet_block_without_values(tmp_path):
     assert "E-TRIAL-MANUAL 出口=card 登记=2 类别=setting:MAIL_SENT_FOLDER,tenant" in text
     assert "t-synthetic-token" not in text and "synthetic-secret-value" not in text
     assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+
+
+def _email_transport(tmp_path):
+    base = settings()
+    owner = "Owner.Person@corp-example.com"
+    configured = ApprovalSettings(
+        base.app_id, base.app_secret, base.chat_id, base.bot_open_id, base.allowed_senders,
+        handoff_sensitive_values=(owner, "handoff-secret-value-xyz"),
+        handoff_sensitive_names=("MAIL_USER", "MINGDAO_PASSWORD"),
+        trial_credentials=(("MAIL_APPROVER", owner), ("MINGDAO_ACCOUNT", owner)),
+        trial_credentials_complete=True)
+    return checked_transport(configured, tmp_path), owner
+
+
+def test_trial_outlet_email_values_match_whole_address_only(tmp_path):
+    # G583/G584：邮箱地址形态的配置值只按整值（不分大小写）核对，同域名的其他地址放行；其他凭据规则不变。
+    from qianshu.mingdao.create_order import OutletConflict
+    transport, owner = _email_transport(tmp_path)
+    token = "t-q8w7e6r5t4y3u2i1o0p9"
+    _outgoing(transport, "抄送 colleague.one@corp-example.com，回复 another@corp-example.com", token)
+    labels = {}
+    for leak in (f"发件人 {owner}", f"发件人 {owner.lower()}", f"发件人 {owner.upper()}",
+                 "片段 cret-value-x", f"令牌 {token[2:12]}"):
+        with pytest.raises(OutletConflict) as caught:
+            _outgoing(transport, leak, token)
+        labels[leak] = caught.value.labels
+    assert labels[f"发件人 {owner}"] == ("handoff:MAIL_USER", "setting:MAIL_APPROVER", "setting:MINGDAO_ACCOUNT")
+    assert labels[f"发件人 {owner.upper()}"] == labels[f"发件人 {owner}"]
+    assert labels["片段 cret-value-x"] == ("handoff:MINGDAO_PASSWORD",)
+    assert labels[f"令牌 {token[2:12]}"] == ("tenant",)
+
+
+def test_trial_outlet_sends_long_quoted_card_with_same_domain_addresses(tmp_path):
+    # 今天被拦的卡面结构：来源、处理状态、长申请原文分段；原文引用同域名同事的信头与签名，整卡各页都能发出。
+    from dataclasses import replace
+    from qianshu.feishu.cards import CardLine, detail_pages, result_card
+    transport, owner = _email_transport(tmp_path)
+    quoted = "\n".join(f"From: person{i} <person{i}@corp-example.com>\nCc: team{i}@corp-example.com\n"
+                       f"第 {i} 段引用正文，申请某国某政策调整。" for i in range(60))
+    lines = [CardLine("处理状态", "转人工"), CardLine("说明", "合成用例"), CardLine("申请原文", quoted)]
+    pages = detail_pages("试运行邮件", lines)
+    assert len(quoted) > 3000  # 申请原文按 1500 字分成多段
+    for i, page in enumerate(pages, 1):
+        _outgoing(transport, result_card(replace(page, number=i, total=len(pages))), "t-q8w7e6r5t4y3u2i1o0p9")
 
 
 def test_single_connection_callback_then_disabled_cli_recovery(tmp_path, monkeypatch):

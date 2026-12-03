@@ -327,6 +327,10 @@ def test_handoff_startup_never_initializes_application_pipeline(tmp_path, monkey
     listener_settings, _ = load_handoff_settings(config, for_listener=True)
     assert not watcher_settings.handoff_sensitive_values
     assert "synthetic-business-value" in listener_settings.handoff_sensitive_values
+    # 出口拦截日志按键名标类别（G584）：键名与值一一对应，同值只记首个键名。
+    named = dict(zip(listener_settings.handoff_sensitive_values, listener_settings.handoff_sensitive_names,
+                     strict=True))
+    assert named["synthetic-business-value"] == "MINGDAO_PASSWORD"
 
     def forbidden(*args, **kwargs):
         pytest.fail("仅转交模式调用了申请专用组件")
