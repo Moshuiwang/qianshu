@@ -1,0 +1,1229 @@
+"""060 flow（Trace #221 S-1-2）：合成服务端与合成数据，不连真实明道云。"""
+import json
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from qianshu.mingdao import create_order as O
+from qianshu.mingdao import flow as F
+from test_create_order import private_export
+
+OPTIONS = (Path(O.__file__).resolve().parents[3] / "rules" / "parse-options.tsv").read_bytes()
+ORIGIN = "https://placeholder.invalid"
+WS = "ws_policy"
+ROWS = f"/v3/app/worksheets/{WS}/rows"
+TOKEN = "vx-auth-efefefefefefefefefefefefefefefef"
+APP = "cccccccc-dddd-4eee-aaaa-bbbbbbbbbbbb"
+LOGIN = "zq-sens-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+H1 = "11111111-1111-4111-8111-111111111111"   # 同公司最新一条同类型「配置完成」历史政策
+H2 = "12121212-1212-4212-8212-121212121212"   # 同公司较早的历史政策（旧产品记录）
+CREATED = "22222222-2222-4222-8222-222222222222"
+TAG_ID = "33333333-3333-4333-8333-333333333333"
+COMPANY_ID = "44444444-4444-4444-8444-444444444444"
+PKG_ROW = "55555555-5555-4555-8555-555555555555"
+PKG_CUR = "66666666-6666-4666-8666-666666666666"
+PKG_GIFT = "77777777-7777-4777-8777-777777777777"
+OLD_CUR = "67676767-6767-4767-8767-676767676767"
+OTHER_COMPANY = "88888888-8888-4888-8888-888888888888"
+TARIFF_ID = "99999999-9999-4999-8999-999999999999"
+OLD_TAG = "45454545-4545-4545-8545-454545454545"  # 历史政策关联的别的标签（与本条标签不同，不触发同标签查重）
+COMPANY_A, COMPANY_B = "甲国", "乙国"   # 申请里俗称的「国家」，即公司识别名（合成）
+SELECTS = {"policy_type": "政策类型", "benefit_type": "优惠类型", "trigger_once": "只触发一次",
+           "repeat_bonus": "多买多送", "cancel_on_downgrade": "降包用户取消优惠",
+           "maintain_mutual_exclusion_group": "互斥组"}
+
+
+def fields():
+    def spec(label, kind, draft=None, **extra):
+        return {"label": label, "type": kind, **({"draft": draft} if draft else {}), **extra}
+    result = {
+        "c_name": spec("政策名称", 2, "policy_name"), "c_start": spec("开始日期", 15, "start_date"),
+        "c_end": spec("结束日期", 15, "end_date"), "c_recharge": spec("充值天数", 6, "recharge_days"),
+        "c_gift": spec("赠送天数", 6, "gift_days"), "c_scope": spec("用户范围", 2, "user_scope"),
+        "c_tags": spec("用户标签", 29, "user_tags"),
+        "c_pkgs": spec("节目包", 34, "packages", children={"k_cur": {"type": 29}, "k_gift": {"type": 29},
+                                                         "k_price": {"type": 6}},
+                       current={"control": "k_cur", "name_path": [0, "name"]},
+                       gift={"control": "k_gift", "name_path": [0, "name"]}),
+        "c_url": spec("任务审批链接", 2, "approval_url"),
+        "c_company": spec("公司", 29, "company"),
+        "c_mult": spec("生效倍数", 6, "effective_multiplier"),
+        "c_company_id": spec("公司ID", 6), "c_status": spec("政策状态", 11), "c_member": spec("申请人", 26),
+        "c_notify": spec("通知人群", 26),
+        "c_generated": spec("回填字段", 2), "c_note": spec("模板备注", 2),
+    }
+    for key, label in SELECTS.items():
+        result["c_" + key] = spec(label, 9 if key == "benefit_type" else 11, key)
+    # 互斥组走私有映射，其余选项走表结构现查。
+    result["c_maintain_mutual_exclusion_group"]["draft_values"] = {O.compact("是"): ["opt_mutex_yes"]}
+    return result
+
+
+def config():
+    return {
+        "fields": fields(), "readback_skip": [], "applicant_control": "c_member",
+        "fixed": {"c_status": ["st_new"], "c_member": ["acc_owner"]},
+        "create": {"endpoint": {"host": O._CREATE_HOST, "method": "POST", "path": O._CREATE_PATH},
+                   "session_cookie": "placeholder_session", "response_id": ["data"],
+                   "identifiers": {"worksheetId": WS, "appId": APP, "viewId": "view_all", "projectId": "proj"}},
+        "official": {
+            "origin": ORIGIN, "token_key": "PLACEHOLDER_TOKEN", "app_id_key": "PLACEHOLDER_APP",
+            "status_control": "c_status",
+            "status_map": {"st_new": "新建", "新建": "新建", "st_pending": "待审批", "待审批": "待审批",
+                           "st_done": "配置完成", "配置完成": "配置完成", "st_cfg": "待配置", "待配置": "待配置"},
+            "read": {"path": ROWS + "/{record_id}", "missing_status": 200, "missing_key": ["error_code"],
+                     "missing_value": 12345},
+            "search": {"path": ROWS + "/list", "name_control": "c_name", "view_ids": ["view_all"]},
+            "tag_relation": {"name_keys": ["k_tagname"]},
+            "logs": {"path": ROWS + "/{record_id}/logs"},
+            "delete": {"path": ROWS + "/{record_id}", "method": "DELETE", "condition": None},
+        },
+        "flow": {
+            "verified_combinations": [["定向政策", "赠送时长"]],
+            "workflow_filled": ["c_generated"],
+            "skip_write": ["c_notify"],
+            "templates": {},
+            "company_names": {},
+            "history": {"view": "view_all", "company_name_control": "c_company_lookup",
+                        "company_id_control": "c_company_id"},
+        },
+    }
+
+
+def draft_values(today):
+    return {"policy_name": "合成政策甲", "start_date": (today + timedelta(days=1)).isoformat(),
+            "end_date": (today + timedelta(days=4)).isoformat(),
+            "recharge_days": 30, "gift_days": 31, "user_scope": "占位草稿用户范围",
+            "company": "合成公司", "user_tags": ["合成标签"], "maintain_mutual_exclusion_group": "是",
+            "packages": [{"current_package": "合成当前包", "gift_package": "合成当前包_copy"}],
+            "policy_type": "定向政策", "benefit_type": "赠送时长", "cancel_on_downgrade": "否",
+            "trigger_once": "否", "repeat_bonus": "是", "effective_multiplier": 1}
+
+
+def set_country(export, country):
+    for draft in export["drafts"]:
+        result = draft["field_results"]["country"]
+        result["value"] = country
+        result["statement"]["value"] = country
+
+
+def add_named_draft(export, policy_id, name, main_start):
+    """同一封申请里追加一条只换名称的政策（新名称有独立原文出处）。"""
+    source = export["sources"][0]
+    quote = f"policy_name（合成申请）{name}"
+    start = len(source["text"])
+    source["text"] += quote + "\n"
+    draft = deepcopy(export["drafts"][0])
+    span = {"source_id": "body", "start": start, "end": start + len(quote)}
+    quotes = [{"span": span, "text": quote}]
+    draft.update(policy_id=policy_id)
+    draft["scope"] = {**draft["scope"], "id": policy_id, "main": {"source_id": "body", "start": main_start,
+                                                                   "end": main_start + 1}}
+    draft["policy_name"] = {"value": name, "uncertainty": None, "evidence": [{"text": quote, "start": start}]}
+    result = draft["field_results"]["policy_name"]
+    result.update(value=name, evidence=quotes)
+    result["statement"].update(value=name, evidence=quotes)
+    export["drafts"].append(draft)
+    return export
+
+
+class Server:
+    """合成明道云：官方接口（httpx MockTransport）+ 网页建单连接替身。只有政策表可读（S-0-5）。"""
+
+    def __init__(self, today):
+        self.today = today
+
+        def history(row_id, created, kind, *, cur, company_id="101", status=("st_done", "配置完成")):
+            return {
+                "rowId": row_id, "_createdAt": created, "_updatedAt": created,
+                "c_name": "历史政策" + row_id[:4], "c_company_lookup": COMPANY_A,
+                "c_company": [{"sid": COMPANY_ID, "name": "合成公司"}], "c_company_id": company_id,
+                "c_policy_type": [{"key": "k1", "value": "定向政策"}],
+                "c_benefit_type": [{"key": "k2", "value": kind}],
+                "c_status": [{"key": status[0], "value": status[1]}],
+                "c_start": "2026-01-01", "c_end": "2026-01-02", "c_recharge": "1", "c_gift": "2",
+                "c_scope": "历史用户范围", "c_tags": 1, "c_pkgs": 1,
+                "c_url": "https://placeholder.invalid/history-approval-" + row_id[:4], "c_mult": "1",
+                "c_member": [{"accountId": "acc_owner", "name": "占位成员"}],
+                "c_notify": [{"accountId": "acc_someone", "name": "占位通知人"}],
+                "c_generated": "历史回填值", "c_note": "模板备注值-" + row_id[:4],
+                **{"c_" + k: [{"key": "h_" + k, "value": "历史"}] for k in SELECTS
+                   if k not in ("policy_type", "benefit_type")},
+                "_cur": cur,
+            }
+        self.history = [history(H1, "2026-11-30 10:00:00", "赠送时长", cur=PKG_CUR),
+                        history(H2, "2026-10-01 10:00:00", "升级权益", cur=OLD_CUR)]
+        self.tags = {H1: [{"rowId": OLD_TAG, "k_tagname": "历史标签"}], H2: []}
+        self.history[1]["c_tags"] = 0
+        self.schema_fields = []
+        for key in SELECTS:
+            self.schema_fields.append({"id": "c_" + key, "options": [
+                {"key": f"opt_{key}_{value}", "value": value}
+                for value in ("是", "否", "定向政策", "公开政策", "赠送时长", "升级权益", "节目包资费")]})
+        self.existing = []          # 平台已有政策（查重）
+        self.search_pages = None    # {页号: (rows, total) 或 None=失败}
+        self.created = None
+        self.created_relations = {}
+        self.workflow_value = "工作流回填值"
+        self.drop_field = None
+        self.delete_effect = "ok"   # ok / refused / still
+        self.status = ("st_new", "新建")
+        self.counts = {"create": 0, "delete": 0, "write": 0}
+        self.response_shape = "recorded"
+        self.requests = []
+        self.payload = None
+        self.fail_relations = set()       # 节目包关联读 503
+        self.fail_tag_relations = set()   # 标签关联读 503
+        self.fail_company_relations = set()  # 公司关联读 503
+        self.tag_names = {TAG_ID: "合成标签"}
+        self.logs = [self.log_entry("", "", "st_new", "新建")]
+        self.on_logs = None         # 读状态历史时触发（模拟删前窗口内被人改动）
+
+    @staticmethod
+    def log_entry(old_value, old_text, new_value, new_text):
+        return {"operator": {}, "content": {"type": 1, "_createdAt": "2026-11-20 08:00:00", "logData": [{
+            "id": "c_status", "name": "政策状态", "type": 11, "editType": 1, "isDeleted": False,
+            "oldValue": old_value, "oldText": old_text, "newValue": new_value, "newText": new_text}]}}
+
+    def package_rows(self, row):
+        return [{"rowId": PKG_ROW, "k_cur": [{"sid": row["_cur"], "name": "合成当前包"}],
+                 "k_gift": [{"sid": PKG_GIFT, "name": "合成当前包_copy"}], "k_price": "3.00"}]
+
+    @staticmethod
+    def ok(data, **outer):
+        return httpx.Response(200, json={"success": True, "error_code": 1, "data": data, **outer})
+
+    def public(self, row):
+        return {k: v for k, v in row.items() if not k.startswith("_cur")}
+
+    def official(self, request):
+        assert request.headers["Authorization"] == "Bearer " + TOKEN
+        path, method = request.url.path, request.method
+        self.requests.append((method, path))
+        if method == "POST":
+            assert path == ROWS + "/list"
+            body = json.loads(request.content)
+            condition = body["filter"]["children"][0]
+            if condition["field"] == "c_company_lookup":
+                rows = [self.public(r) for r in self.history if r["c_company_lookup"] == condition["value"]]
+                return self.ok({"rows": rows, "total": len(rows)})
+            assert condition["field"] == "c_name"
+            if self.search_pages is not None:
+                page = self.search_pages.get(body["pageIndex"])
+                if page is None:
+                    return httpx.Response(503, json={"success": False})
+                rows, total = page
+                return self.ok({"rows": rows, "total": total})
+            if condition["operator"] == "contains":
+                rows = [r for r in self.existing if condition["value"] in r["c_name"]]
+            else:
+                rows = [r for r in self.existing if r["c_name"] == condition["value"]]
+            return self.ok({"rows": rows, "total": len(rows)})
+        if method == "GET" and path == f"/v3/app/worksheets/{WS}":
+            return self.ok({"fields": self.schema_fields})
+        for row in self.history:
+            base = f"{ROWS}/{row['rowId']}"
+            if path == base:
+                return self.ok(self.public(row))
+            if path == base + "/relations/c_pkgs" and row["rowId"] in self.fail_relations:
+                return httpx.Response(503, json={"success": False})
+            if path == base + "/relations/c_pkgs":
+                rows = self.package_rows(row)
+                return self.ok({"rows": rows, "total": len(rows)})
+            if path == base + "/relations/c_company":
+                if row["rowId"] in self.fail_company_relations:
+                    return httpx.Response(503, json={"success": False})
+                rows = [{"rowId": COMPANY_ID, "name": "合成公司"}]
+                return self.ok({"rows": rows, "total": len(rows)})
+            if path == base + "/relations/c_tags" and row["rowId"] in self.fail_tag_relations:
+                return httpx.Response(503, json={"success": False})
+            if path == base + "/relations/c_tags":
+                rows = self.tags[row["rowId"]]
+                return self.ok({"rows": rows, "total": len(rows)})
+        if path.startswith(f"{ROWS}/{CREATED}"):
+            if path.endswith("/logs"):
+                if self.on_logs is not None:
+                    self.on_logs()
+                if self.logs is None:
+                    return httpx.Response(503, json={"success": False})
+                return self.ok({"logs": self.logs})
+            if "/relations/" in path:
+                rows = self.created_relations.get(path.rsplit("/", 1)[-1], [])
+                return self.ok({"rows": rows, "total": len(rows)})
+            if method == "DELETE":
+                self.counts["delete"] += 1
+                self.counts["write"] += 1
+                if self.delete_effect == "refused":
+                    return httpx.Response(200, json={"success": False, "error_code": 50013})
+                if self.delete_effect == "ok":
+                    self.created = None
+                return self.ok(None)
+            if self.created is None:
+                return httpx.Response(200, json={"success": False, "error_code": 12345})
+            return self.ok(self.created)
+        if method == "GET" and path.startswith(ROWS + "/"):
+            return httpx.Response(200, json={"success": False, "error_code": 12345})
+        raise AssertionError((method, path))
+
+    def connection(self, host, **kwargs):
+        server = self
+
+        class Connection:
+            sock = SimpleNamespace(settimeout=lambda seconds: None)
+            response_class = None
+
+            def set_debuglevel(self, level):
+                pass
+
+            def connect(self):
+                assert host == O._CREATE_HOST
+
+            def putrequest(self, method, path, **kwargs):
+                assert (method, path) == ("POST", O._CREATE_PATH)
+
+            def putheader(self, header, value):
+                if header == "Authorization":
+                    assert value == "md_pss_id " + LOGIN
+
+            def endheaders(self, body):
+                server.counts["create"] += 1
+                server.counts["write"] += 1
+                payload = json.loads(body)
+                cells = {c["controlId"]: c["value"] for c in payload["receiveControls"]}
+                server.payload = cells
+                record = {"rowId": CREATED, "_updatedAt": "2026-11-20 08:00:01"}
+                spec = {**config()["fields"], **server.extra_fields}
+                for control, value in cells.items():
+                    kind = spec[control]["type"]
+                    if kind == 29:
+                        items = json.loads(value)
+                        server.created_relations[control] = [
+                            {"rowId": i["sid"], **({"k_tagname": server.tag_names[i["sid"]]} if control == "c_tags"
+                                                   else {})} for i in items]
+                        record[control] = len(items)
+                    elif kind == 34:
+                        server.created_relations[control] = [
+                            {"rowId": PKG_ROW, **{c["controlId"]: (json.loads(c["value"]) if c["value"].startswith("[")
+                                                                   else c["value"]) for c in row}}
+                            for row in json.loads(value)]
+                        for row in server.created_relations[control]:
+                            row["k_cur"] = [{**row["k_cur"][0], "name": "合成当前包"}]
+                            row["k_gift"] = [{**row["k_gift"][0], "name": "合成当前包_copy"}]
+                        record[control] = len(json.loads(value))
+                    elif kind in (9, 10, 11):
+                        record[control] = [{"key": k, "value": "显示"} for k in json.loads(value)]
+                    elif kind == 26:
+                        record[control] = [{"accountId": a["accountId"], "name": "占位"} for a in json.loads(value)]
+                    else:
+                        record[control] = value
+                record["c_status"] = [{"key": server.status[0], "value": server.status[1]}]
+                record["c_generated"] = server.workflow_value
+                if server.drop_field:
+                    del record[server.drop_field]
+                server.created = record
+
+            def getresponse(self):
+                shapes = {
+                    "recorded": {"state": 1, "data": {"resultCode": 1, "data": {"rowid": CREATED, "ctime": "x"}}},
+                    "flat": {"data": CREATED},
+                    "rejected": {"state": 1, "data": {"resultCode": 3, "data": {}}},
+                }
+                body = O.compact(shapes[server.response_shape]).encode()
+                raw = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+                response = self.response_class(SimpleNamespace(makefile=lambda _: BytesIO(raw)))
+                response.begin()
+                return response
+
+            def close(self):
+                pass
+
+        return Connection()
+
+    extra_fields = {}
+
+
+@pytest.fixture
+def env():
+    now = datetime.now(UTC)
+    today = now.date()
+    server = Server(today)
+    cfg = config()
+    # 默认带网页只读客户端（标签、资费、公司现查）；传 web=None 时整批不建。
+    fake = Web(today)
+    cfg["flow"]["web"] = {
+        "company": {**WEB_TABLES["company"], "columns": COMPANY_COLS},
+        "tag": {**WEB_TABLES["tag"], "columns": TAG_COLS},
+        "tariff": {**WEB_TABLES["tariff"], "columns": TARIFF_COLS},
+    }
+    fake.reader = lambda **kw: W.from_config(cfg["flow"], fake.token, relogin=fake.relogin,
+                                             transport=httpx.MockTransport(fake.handler), **kw)
+
+    def make(**changes):
+        options = dict(transport=httpx.MockTransport(server.official), connect=server.connection,
+                       clock=lambda: now.timestamp(), web=fake.reader())
+        options.update(changes)
+        return F.Flow(options.pop("config", cfg), official_token=TOKEN, official_app_id=APP, login_token=LOGIN,
+                      options_data=OPTIONS, **options)
+
+    def export(**overrides):
+        values = {**draft_values(today), **overrides}
+        result = private_export(values)
+        set_country(result, COMPANY_A)
+        return result
+
+    return SimpleNamespace(server=server, config=cfg, make=make, export=export, today=today, web=fake)
+
+
+def only(results):
+    assert len(results) == 1
+    return results[0]
+
+
+def built(env, mode="正式", export=None, company=COMPANY_A):
+    result = only(env.make().plan(export or env.export(), mode, company))
+    assert isinstance(result, F.Buildable), result
+    return result.item
+
+
+# ---------------------------------------------------------------- plan
+
+def test_plan_buildable_values_and_read_only(env):
+    item = built(env)
+    cells = {c["controlId"]: c["value"] for c in item.controls}
+    assert cells["c_name"] == "合成政策甲"
+    assert json.loads(cells["c_tags"]) == [{"sid": TAG_ID}]            # 标签表现查
+    assert json.loads(cells["c_company"]) == [{"sid": COMPANY_ID}]
+    assert cells["c_company_id"] == "101"                              # 公司ID 取同公司最近一条
+    assert json.loads(cells["c_pkgs"])[0][0] == {"controlId": "k_cur", "value": O.compact([{"sid": PKG_CUR}])}
+    assert cells["c_benefit_type"] == '["opt_benefit_type_赠送时长"]'  # 表结构现查选项
+    assert cells["c_maintain_mutual_exclusion_group"] == '["opt_mutex_yes"]'  # 私有映射，来自解析
+    assert cells["c_cancel_on_downgrade"] == '["opt_cancel_on_downgrade_否"]'  # 来自解析，不取模板
+    assert cells["c_url"] == F.APPROVAL_PENDING and not item.approval_bound
+    assert cells["c_note"] == "模板备注值-1111"                        # 照抄同类型最新一条
+    assert "c_notify" not in cells                                     # 不写，不从模板取
+    assert set(item.written) == set(env.config["fields"]) - {"c_notify"}
+    assert env.server.counts["write"] == 0
+    assert all(method in ("GET", "POST") for method, _ in env.server.requests)
+    bound = env.make().bind_approval(item, "https://feishu.cn/docx/Synthetic1")
+    assert bound.approval_bound
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("unverified", "该类型尚未经真实回读验证"),
+    ("mutex_no", "互斥组须为是"),
+    ("public", "政策类型与用户标签不一致"),
+    ("trigger_yes", "触发次数、多买多送或生效倍数须人工确认"),
+    ("missing_field", "缺少可核证据"),
+    ("no_type_history", "本公司缺该类型历史政策"),
+    ("type_tie", "本公司该类型历史政策不唯一"),
+    ("no_company", "本公司在公司表中查不到"),
+    ("two_companies", "公司不确定：需申请人补充"),
+    ("company_id_conflict", "本条公司ID不唯一"),
+    ("new_tag", "缺标签：需配置人先建"),
+    ("no_package", "本条缺节目包"),
+    ("no_option", "本条缺字段「多买多送」的选项"),
+    ("same_name", "平台已有同名记录"),
+    ("search_incomplete", "平台查重分页不完整"),
+    ("no_company_name", "整封不建"),
+])
+def test_each_skip_reason(env, change, reason):
+    server, cfg = env.server, env.config
+    kwargs = {}
+    company = COMPANY_A
+    if change == "unverified":
+        cfg["flow"]["verified_combinations"] = []
+    elif change == "mutex_no":
+        kwargs["maintain_mutual_exclusion_group"] = "否"
+    elif change == "public":
+        kwargs["policy_type"] = "公开政策"
+    elif change == "trigger_yes":
+        kwargs["trigger_once"] = "是"
+    elif change == "no_type_history":
+        server.history[0]["c_status"] = [{"key": "st_new", "value": "新建"}]
+    elif change == "type_tie":
+        server.history[1].update(c_benefit_type=[{"key": "k2", "value": "赠送时长"}],
+                                 _createdAt=server.history[0]["_createdAt"])
+    elif change == "no_company":
+        company = COMPANY_B
+    elif change == "two_companies":
+        env.web.tables["company"].append({"rowid": OTHER_COMPANY, "f_name_cn": COMPANY_A, "f_code": "AB",
+                                          "f_id": "202"})
+    elif change == "company_id_conflict":
+        server.history[1]["c_company_id"] = "202"
+    elif change == "new_tag":
+        env.web.tables["tag"][0]["f_tag_name"] = "合成标签 "   # 逐字不同即查不到
+    elif change == "no_package":
+        server.package_rows = lambda row: [{"rowId": PKG_ROW, "k_cur": [{"sid": PKG_CUR, "name": "别的包"}],
+                                            "k_gift": [{"sid": PKG_GIFT, "name": "合成当前包_copy"}],
+                                            "k_price": "3.00"}]
+    elif change == "no_option":
+        for spec in server.schema_fields:
+            if spec["id"] == "c_repeat_bonus":
+                spec["options"] = []
+    elif change == "same_name":
+        server.existing.append({"rowId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "c_name": "合成政策甲"})
+    elif change == "search_incomplete":
+        server.search_pages = {1: ([], 2), 2: None}
+    elif change == "no_company_name":
+        company = ""
+    export = env.export(**kwargs)
+    if change == "missing_field":
+        export["drafts"][0]["field_results"]["user_scope"]["needs_confirmation"] = True
+    if change == "no_company":
+        set_country(export, COMPANY_B)
+    result = only(env.make().plan(export, "正式", company))
+    assert isinstance(result, F.Skip), result
+    assert reason in result.reason
+    assert env.server.counts["write"] == 0
+
+
+def test_package_uses_latest_history_row(env):
+    # 两条历史都含该包对：取最近一条（同名包有新旧两条产品记录）。
+    env.server.history[1]["c_benefit_type"] = [{"key": "k2", "value": "升级权益"}]
+    item = built(env)
+    cells = {c["controlId"]: c["value"] for c in item.controls}
+    assert PKG_CUR in cells["c_pkgs"] and OLD_CUR not in cells["c_pkgs"]
+    env.server.history[0]["c_pkgs"] = 0     # 最近一条没有子表行 → 回落到更早的一条
+    item = built(env)
+    assert OLD_CUR in {c["controlId"]: c["value"] for c in item.controls}["c_pkgs"]
+
+
+def test_tag_lookup_is_replaceable(env):
+    calls = []
+
+    def table_lookup(lookup, context, names, end_date):
+        calls.append((context.company, tuple(names)))
+        raise F.Missing("标签表无读权限，本条不建")
+    result = only(env.make(tag_lookup=table_lookup).plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and "标签表无读权限" in result.reason
+    assert calls == [(COMPANY_ID, ("合成标签",))]
+
+
+@pytest.fixture
+def tariff_env(env, monkeypatch):
+    """资费条目：表单登记资费关联字段；草稿取值在 order_fields 之后补入（解析侧资费已有专测）。"""
+    extra = {"c_tariff": {"label": "关联资费", "type": 29, "draft": "tariff"},
+             "c_amount_mode": {"label": "指定金额方式", "type": 11, "draft": "amount_mode"}}
+    env.config["fields"].update(extra)
+    monkeypatch.setattr(Server, "extra_fields", extra)
+    env.server.schema_fields.append({"id": "c_amount_mode", "options": [{"key": "opt_tariff", "value": "节目包资费"}]})
+    original = O.order_fields
+
+    def with_tariff(*args, **kwargs):
+        values, inactive, adjustments, excerpts, pending = original(*args, **kwargs)
+        values.update(amount_mode="节目包资费",
+                      tariff={"base_package": "合成当前包", "price_plan": "套餐A", "unit": "月", "version": "v1"})
+        return values, set(inactive) - {"amount_mode", "tariff"}, adjustments, excerpts, pending
+    monkeypatch.setattr(O, "order_fields", with_tariff)
+    for row in env.server.history:
+        row["c_tariff"] = [{"sid": TARIFF_ID, "name": "合成当前包-月-套餐A"}] if row["rowId"] == H2 else []
+        row["c_amount_mode"] = [{"key": "opt_tariff", "value": "节目包资费"}]
+    return env
+
+
+def test_web_tariff_written_with_amount_mode(tariff_env):
+    result = only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A))
+    cells = {c["controlId"]: c["value"] for c in result.item.controls}
+    assert json.loads(cells["c_tariff"]) == [{"sid": TARIFF_ID}]
+    assert cells["c_amount_mode"] == '["opt_tariff"]'
+
+
+def test_test_mode_skips_combination_list_and_prefixes_name(env):
+    env.config["flow"]["verified_combinations"] = []
+    assert isinstance(only(env.make().plan(env.export(), "正式", COMPANY_A)), F.Skip)
+    item = built(env, mode="测试")
+    assert item.name == "【测试】合成政策甲" and item.is_test
+    cells = {c["controlId"]: c["value"] for c in item.controls}
+    assert cells["c_name"] == "【测试】合成政策甲"
+    assert cells["c_url"] == F.APPROVAL_PENDING and not item.approval_bound   # 合同 v1.2：同走 bind_approval
+
+
+def test_test_mode_never_writes_template_approval_link(env):
+    flow = env.make()
+    item = built(env, mode="测试")
+    template_link = env.server.history[0]["c_url"]
+    assert all(template_link not in c["value"] for c in item.controls)
+    assert isinstance(flow.create(item), F.Failed) and env.server.counts["create"] == 0   # 未绑定不建
+    bound = flow.bind_approval(item, "https://feishu.cn/docx/SyntheticTest1")
+    assert flow.create(bound) == F.Created(CREATED)
+    assert env.server.payload["c_url"] == "https://feishu.cn/docx/SyntheticTest1"
+    assert template_link not in json.dumps(env.server.payload, ensure_ascii=False)
+
+
+def test_test_mode_builds_at_most_one(env):
+    export = add_named_draft(env.export(), "p2", "合成政策乙", 1)
+    results = env.make().plan(export, "测试", COMPANY_A)
+    assert isinstance(results[0], F.Buildable)
+    assert isinstance(results[1], F.Skip) and "至多建 1 张" in results[1].reason
+    both = env.make().plan(export, "正式", COMPANY_A)
+    assert all(isinstance(r, F.Buildable) for r in both)
+
+
+def test_same_name_in_batch_none_built(env):
+    export = env.export()
+    twin = deepcopy(export["drafts"][0])
+    twin["policy_id"] = "p2"
+    twin["scope"] = {**twin["scope"], "id": "p2", "main": {"source_id": "body", "start": 1, "end": 2}}
+    export["drafts"].append(twin)
+    results = env.make().plan(export, "正式", COMPANY_A)
+    assert len(results) == 2 and all(isinstance(r, F.Skip) and "重名" in r.reason for r in results)
+    assert F.name_key("合成　政策") == F.name_key("合成 政策")
+
+
+def test_multi_company_only_missing_one_skipped(env):
+    """A 公司前置齐全可建；B 公司（无历史政策、未预配兜底）只该条不建。"""
+    assert isinstance(only(env.make().plan(env.export(), "正式", COMPANY_A)), F.Buildable)
+    b_export = env.export()
+    set_country(b_export, COMPANY_B)
+    b = only(env.make().plan(b_export, "正式", COMPANY_B))
+    assert isinstance(b, F.Skip) and b.reason.startswith("本公司")
+    # 公司识别名到政策表「公司名称」查找值的全局映射（如国家名别称），从配置读取。
+    env.config["flow"]["company_names"] = {COMPANY_B: COMPANY_A}
+    b = only(env.make().plan(b_export, "正式", COMPANY_B))
+    assert isinstance(b, F.Buildable) and b.item.company == COMPANY_B
+
+
+def test_template_fallback_to_registered_row(env):
+    env.server.history[0]["c_status"] = [{"key": "st_new", "value": "新建"}]
+    assert "本公司缺该类型历史政策" in only(env.make().plan(env.export(), "正式", COMPANY_A)).reason
+    env.config["flow"]["templates"] = {COMPANY_A: H2}
+    item = built(env)
+    assert {c["controlId"]: c["value"] for c in item.controls}["c_note"] == "模板备注值-1212"
+
+
+def test_config_rejects_web_formula_fields_and_protected_exclusions(env):
+    bad = deepcopy(env.config)
+    bad["fields"]["c_note"]["label"] = "companyId"
+    with pytest.raises(O.Stop, match="网页公式字段"):
+        env.make(config=bad)
+    for key in ("workflow_filled", "skip_write"):
+        bad = deepcopy(env.config)
+        bad["flow"][key] = ["c_company_id"]
+        with pytest.raises(O.Stop, match="清单无效"):
+            env.make(config=bad)
+
+
+# ---------------------------------------------------------------- create
+
+def test_create_reads_record_id_from_recorded_shape(env):
+    flow = env.make()
+    item = flow.bind_approval(built(env), "https://feishu.cn/docx/Synthetic1")
+    assert flow.create(item) == F.Created(CREATED)
+    assert env.server.counts["create"] == 1
+    assert env.server.payload["c_url"] == "https://feishu.cn/docx/Synthetic1"
+
+
+@pytest.mark.parametrize("shape", ["flat", "rejected"])
+def test_create_unrecognized_response_is_unknown_not_resent(env, shape):
+    env.server.response_shape = shape
+    flow = env.make()
+    item = flow.bind_approval(built(env), "https://feishu.cn/docx/Synthetic1")
+    assert isinstance(flow.create(item), F.Unknown)
+    assert env.server.counts["create"] == 1
+
+
+def test_create_refuses_unbound_or_dry_run(env):
+    flow = env.make()
+    assert isinstance(flow.create(built(env)), F.Failed)
+    dry = built(env, mode="演练")
+    assert isinstance(flow.create(flow.bind_approval(dry, "https://feishu.cn/docx/S1")), F.Failed)
+    assert env.server.counts["create"] == 0
+
+
+def test_create_connect_failure_is_failed(env):
+    def refuse(host, **kwargs):
+        raise OSError("connect refused")
+    flow = env.make(connect=refuse)
+    item = flow.bind_approval(built(env), "https://feishu.cn/docx/Synthetic1")
+    assert isinstance(flow.create(item), F.Failed)
+
+
+# ---------------------------------------------------------------- readback
+
+def created_item(env, mode="测试", flow=None):
+    flow = flow or env.make()
+    item = flow.bind_approval(built(env, mode=mode), "https://feishu.cn/docx/Synthetic1")
+    assert flow.create(item) == F.Created(CREATED)
+    return flow, item
+
+
+def test_readback_match_excludes_workflow_fields_with_count(env):
+    flow, item = created_item(env, mode="正式")
+    assert flow.readback(CREATED, item) == F.Match(checked=len(item.controls) - 1, excluded=("回填字段",))
+
+
+def test_readback_tariff_checks_written_relation_id(tariff_env):
+    flow, item = created_item(tariff_env, mode="正式")
+    assert isinstance(flow.readback(CREATED, item), F.Match)
+    tariff_env.server.created_relations["c_tariff"] = [{"rowId": OTHER_COMPANY}]
+    assert flow.readback(CREATED, item) == F.Mismatch(("关联资费",))
+
+
+def test_readback_missing_field_is_mismatch(env):
+    env.server.drop_field = "c_scope"
+    flow, item = created_item(env)
+    assert flow.readback(CREATED, item) == F.Mismatch(("用户范围",))
+
+
+def test_readback_wrong_relation_is_mismatch(env):
+    flow, item = created_item(env)
+    env.server.created_relations["c_tags"] = [{"rowId": OTHER_COMPANY}]
+    assert flow.readback(CREATED, item) == F.Mismatch(("用户标签",))
+
+
+def test_readback_workflow_field_not_excluded_without_config(env):
+    env.config["flow"]["workflow_filled"] = []
+    flow, item = created_item(env)
+    assert flow.readback(CREATED, item) == F.Mismatch(("回填字段",))
+
+
+# ---------------------------------------------------------------- delete_test
+
+def test_delete_test_success(env):
+    flow, item = created_item(env)
+    assert flow.delete_test(CREATED, item.name) == F.Deleted(CREATED)
+    assert env.server.counts["delete"] == 1
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("name", "名称与台账不一致"),
+    ("status", "状态不是「新建」"),
+    ("missing", "回读不到记录"),
+    ("not_test", "名称不是测试单"),
+])
+def test_delete_test_precheck_refuses(env, change, reason):
+    flow, item = created_item(env)
+    name = item.name
+    if change == "name":
+        name = "【测试】别的名称"
+    elif change == "status":
+        env.server.created["c_status"] = [{"key": "st_pending", "value": "待审批"}]
+    elif change == "missing":
+        env.server.created = None
+    elif change == "not_test":
+        name = "合成政策甲"
+    result = flow.delete_test(CREATED, name)
+    assert isinstance(result, F.Failed) and reason in result.reason
+    assert env.server.counts["delete"] == 0
+
+
+def test_delete_refused_not_retried(env):
+    env.server.delete_effect = "refused"
+    flow, item = created_item(env)
+    result = flow.delete_test(CREATED, item.name)
+    assert isinstance(result, F.Failed) and "50013" in result.reason
+    assert env.server.counts["delete"] == 1
+    assert env.server.created is not None
+
+
+def test_delete_success_but_still_readable_is_unknown(env):
+    env.server.delete_effect = "still"
+    flow, item = created_item(env)
+    assert isinstance(flow.delete_test(CREATED, item.name), F.Unknown)
+    assert env.server.counts["delete"] == 1
+
+
+# ---------------------------------------------------------------- 网页只读现查（S-0-6）
+
+from qianshu.mingdao import web_read as W  # noqa: E402
+
+WEB_TABLES = {name: {"worksheet_id": "ws_web_" + name, "app_id": "app_other", "view_id": "view_" + name}
+              for name in W.TABLES}
+COMPANY_COLS = {"name_cn": "f_name_cn", "code": "f_code", "id": "f_id", "country_id": "f_country"}
+TAG_COLS = {"name": "f_tag_name", "end": "f_tag_end"}
+TARIFF_COLS = {"company": "f_rate_company", "package": "f_pkg", "price_plan": "f_plan",
+               "unit": "f_unit", "version": "f_ver", "start": "f_rate_start", "end": "f_rate_end"}
+
+
+class Web:
+    """合成网页读接口：GetWorksheetInfo / GetFilterRows（count 总数，无续页标志）。"""
+
+    def __init__(self, today):
+        rate = {"f_pkg": "合成当前包", "f_plan": "套餐A", "f_unit": "月", "f_ver": "v1",
+                "f_rate_start": "2026-01-01 00:00:00", "f_rate_end": (today + timedelta(days=365)).isoformat() + " 00:00:00"}
+        self.tokens = ["tok-old-aaaaaaaaaaaa", "tok-new-bbbbbbbbbbbb"]
+        self.valid = {"tok-old-aaaaaaaaaaaa"}
+        self.relogins = 0
+        self.calls = []
+        self.count_bias = 0
+        self.bodies = []
+        self.keyword_exact = False  # True：关键词只命中逐字相等的列值（模拟搜索不带出影子标签）
+        self.tables = {
+            "company": [{"rowid": COMPANY_ID, "f_name_cn": COMPANY_A, "f_code": "AA", "f_id": "101", "f_country": "C1"}],
+            "tag": [{"rowid": TAG_ID, "f_tag_name": "合成标签", "ctime": "2026-11-29 08:00:00",
+                     "f_tag_end": (today + timedelta(days=30)).isoformat() + " 00:00:00"}],
+            "tariff": [{"rowid": TARIFF_ID, "f_rate_company": json.dumps([{"sid": COMPANY_ID}]), **rate},
+                       {"rowid": OTHER_COMPANY, "f_rate_company": json.dumps([{"sid": OTHER_COMPANY}]), **rate}],
+        }
+
+    def token(self):
+        return self.tokens[min(self.relogins, 1)]
+
+    def relogin(self):
+        self.relogins += 1
+
+    def handler(self, request):
+        body = json.loads(request.content)
+        self.calls.append((request.url.path, body.get("worksheetId")))
+        self.bodies.append(body)
+        assert request.url.host == "www.mingdao.com" and request.method == "POST"
+        if request.headers["Authorization"].removeprefix("md_pss_id ") not in self.valid:
+            return httpx.Response(401, json={"state": 0, "exception": "帐号已退出"})
+        table = next(k for k, v in WEB_TABLES.items() if v["worksheet_id"] == body["worksheetId"])
+        if request.url.path == W.INFO:
+            return httpx.Response(200, json={"state": 1, "data": {"controls": []}})
+        keyword = body["keyWords"]
+        rows = [r for r in self.tables[table] if (not keyword or any(
+            (keyword == str(v)) if self.keyword_exact else (keyword in str(v)) for v in r.values()))
+            and all(str(r.get(f["controlId"])) in f["values"] for f in body["filterControls"])]
+        size, page = body["pageSize"], body["pageIndex"]
+        chunk = rows[(page - 1) * size: page * size]
+        return httpx.Response(200, json={"state": 1, "data": {"resultCode": 1, "count": len(rows) + self.count_bias,
+                                                              "data": chunk}})
+
+
+@pytest.fixture
+def web(env):
+    return env.web
+
+
+def web_plan(env, web, export=None, mode="正式", **kwargs):
+    return only(env.make(web=web.reader(), **kwargs).plan(export or env.export(), mode, COMPANY_A))
+
+
+def test_web_reader_refuses_other_endpoints_and_tables(web):
+    reader = web.reader()
+    with pytest.raises(W.Refused, match="接口不在只读授权内"):
+        reader.post("/api/Worksheet/AddWorksheetRow", {"worksheetId": WEB_TABLES["tag"]["worksheet_id"]})
+    with pytest.raises(W.Refused, match="接口不在只读授权内"):
+        reader.post("/api/Worksheet/DeleteWorksheetRow", {"worksheetId": WEB_TABLES["tag"]["worksheet_id"]})
+    with pytest.raises(W.Refused, match="表不在只读授权内"):
+        reader.post(W.ROWS, {"worksheetId": WS})
+    assert web.calls == [] and reader.sent == 0
+    assert reader.schema("company") == {"controls": []}
+
+
+def test_web_reader_count_mismatch_is_incomplete(web):
+    web.count_bias = 1
+    with pytest.raises(W.Incomplete, match="条数与总数不符"):
+        web.reader().rows("tag", "合成标签")
+
+
+def test_web_reader_relogs_once(web):
+    web.valid = {"tok-new-bbbbbbbbbbbb"}
+    assert len(web.reader().rows("tag", "合成标签")) == 1
+    assert web.relogins == 1
+    web.valid = set()
+    web.relogins = 0
+    with pytest.raises(W.LoginExpired):
+        web.reader().rows("tag", "合成标签")
+    assert web.relogins == 1
+
+
+def test_web_login_expired_skips_whole_batch(env, web):
+    web.valid = set()
+    export = add_named_draft(env.export(), "p2", "合成政策乙", 1)
+    results = env.make(web=web.reader()).plan(export, "正式", COMPANY_A)
+    assert len(results) == 2 and all(isinstance(r, F.Skip) and r.reason == F.LOGIN_EXPIRED for r in results)
+
+
+def test_web_company_tag_and_creation_time(env, web):
+    result = web_plan(env, web)
+    assert isinstance(result, F.Buildable), result
+    cells = {c["controlId"]: c["value"] for c in result.item.controls}
+    assert json.loads(cells["c_company"]) == [{"sid": COMPANY_ID}] and cells["c_company_id"] == "101"
+    assert json.loads(cells["c_tags"]) == [{"sid": TAG_ID}]
+    assert result.item.tag_created == (("合成标签", "2026-11-29 08:00:00"),)
+    paths = {path for path, _ in web.calls}
+    assert paths == {W.ROWS} and {ws for _, ws in web.calls} <= {t["worksheet_id"] for t in WEB_TABLES.values()}
+
+
+def test_web_tag_missing_or_r8(env, web):
+    web.tables["tag"][0]["f_tag_name"] = "合成标签_新"
+    assert web_plan(env, web).reason == "缺标签：需配置人先建"
+    web.tables["tag"][0].update(f_tag_name="合成标签", f_tag_end=env.today.isoformat())
+    assert "R8" in web_plan(env, web).reason
+
+
+def test_g620_same_name_two_companies_without_keyword_not_built(env, web):
+    web.tables["company"].append({"rowid": OTHER_COMPANY, "f_name_cn": COMPANY_A, "f_code": "AB", "f_id": "202"})
+    result = web_plan(env, web)
+    assert isinstance(result, F.Skip) and result.reason == F.UNCERTAIN_COMPANY == "公司不确定：需申请人补充"
+    env.config["flow"]["company_codes"] = {"合成公司": "AA"}   # rules/companies.txt 关键词所得公司 → Code
+    assert isinstance(web_plan(env, web), F.Buildable)
+
+
+def test_web_tariff_found_and_missing(tariff_env, web):
+    result = web_plan(tariff_env, web)
+    assert isinstance(result, F.Buildable), result
+    assert json.loads({c["controlId"]: c["value"] for c in result.item.controls}["c_tariff"]) == [{"sid": TARIFF_ID}]
+    web.tables["tariff"][0]["f_rate_company"] = json.dumps([{"sid": OTHER_COMPANY}])
+    assert web_plan(tariff_env, web).reason == "本条资费行查不到或不唯一"
+
+
+# ---------------------------------------------------------------- #225 清单读取入口
+
+def test_checklist_combo_overrides_company_level(env):
+    checklist = {"schema": F.CHECKLIST_SCHEMA, "countries": [
+        {"key": "999", "items": {"template_record": {"mode": "preconfig"}}},
+        {"key": "101", "names": [COMPANY_A], "items": {
+            "template_record": {"mode": "live", "hit_rate": 0.9}, "package_rows": {"mode": "live"}},
+         "combos": [{"policy_type": "定向政策", "offer_type": "赠送时长", "count": 3,
+                     "items": {"template_record": {"mode": "preconfig", "agree_rate": 0.5}}},
+                    {"policy_type": "公开政策", "offer_type": "赠送时长", "count": 1,
+                     "items": {"package_rows": {"mode": "unknown"}}}]}]}
+    merged = F.checklist_items(checklist, "101", "定向政策", "赠送时长")
+    assert merged == {"template_record": {"mode": "preconfig", "agree_rate": 0.5}, "package_rows": {"mode": "live"}}
+    assert F.checklist_items(None, "101", "定向政策", "赠送时长") == {}
+    assert F.checklist_items({**checklist, "schema": "qianshu-country-checklist/1"}, "101", "定向政策", "赠送时长") == {}
+    item = only(env.make(checklist=checklist).plan(env.export(), "正式", COMPANY_A)).item
+    assert item.checklist["template_record"]["mode"] == "preconfig"   # 只做记录，不改变可建判定
+
+
+def test_history_row_with_empty_company_id_still_selected(env, web):
+    """同公司按公司关联判定：最新一条历史的「公司ID」为空，仍被选为照抄来源与节目包来源；公司ID 取最近一条非空值。"""
+    env.server.history[0]["c_company_id"] = None
+    flow = env.make(web=web.reader())
+    item = only(flow.plan(env.export(), "正式", COMPANY_A)).item
+    cells = {c["controlId"]: c["value"] for c in item.controls}
+    assert cells["c_note"] == "模板备注值-1111"           # 照抄来源仍是公司ID为空的 H1
+    assert PKG_CUR in cells["c_pkgs"]                      # 节目包也取自 H1
+    assert cells["c_company_id"] == "101"                  # 取自 H2（最近一条非空）
+    env.server.history[1]["c_company_id"] = None
+    assert only(env.make().plan(env.export(), "正式", COMPANY_A)).reason == "本条公司ID不唯一或缺失"
+
+
+
+# ---------------------------------------------------------------- 第一轮审核修复（每项一例）
+
+def test_review1_cross_country_whole_letter_not_built(env):
+    """1. 整封出现第二个国家：整封不建。"""
+    export = add_named_draft(env.export(), "p2", "合成政策乙", 1)
+    result = export["drafts"][1]["field_results"]["country"]
+    result["value"] = COMPANY_B
+    result["statement"]["value"] = COMPANY_B
+    results = env.make().plan(export, "正式", COMPANY_A)
+    assert len(results) == 2 and all(isinstance(r, F.Skip) and r.reason == "跨国或国家不明，整封不建" for r in results)
+
+
+def test_review1_dedupe_covers_normalized_same_name(env):
+    """2. 平台已有全角变体「合成政策Ａ」，本条「合成政策A」按 name_key 同名，须查得到。"""
+    env.server.existing.append({"rowId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "c_name": "合成政策Ａ"})
+    result = only(env.make().plan(env.export(policy_name="合成政策A"), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and "平台已有同名记录" in result.reason
+
+
+def test_review1_package_read_failure_does_not_fall_back(env):
+    """3. 最新一条历史的节目包关联读取 503：本条不建，不回退到更早一条。"""
+    env.server.fail_relations = {H1}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "节目包读取未确认"
+
+
+def test_review1_tariff_requires_unique_applicable_row(tariff_env):
+    """4. 资费按公司、包、计划、单位与开始日所在区间唯一定位；区间不含开始日即不建。"""
+    for row in tariff_env.web.tables["tariff"]:
+        row.update(f_rate_end=(tariff_env.today - timedelta(days=1)).isoformat() + " 00:00:00")
+    result = only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and "资费" in result.reason
+
+
+def test_review1_draft_controls_cannot_be_excluded(tariff_env):
+    """5. 声明了 draft 的控件（含优惠扩展字段）出现在 workflow_filled / skip_write 即拒绝装配。"""
+    for key in ("workflow_filled", "skip_write"):
+        bad = deepcopy(tariff_env.config)
+        bad["flow"][key] = ["c_tariff"]
+        with pytest.raises(O.Stop, match="清单无效"):
+            tariff_env.make(config=bad)
+
+
+def test_review1_tag_readback_checks_full_name(env):
+    """6. 标签回读按（ID, 全名）成对核对：ID 相同但全名不同判不一致。"""
+    flow, item = created_item(env)
+    env.server.created_relations["c_tags"] = [{"rowId": TAG_ID, "k_tagname": "合成标签_改名"}]
+    assert flow.readback(CREATED, item) == F.Mismatch(("用户标签",))
+    env.server.created_relations["c_tags"] = [{"rowId": TAG_ID}]
+    assert flow.readback(CREATED, item) == F.Mismatch(("用户标签",))
+
+
+@pytest.mark.parametrize("history", ["configured", "unreadable"])
+def test_review1_delete_requires_status_history(env, history):
+    """7. 状态历史曾进入「待配置」或读不到：不删。"""
+    flow, item = created_item(env)
+    env.server.logs = None if history == "unreadable" else [
+        Server.log_entry("", "", "st_new", "新建"), Server.log_entry("st_new", "新建", "st_cfg", "待配置"),
+        Server.log_entry("st_cfg", "待配置", "st_new", "新建")]
+    result = flow.delete_test(CREATED, item.name)
+    assert result == F.Failed("状态历史无法证明未提交")
+    assert env.server.counts["delete"] == 0
+
+
+def test_review1_single_company_row_still_checks_code(env):
+    """8. company_codes 登记了该公司时，只命中一行也要求代码相等。"""
+    env.config["flow"]["company_codes"] = {"合成公司": "ZZ"}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == F.UNCERTAIN_COMPANY
+
+
+# ---------------------------------------------------------------- G623 _image 影子标签（第 9 项）
+
+def test_g623_base_and_image_shadow_tag_not_built(env):
+    shadow = dict(env.web.tables["tag"][0], rowid="cccccccc-cccc-4ccc-8ccc-cccccccccccc", f_tag_name="合成标签_image")
+    env.web.tables["tag"].append(shadow)
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "标签存在 _image 影子版本：需人工选择"
+
+
+def test_g623_base_tag_only_built(env):
+    assert [row["f_tag_name"] for row in env.web.tables["tag"]] == ["合成标签"]
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert result.item.tags == ((TAG_ID, "合成标签"),)
+
+
+def test_g623_image_shadow_only_not_built(env):
+    env.web.tables["tag"][0]["f_tag_name"] = "合成标签_image"
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "标签存在 _image 影子版本：需人工选择"
+
+
+
+# ---------------------------------------------------------------- 第二轮审核修复
+
+def _unconfirmed(result, how):
+    if how == "needs_confirmation":
+        result.update(needs_confirmation=True)
+        result["statement"]["status"] = "歧义"
+    elif how == "empty":
+        result.update(value=None, has_value=False)
+        result["statement"]["value"] = None
+    elif how == "candidates":
+        result["statement"]["candidates"] = [COMPANY_A, COMPANY_B]
+
+
+@pytest.mark.parametrize("how", ["needs_confirmation", "empty", "candidates", "missing"])
+def test_review2_unconfirmed_country_whole_letter_not_built(env, how):
+    """1. 任一条国家不是「已确定且等于本封」：整封不建。"""
+    export = add_named_draft(env.export(), "p2", "合成政策乙", 1)
+    if how == "missing":
+        del export["drafts"][1]["field_results"]["country"]
+    else:
+        _unconfirmed(export["drafts"][1]["field_results"]["country"], how)
+    results = env.make().plan(export, "正式", COMPANY_A)
+    assert len(results) == 2 and all(isinstance(r, F.Skip) and r.reason == "跨国或国家不明，整封不建"
+                                     for r in results)
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_review2_package_control_absent_reads_relations(env, readable):
+    """2. 列表行没带节目包控件：显式读这一条的关联行，读不到即「节目包读取未确认」，不跳到更早一条。"""
+    del env.server.history[0]["c_pkgs"]
+    if not readable:
+        env.server.fail_relations = {H1}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    if readable:
+        assert isinstance(result, F.Buildable), result
+        packages = json.loads({c["controlId"]: c["value"] for c in result.item.controls}["c_pkgs"])
+        assert json.loads(packages[0][0]["value"])[0]["sid"] == PKG_CUR
+    else:
+        assert isinstance(result, F.Skip) and result.reason == "节目包读取未确认"
+
+
+def test_review2_tariff_missing_end_column_not_built(tariff_env):
+    """3. 资费行完全没有结束日列：证据不足不建（明确为空才算未截止）。"""
+    for row in tariff_env.web.tables["tariff"]:
+        del row["f_rate_end"]
+    result = only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "资费表缺列，无法核对"
+    for row in tariff_env.web.tables["tariff"]:
+        row["f_rate_end"] = ""
+    assert isinstance(only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A)), F.Buildable)
+
+
+@pytest.mark.parametrize("logs", ["no_status_record", "went_pending"])
+def test_review2_delete_requires_positive_new_only_history(env, logs):
+    """4. 状态历史须正面证明一直是「新建」：没有可识别的状态记录或进过别的状态都不删。"""
+    flow, item = created_item(env)
+    entry = Server.log_entry("", "", "st_new", "新建")
+    if logs == "no_status_record":
+        entry["content"]["logData"] = []
+        env.server.logs = [entry]
+    else:
+        env.server.logs = [entry, Server.log_entry("st_new", "新建", "st_pending", "待审批"),
+                           Server.log_entry("st_pending", "待审批", "st_new", "新建")]
+    assert flow.delete_test(CREATED, item.name) == F.Failed("状态历史无法证明未提交")
+    assert env.server.counts["delete"] == 0
+
+
+def test_review2_delete_rereads_before_request(env):
+    """4. 读完状态历史、发删除前再回读一次；名称被改即不删。"""
+    flow, item = created_item(env)
+    env.server.on_logs = lambda: env.server.created.update(c_name="【测试】被人改名")
+    result = flow.delete_test(CREATED, item.name)
+    assert isinstance(result, F.Failed) and env.server.counts["delete"] == 0
+
+
+@pytest.mark.parametrize("case", ["no_code_column", "sibling_unregistered", "sibling_registered"])
+def test_review2_company_code_and_country_group(env, case):
+    """5. 命中行缺 Code 列不建；同一 COUNTRY_ID 下多家公司须在 company_codes 登记且代码一致。"""
+    table = env.web.tables["company"]
+    if case == "no_code_column":
+        del table[0]["f_code"]
+    else:
+        table.append({"rowid": OTHER_COMPANY, "f_name_cn": "合成别公司", "f_code": "BB", "f_id": "202",
+                      "f_country": "C1"})
+    if case == "sibling_registered":
+        env.config["flow"]["company_codes"] = {"合成公司": "AA"}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    if case == "sibling_registered":
+        assert isinstance(result, F.Buildable), result
+    else:
+        assert isinstance(result, F.Skip) and result.reason == F.UNCERTAIN_COMPANY
+
+
+def test_review2_dedupe_alnum_name_buildable(env):
+    """6. 纯字母数字的名称照常查重、可建。"""
+    result = only(env.make().plan(env.export(policy_name="ABC123"), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+
+
+def test_review2_dedupe_fullwidth_alnum_blocked(env):
+    """6. 平台已有全角「ＡＢＣ１２３」，本条半角「ABC123」按归一同名拦下；反向亦然。"""
+    env.server.existing.append({"rowId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "c_name": "ＡＢＣ１２３"})
+    result = only(env.make().plan(env.export(policy_name="ABC123"), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "平台已有同名记录，未建单"
+    env.server.existing[0]["c_name"] = "ABC123"
+    result = only(env.make().plan(env.export(policy_name="ＡＢＣ１２３"), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "平台已有同名记录，未建单"
+
+
+def test_review2_image_shadow_found_by_exact_query(env):
+    """7. 关键词搜索不带出影子标签时，单独精确查一次「全名_image」仍能拦下。"""
+    env.web.keyword_exact = True
+    env.web.tables["tag"].append(dict(env.web.tables["tag"][0], rowid="cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                                      f_tag_name="合成标签_image"))
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "标签存在 _image 影子版本：需人工选择"
+
+
+
+# ---------------------------------------------------------------- 第三轮（收敛轮）审核修复
+
+def test_review3_country_candidates_key_required(env):
+    """1. 陈述缺 candidates 键：整封不建；只有键在且为空列表才放行。"""
+    export = add_named_draft(env.export(), "p2", "合成政策乙", 1)
+    del export["drafts"][1]["field_results"]["country"]["statement"]["candidates"]
+    results = env.make().plan(export, "正式", COMPANY_A)
+    assert len(results) == 2 and all(isinstance(r, F.Skip) and r.reason == "跨国或国家不明，整封不建"
+                                     for r in results)
+
+
+def test_review3_delete_history_must_start_with_creation(env):
+    """2. 状态历史第一条须是「空 → 新建」；只有「新建 → 新建」找不到创建记录即不删。"""
+    flow, item = created_item(env)
+    env.server.logs = [Server.log_entry("st_new", "新建", "st_new", "新建")]
+    assert flow.delete_test(CREATED, item.name) == F.Failed("状态历史无法证明未提交")
+    assert env.server.counts["delete"] == 0
+
+
+def test_review3_no_web_client_whole_batch_not_built(env):
+    """3. 没有网页只读客户端：整批不建。"""
+    export = add_named_draft(env.export(), "p2", "合成政策乙", 1)
+    results = env.make(web=None).plan(export, "正式", COMPANY_A)
+    assert len(results) == 2 and all(isinstance(r, F.Skip) and r.reason == "网页只读客户端不可用" for r in results)
+
+
+def test_review3_company_and_tag_queries_use_column_filters(env):
+    """4. 同国公司按 country_id 列、标签按名称列（基础名与 _image 各一次）做 filterControls 精确等于筛选。"""
+    assert isinstance(only(env.make().plan(env.export(), "正式", COMPANY_A)), F.Buildable)
+    filters = [(f["controlId"], tuple(f["values"]), f["filterType"], b["keyWords"])
+               for b in env.web.bodies for f in b["filterControls"]]
+    assert ("f_country", ("C1",), 2, "") in filters
+    assert ("f_tag_name", ("合成标签",), 2, "") in filters
+    assert ("f_tag_name", ("合成标签_image",), 2, "") in filters
+
+
+def test_review3_tariff_requires_version_column(tariff_env):
+    """5. 资费响应没有版本列：缺列不建。"""
+    for row in tariff_env.web.tables["tariff"]:
+        del row["f_ver"]
+    result = only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "资费表缺列，无法核对"
+
+
+@pytest.mark.parametrize("dates", ["readable", "unreadable"])
+def test_review3_same_tag_existing_policy_not_built(env, dates):
+    """6. 同公司已有政策关联同一标签：不建，带回现有政策记录 ID 与起止日期（G626，读不到留空）。"""
+    env.server.tags[H1] = [{"rowId": TAG_ID, "k_tagname": "合成标签"}]
+    if dates == "unreadable":
+        del env.server.history[0]["c_start"]
+        env.server.history[0]["c_end"] = 123
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "平台已有同标签政策：需人工确认是否重复"
+    expected = ("2026-01-01", "2026-01-02") if dates == "readable" else (None, None)
+    assert result.existing == ((H1, *expected),)
+
+
+def test_review3_same_tag_query_failure_not_built(env):
+    """6. 同标签查重读不到关联行：不建。"""
+    env.server.fail_tag_relations = {H1}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "同标签查重未确认，未建单"
+
+
+def test_review3_package_null_value_reads_relations(env):
+    """7. 节目包控件值为 null：按「没带回」显式读关联行，不跳到更早一条。"""
+    env.server.history[0]["c_pkgs"] = None
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert PKG_CUR in {c["controlId"]: c["value"] for c in result.item.controls}["c_pkgs"]
+
+
+
+# ---------------------------------------------------------------- 收敛复核（第四轮）
+
+def test_review4_delete_creation_must_be_strictly_earliest(env):
+    """1. 创建记录与其他状态改动同一时刻：不删。"""
+    flow, item = created_item(env)
+    env.server.logs = [Server.log_entry("", "", "st_new", "新建"), Server.log_entry("st_new", "新建", "st_new", "新建")]
+    assert flow.delete_test(CREATED, item.name) == F.Failed("状态历史无法证明未提交")
+    assert env.server.counts["delete"] == 0
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_review4_history_company_relation_null_read_explicitly(env, readable):
+    """2. 历史政策公司关联为 null：先显式读关联再筛同公司；读不到即不建。"""
+    env.server.history[0]["c_company"] = None
+    if not readable:
+        env.server.fail_company_relations = {H1}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    if readable:
+        assert isinstance(result, F.Buildable), result
+        assert {c["controlId"]: c["value"] for c in result.item.controls}["c_note"] == "模板备注值-1111"
+    else:
+        assert isinstance(result, F.Skip) and result.reason == "历史政策公司关联读取未确认"
+
+
+@pytest.mark.parametrize("mode", ["演练", "测试"])
+def test_review4_same_tag_not_blocking_in_drill_and_test(env, mode):
+    """3. 演练、测试档同标签命中不拦截，带回 existing_same_tag；正式档照旧拦截。"""
+    env.server.tags[H1] = [{"rowId": TAG_ID, "k_tagname": "合成标签"}]
+    result = only(env.make().plan(env.export(), mode, COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert result.existing_same_tag == ((H1, "2026-01-01", "2026-01-02"),)
+    formal = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(formal, F.Skip) and formal.existing == result.existing_same_tag
+
+
+def test_review4_company_and_tariff_first_query_use_column_filters(tariff_env):
+    """4. 公司按 Name_CN / Code、资费按包名列精确筛选，所有网页请求 keyWords 为空。"""
+    assert isinstance(only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A)), F.Buildable)
+    bodies = tariff_env.web.bodies
+    filters = {(f["controlId"], tuple(f["values"])) for b in bodies for f in b["filterControls"]}
+    assert {("f_name_cn", (COMPANY_A,)), ("f_code", (COMPANY_A,)), ("f_pkg", ("合成当前包",))} <= filters
+    assert all(b["keyWords"] == "" and b["filterControls"] for b in bodies)
