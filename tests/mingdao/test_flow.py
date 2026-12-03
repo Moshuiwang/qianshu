@@ -179,6 +179,7 @@ class Server:
         self.payload = None
         self.fail_relations = set()       # 节目包关联读 503
         self.fail_tag_relations = set()   # 标签关联读 503
+        self.fail_company_relations = set()  # 公司关联读 503
         self.tag_names = {TAG_ID: "合成标签"}
         self.logs = [self.log_entry("", "", "st_new", "新建")]
         self.on_logs = None         # 读状态历史时触发（模拟删前窗口内被人改动）
@@ -233,6 +234,11 @@ class Server:
                 return httpx.Response(503, json={"success": False})
             if path == base + "/relations/c_pkgs":
                 rows = self.package_rows(row)
+                return self.ok({"rows": rows, "total": len(rows)})
+            if path == base + "/relations/c_company":
+                if row["rowId"] in self.fail_company_relations:
+                    return httpx.Response(503, json={"success": False})
+                rows = [{"rowId": COMPANY_ID, "name": "合成公司"}]
                 return self.ok({"rows": rows, "total": len(rows)})
             if path == base + "/relations/c_tags" and row["rowId"] in self.fail_tag_relations:
                 return httpx.Response(503, json={"success": False})
@@ -1176,3 +1182,48 @@ def test_review3_package_null_value_reads_relations(env):
     result = only(env.make().plan(env.export(), "正式", COMPANY_A))
     assert isinstance(result, F.Buildable), result
     assert PKG_CUR in {c["controlId"]: c["value"] for c in result.item.controls}["c_pkgs"]
+
+
+
+# ---------------------------------------------------------------- 收敛复核（第四轮）
+
+def test_review4_delete_creation_must_be_strictly_earliest(env):
+    """1. 创建记录与其他状态改动同一时刻：不删。"""
+    flow, item = created_item(env)
+    env.server.logs = [Server.log_entry("", "", "st_new", "新建"), Server.log_entry("st_new", "新建", "st_new", "新建")]
+    assert flow.delete_test(CREATED, item.name) == F.Failed("状态历史无法证明未提交")
+    assert env.server.counts["delete"] == 0
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_review4_history_company_relation_null_read_explicitly(env, readable):
+    """2. 历史政策公司关联为 null：先显式读关联再筛同公司；读不到即不建。"""
+    env.server.history[0]["c_company"] = None
+    if not readable:
+        env.server.fail_company_relations = {H1}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    if readable:
+        assert isinstance(result, F.Buildable), result
+        assert {c["controlId"]: c["value"] for c in result.item.controls}["c_note"] == "模板备注值-1111"
+    else:
+        assert isinstance(result, F.Skip) and result.reason == "历史政策公司关联读取未确认"
+
+
+@pytest.mark.parametrize("mode", ["演练", "测试"])
+def test_review4_same_tag_not_blocking_in_drill_and_test(env, mode):
+    """3. 演练、测试档同标签命中不拦截，带回 existing_same_tag；正式档照旧拦截。"""
+    env.server.tags[H1] = [{"rowId": TAG_ID, "k_tagname": "合成标签"}]
+    result = only(env.make().plan(env.export(), mode, COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert result.existing_same_tag == ((H1, "2026-01-01", "2026-01-02"),)
+    formal = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(formal, F.Skip) and formal.existing == result.existing_same_tag
+
+
+def test_review4_company_and_tariff_first_query_use_column_filters(tariff_env):
+    """4. 公司按 Name_CN / Code、资费按包名列精确筛选，所有网页请求 keyWords 为空。"""
+    assert isinstance(only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A)), F.Buildable)
+    bodies = tariff_env.web.bodies
+    filters = {(f["controlId"], tuple(f["values"])) for b in bodies for f in b["filterControls"]}
+    assert {("f_name_cn", (COMPANY_A,)), ("f_code", (COMPANY_A,)), ("f_pkg", ("合成当前包",))} <= filters
+    assert all(b["keyWords"] == "" and b["filterControls"] for b in bodies)

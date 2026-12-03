@@ -66,6 +66,8 @@ class Item:
     tag_created: tuple = ()
     # 本条写入的用户标签（标签行 ID, 写入时的全名），回读逐对核对（审核第 6 项）。
     tags: tuple = ()
+    # 演练、测试档同标签命中的现有政策（正式档命中即不建）。
+    existing_same_tag: tuple = ()
     # #225「建单时现查 / 必须预配」清单在本公司、本组合下合并后的条目（组合级覆盖公司级）；清单缺失时为空。
     checklist: dict = field(default_factory=dict)
 
@@ -86,6 +88,8 @@ class Item:
 @dataclass(frozen=True)
 class Buildable:
     item: Item
+    # 演练、测试档同标签命中不拦截（G602 / 编排者裁定），带回现有政策 ((记录 ID, 开始日期, 结束日期), ...) 供对照与续期统计。
+    existing_same_tag: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -282,7 +286,7 @@ class Flow:
                 except Exception:
                     results.append(Skip(index, policy_id, name, "判定时读取或解析未确认，未建单"))
                 else:
-                    results.append(Buildable(item))
+                    results.append(Buildable(item, item.existing_same_tag))
         if mode == "测试":
             seen = False
             for position, result in enumerate(results):
@@ -322,8 +326,12 @@ class Flow:
         template = lookup.template_cells(template_id)
         tag_cell, tag_created = self.tag_lookup(lookup, context, values["user_tags"], values["end_date"])
         # 同标签查重：政策名取自标签名（G624 Q2），同公司已有政策关联同一标签基本就是重复申请；不依赖名称写法。
-        lookup.same_tag(context, controls["user_tags"], [e["sid"] for e in O.decode(tag_cell)] if tag_cell else [],
-                        controls["start_date"], controls["end_date"])
+        # 只有正式档拦截；演练档同名命中只作对照目标（G602），测试档目标本是历史申请、建后即删，都照常判可建并带回。
+        same_tag = lookup.same_tag(context, controls["user_tags"],
+                                   [e["sid"] for e in O.decode(tag_cell)] if tag_cell else [],
+                                   controls["start_date"], controls["end_date"])
+        if same_tag and mode == "正式":
+            raise SameTag(same_tag)
         package_cell = lookup.packages(context, controls["packages"], values["packages"])
         tariff_cell = None
         if "tariff" in values:
@@ -387,7 +395,7 @@ class Flow:
         O.require(not same, "平台已有同名记录，未建单")
         return Item(index=index, policy_id=policy_id, name=values["policy_name"], company=company, mode=mode,
                     controls=tuple(written), preview=tuple(preview), values=values, approval_control=approval_control,
-                    tag_created=tag_created, checklist=merged, tags=tags)
+                    tag_created=tag_created, checklist=merged, tags=tags, existing_same_tag=tuple(same_tag))
 
     def _draft_cell(self, lookup, control, spec, value):
         if spec["type"] in O._SELECT:
@@ -497,7 +505,7 @@ class Flow:
     # ------------------------------------------------------------ delete_test
 
     def _always_new(self, rows):
-        """状态历史须从创建开始：恰有一条「空 → 新建」且时间不晚于其余改动，其余每条都是「新建 → 新建」。"""
+        """状态历史须从创建开始：恰有一条「空 → 新建」且时间严格早于其余改动，其余每条都是「新建 → 新建」。"""
         official = self.config["official"]
         status_map = official["status_map"]
 
@@ -511,7 +519,7 @@ class Flow:
         creations = [at for at, c in changes if status(c["oldValue"], c["oldText"]) is None]
         others = [at for at, c in changes if status(c["oldValue"], c["oldText"]) is not None]
         return (len(creations) == 1 and all(status(c["oldValue"], c["oldText"]) in (None, O._NEW) for _, c in changes)
-                and all(creations[0] <= at for at in others))
+                and all(creations[0] < at for at in others))
 
     def delete_test(self, record_id, ledger_name):
         """附录 A3：只删台账登记的测试单；删前三项核对，删除只发一次。"""
@@ -830,11 +838,12 @@ class Lookup:
                 O.require(O.receipt(sid), "关联单元格格式无效")
                 items.append((sid, entry.get("name")))
             return items
-        if cell in (None, "", 0):
+        if cell in ("", 0):
             return []
-        O.require(type(cell) is int and cell > 0, "关联单元格格式无效")
+        # 控件没随列表返回或为 null：不当空，显式读该记录的关联行。
+        O.require(cell is None or (type(cell) is int and cell > 0), "关联单元格格式无效")
         rows = self.relations(row_id, control)
-        O.require(len(rows) == cell, "关联计数与关联行不一致")
+        O.require(cell is None or len(rows) == cell, "关联计数与关联行不一致")
         keys = ("name", *self.config["official"]["tag_relation"]["name_keys"], *self.config["flow"].get(
             "relation_name_keys", []))
         return [(row["rowId"], next((row[k] for k in keys if O.receipt(row.get(k))), None)) for row in rows]
@@ -862,7 +871,12 @@ class Lookup:
         （rules/companies.txt 关键词所得公司显示名 → Code）定位；定位不了即 G620「公司不确定」。"""
         flow = self.config["flow"]
         columns = flow["web"]["company"]["columns"]
-        rows = [row for row in self.web_rows("company", lookup_value)
+        # 首次查询按 Name_CN、Code 两列各精确筛选一次，不用关键词。
+        found = {}
+        for column in ("name_cn", "code"):
+            for row in self.web_rows("company", "", self.equals("company", column, lookup_value)):
+                found.setdefault(row["rowid"].lower(), row)
+        rows = [row for row in found.values()
                 if lookup_value in (row.get(columns["name_cn"]), row.get(columns["code"]))]
         if not rows:
             raise Missing("本公司在公司表中查不到")
@@ -892,7 +906,7 @@ class Lookup:
         start = O.calendar_date(start_date, "开始日期无效")
         version = tariff.get("version") or None
         rows = []
-        for row in self.web_rows("tariff", tariff["base_package"]):
+        for row in self.web_rows("tariff", "", self.equals("tariff", "package", tariff["base_package"])):
             O.require(all(columns[key] in row for key in ("company", "package", "price_plan", "unit", "version", "start", "end")),
                       "资费表缺列，无法核对", Missing)
             if [sid.lower() for sid in _relation_sids(row[columns["company"]])] != [context.company.lower()]:
@@ -917,8 +931,17 @@ class Lookup:
             self._history[lookup_value] = self._list(history["view"], history["company_name_control"], lookup_value)
         rows = self._history[lookup_value]
         sid, company_id = self.web_company(lookup_value, company_name)
-        own = [row for row in rows if [s.lower() for s, _ in self.relation_items(
-            row["rowId"], row.get(company_control), company_control)] == [sid.lower()]]
+        own = []
+        for row in rows:
+            # 只有空串、0、[] 才算明确无公司；缺失或 null 先显式读，读不完整即不建。
+            try:
+                items = self.relation_items(row["rowId"], row.get(company_control), company_control)
+            except O.OutletConflict:
+                raise
+            except Exception:
+                raise Missing("历史政策公司关联读取未确认") from None
+            if [s.lower() for s, _ in items] == [sid.lower()]:
+                own.append(row)
         ordered = sorted(own, key=self.created, reverse=True)
         written = self._company_id(ordered, history["company_id_control"])
         O.require(str(written) == str(company_id), "公司ID与公司表不一致", Missing)
@@ -990,11 +1013,11 @@ class Lookup:
         return O.compact(cells)
 
     def same_tag(self, context, control, tag_ids, start_control, end_control):
-        """同公司现有政策里关联了本条任一标签的，抛 SameTag 带回（记录 ID, 开始日期, 结束日期）；日期读不到为 None。
+        """同公司现有政策里关联了本条任一标签的，返回 [(记录 ID, 开始日期, 结束日期)]；日期读不到为 None。
         关联控件没随列表返回或为 null 时显式读关联行；读不到、计数不符或格式异常即「同标签查重未确认」。"""
         wanted = {sid.lower() for sid in tag_ids}
         if not wanted:
-            return
+            return []
         hits = []
         for row in context.rows:
             value = row.get(control)
@@ -1012,8 +1035,7 @@ class Lookup:
                 raise Missing("同标签查重未确认，未建单") from None
             if ids & wanted:
                 hits.append((row["rowId"], _day(row.get(start_control)), _day(row.get(end_control))))
-        if hits:
-            raise SameTag(hits)
+        return hits
 
 
 def _day(value):
