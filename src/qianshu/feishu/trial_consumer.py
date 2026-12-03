@@ -187,7 +187,6 @@ def assemble(args, settings, state, handoff_path, *, switches, connected, sensit
     return runner, orders
 
 
-@contextmanager
 def _log_to(path, sensitive):
     """子进程日志落到 consumer.log（JSON，按已登记凭据脱敏）。此前只有 approval 日志器有文件，
     E-TRIAL-* 与出口拦截都进了 /dev/null，三次事故只能靠排除法（G582）。"""
@@ -199,6 +198,7 @@ def _log_to(path, sensitive):
         root.setLevel(logging.INFO)
 
 
+@contextmanager
 def running(arguments, connected, log=None):
     env, business, config, switches, expected = arguments
     args = SimpleNamespace(env_file=Path(env), business_env_file=Path(business) if business else None,

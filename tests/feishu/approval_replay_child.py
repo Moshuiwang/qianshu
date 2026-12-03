@@ -181,7 +181,7 @@ def boot():
     original = trial_consumer.running
 
     @contextmanager
-    def running(*args):
+    def running(*args, **kwargs):
         mark("start")
         facts = case / "child-facts.next"
         facts.write_text(json.dumps([os.getpid(), os.getpgrp(), resource.getrlimit(resource.RLIMIT_AS)[0]]))
@@ -204,7 +204,7 @@ def boot():
             (case / "hit").touch()
             bytearray(resource.getrlimit(resource.RLIMIT_AS)[0])
             raise AssertionError("合成分配应超过子进程地址空间上限")
-        with original(*args) as consumer:
+        with original(*args, **kwargs) as consumer:
             yield consumer
 
     def http(request):
