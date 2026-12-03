@@ -157,7 +157,7 @@ def test_trial_outlet_blocks_before_token_and_sdk(tmp_path):
     transport._tenant_token.assert_not_awaited()
 
 
-def _outgoing(transport, text, token):
+def _outgoing(transport, text, token, fresh=False):
     """不发网络：按真实出口顺序走一遍令牌请求、消息内容与消息 HTTP 请求的检查。"""
     import httpx
     from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
@@ -165,7 +165,7 @@ def _outgoing(transport, text, token):
     body = (CreateMessageRequestBody.builder().receive_id(transport.settings.chat_id).msg_type("text")
             .content(json.dumps({"text": text}, ensure_ascii=False)).uuid("fixed-uuid").build())
     request = CreateMessageRequest.builder().receive_id_type("chat_id").request_body(body).build()
-    with httpx.Client() as client, transport.trial_action(lambda: None):
+    with httpx.Client() as client, transport.trial_action(lambda: None, fresh=fresh):
         http.check_request(http.request(client, http.token_request(), "token"))
         transport.before_send("tenant_credential", token)
         transport.before_send("message", {"receive_id": body.receive_id, "content": body.content, "uuid": "fixed-uuid"})
@@ -189,9 +189,65 @@ def test_trial_outlet_passes_notices_with_url_and_short_private_values(tmp_path,
     _outgoing(transport, text, "t-q8w7e6r5t4y3u2i1o0p9")
     from qianshu.mingdao.create_order import OutletConflict
     # 网址整值、长 cookie 片段、短配置值整值仍拦。
+    labels = {}
     for leak in ("见 https://records.example.invalid 。", "片段 session-fragment", "已存 Sent 夹"):
-        with pytest.raises(OutletConflict):
+        with pytest.raises(OutletConflict) as caught:
             _outgoing(transport, leak, "t-q8w7e6r5t4y3u2i1o0p9")
+        labels[leak] = caught.value.labels
+    assert labels == {"见 https://records.example.invalid 。": ("setting:MINGDAO_BASE_URL",),
+                      "片段 session-fragment": ("cookie",), "已存 Sent 夹": ("setting:MAIL_SENT_FOLDER",)}
+
+
+def test_trial_outlet_survives_tenant_token_rotation(tmp_path):
+    # G581/G582：新旧令牌共用 8 字前缀时，换令牌后照常放行；旧令牌整值或其独有片段出现在正文仍拦。
+    from qianshu.mingdao.create_order import OutletConflict
+    base = settings()
+    configured = ApprovalSettings(base.app_id, base.app_secret, base.chat_id, base.bot_open_id, base.allowed_senders,
+                                  trial_credentials=(), trial_credentials_complete=True)
+    transport = checked_transport(configured, tmp_path)
+    old, new = "t-g1044aXq8w7e6r5t4y3u2i1o0p9z", "t-g1044aMn3b4v5c6x7z8l9k0j1h2"
+    _outgoing(transport, "卡片结果未能确认，请配置负责人核对。", old)
+    _outgoing(transport, "卡片结果未能确认，请配置负责人核对。", new)
+    for leak in (f"旧令牌 {old}", "片段 q8w7e6r5t4"):
+        with pytest.raises(OutletConflict) as caught:
+            _outgoing(transport, leak, new)
+        assert caught.value.labels == ("tenant",)  # 日志只给类别，不带令牌值
+    # 兜底重试的新检查器：不带运行中累积的令牌片段，但旧令牌整值仍按内容检查拦下。
+    # 用与旧令牌无共有片段的令牌，确保拦下来自整值内容检查而不是片段检查。
+    third = "t-ZZ99plmoknijbuhvygctfxrdesz"
+    _outgoing(transport, "登记 2 的试运行消息在本地被拦截，未建单，转人工核对私有登记。", third, fresh=True)
+    with pytest.raises(OutletConflict) as caught:
+        _outgoing(transport, f"旧令牌 {old}", third, fresh=True)
+    assert caught.value.labels == ("tenant",)
+    # 新检查器内取到的令牌同步登记到主检查器：其片段出现在主路径正文里仍拦。
+    with pytest.raises(OutletConflict):
+        _outgoing(transport, "片段 plmoknijbuhv", new)
+
+
+def test_consumer_log_records_outlet_block_without_values(tmp_path):
+    # G582：子进程的 E-TRIAL-* 与出口拦截落到 consumer.log，只记出口、登记号、类别，不记值。
+    import logging
+    from qianshu.feishu.trial_consumer import _log_to
+    from qianshu.mail.trial import _labels
+    from qianshu.mingdao.create_order import OutletConflict
+    log = tmp_path / "consumer.log"
+    root = logging.getLogger()
+    before = list(root.handlers), root.level
+    try:
+        _log_to(log, ("synthetic-secret-value",))
+        exc = OutletConflict([("tenant", "t-synthetic-token"), ("setting", 0, "MAIL_SENT_FOLDER")])
+        logging.getLogger("qianshu.mail.trial").error("E-TRIAL-MANUAL 出口=card 登记=%s 类别=%s", 2, _labels(exc))
+        logging.getLogger("qianshu.mail.trial").error("泄漏 synthetic-secret-value")
+    finally:
+        for handler in root.handlers[:]:
+            if handler not in before[0]:
+                root.removeHandler(handler)
+                handler.close()
+        root.setLevel(before[1])
+    text = log.read_text()
+    assert "E-TRIAL-MANUAL 出口=card 登记=2 类别=setting:MAIL_SENT_FOLDER,tenant" in text
+    assert "t-synthetic-token" not in text and "synthetic-secret-value" not in text
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
 
 
 def test_single_connection_callback_then_disabled_cli_recovery(tmp_path, monkeypatch):

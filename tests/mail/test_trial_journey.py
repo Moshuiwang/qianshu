@@ -1511,3 +1511,35 @@ def test_unclosed_hidden_element_falls_back_to_uncertain(journey):
     assert triage_body(requests[0]) == ""
     assert trial.store.row("SELECT verdict FROM registration")[0] == "拿不准"
     assert fulltext_no(trial) == []
+
+
+@pytest.mark.parametrize("kind,retried", [("blocked", True), ("received", False)])
+def test_blocked_fallback_retries_once_with_fresh_outlet(tmp_path, kind, retried):
+    # G581：出口因运行中累积的登记整体失效时，兜底通知用新检查器重试一次；其他通知不重试。
+    from qianshu.mail.trial import _NOTICES
+    from qianshu.mingdao.create_order import OutletConflict
+    store = Store(tmp_path / "trial")
+    store.import_spend("0")
+    sent = []
+
+    def send(content, uid, card, check, fresh=False):
+        if not fresh:
+            raise OutletConflict()
+        check()
+        sent.append(content)
+        return "ok"
+    trial = Trial(store, dict(MAIL_HOST="synthetic", MAIL_USER="local"),
+                  lambda: dict(MAIL_TRIAL_RECEIVE_ENABLED="true"), send, Event())
+    store.begin(trial.scope)
+    store.activate(trial.scope, 1, 1, 0)
+    store.observe(trial.scope, 1, 1, 2, [1])
+    reg = store.register(trial.scope, 1, 1, fixture_item(synthetic(1, "text").as_bytes()))
+    trial.status(reg, "parse")
+    with store.write():
+        store.notice("event", trial.scope, reg, kind)
+    trial.flush()
+    status = store.row("SELECT status FROM notice WHERE event='event'")[0]
+    if retried:
+        assert sent == [_NOTICES["blocked"].format(n=None, registration=reg)] and status == "sent"
+    else:
+        assert sent == [] and status == "blocked"

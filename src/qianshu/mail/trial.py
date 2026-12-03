@@ -27,6 +27,13 @@ from .trial_diagnostics import CLOSE_FAILED, CLOSE_TIMEOUT, fault_writer, listen
 from .trial_state import BODY_NOTICE, RECOVERY_REASONS, FolderHold, FormatHold, Hold, Store, now
 
 _LOG = logging.getLogger(__name__)
+
+
+def _labels(exc):
+    """出口拦截的凭据类别（键名或类别，不含值）；无类别时写异常类型。"""
+    return ",".join(getattr(exc, "labels", ())) or type(exc).__name__
+
+
 _MAIL_CLOSE_TIMEOUT = 2
 _NOTICES = {
     "blocked": "登记 {registration} 的试运行消息在本地被拦截，未建单，转人工核对私有登记。",
@@ -452,8 +459,8 @@ class Trial:
                         db.execute("UPDATE card_intent SET status='sent' WHERE uuid=?", (request_id,))
                         if warning_page:
                             db.execute("UPDATE notice SET status='sent' WHERE event=?", (f"body:{reg}",))
-        except CredentialConflict:
-            _LOG.error("E-TRIAL-MANUAL")
+        except CredentialConflict as exc:
+            _LOG.error("E-TRIAL-MANUAL 出口=card 登记=%s 类别=%s", reg, _labels(exc))
             with self.store.write() as db:
                 db.execute("UPDATE card_intent SET status='blocked' WHERE uuid=?", (request_id,))
                 if warning_page:
@@ -521,13 +528,22 @@ class Trial:
                         with self.store.write():
                             self.claim_notice(row["event"])
 
-                    self.send(content, row["uuid"], warning, before_send)
+                    try:
+                        self.send(content, row["uuid"], warning, before_send)
+                    except CredentialConflict as exc:
+                        if kind != "blocked":
+                            raise
+                        # 兜底通知是固定文案、不含申请内容；出口因运行中累积的登记整体失效时，
+                        # 用只含启动时凭据的新检查器重试一次，否则申请会静默转人工（G581）。
+                        _LOG.error("E-TRIAL-MANUAL 出口=notice:blocked 登记=%s 类别=%s 改用新检查器重试",
+                                   row["registration"], _labels(exc))
+                        self.send(content, row["uuid"], warning, before_send, fresh=True)
                     with self.store.write() as db:
                         db.execute("UPDATE notice SET status='sent' WHERE event=?", (row["event"],))
             except (Hold, MessageNotSent):
                 continue
-            except CredentialConflict:
-                _LOG.error("E-TRIAL-MANUAL")
+            except CredentialConflict as exc:
+                _LOG.error("E-TRIAL-MANUAL 出口=notice:%s 登记=%s 类别=%s", kind, row["registration"], _labels(exc))
                 with self.store.write() as db:
                     db.execute("UPDATE notice SET status='blocked' WHERE event=?", (row["event"],))
                     if row["registration"] is not None and kind != "blocked":
@@ -713,11 +729,13 @@ def _polling_worker(args, settings, path, switches, send, sensitive, report, *, 
 def mail_worker(args, settings, path, switches, sender, available):
     from qianshu.feishu.trial_listener import send_trial_message
 
-    def send(content, request_id, card, check):
+    def send(content, request_id, card, check, fresh=False):
         def before_send():
             if not available() or switches().get("MAIL_TRIAL_CARD_ENABLED") != "true":
                 raise Hold()
             check()
+        if fresh:
+            return send_trial_message(sender, content, request_id, card, before_send, fresh=True)
         return send_trial_message(sender, content, request_id, card, before_send)
 
     def setup():
@@ -737,7 +755,8 @@ def mail_worker(args, settings, path, switches, sender, available):
 def receive_worker(args, settings, path, switches, service, logs, diagnostics=None):
     from qianshu.__main__ import _send_trial_message
 
-    def send(content, request_id, card, check):
+    def send(content, request_id, card, check, fresh=False):
+        # 收信档出口没有累积登记，fresh 无需区分。
         return _send_trial_message(service.transport, content, request_id, card, check)
 
     def report(message):
