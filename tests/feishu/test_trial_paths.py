@@ -157,6 +157,42 @@ def test_trial_outlet_blocks_before_token_and_sdk(tmp_path):
     transport._tenant_token.assert_not_awaited()
 
 
+def _outgoing(transport, text, token):
+    """不发网络：按真实出口顺序走一遍令牌请求、消息内容与消息 HTTP 请求的检查。"""
+    import httpx
+    from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
+    http = transport.order_http
+    body = (CreateMessageRequestBody.builder().receive_id(transport.settings.chat_id).msg_type("text")
+            .content(json.dumps({"text": text}, ensure_ascii=False)).uuid("fixed-uuid").build())
+    request = CreateMessageRequest.builder().receive_id_type("chat_id").request_body(body).build()
+    with httpx.Client() as client, transport.trial_action(lambda: None):
+        http.check_request(http.request(client, http.token_request(), "token"))
+        transport.before_send("tenant_credential", token)
+        transport.before_send("message", {"receive_id": body.receive_id, "content": body.content, "uuid": "fixed-uuid"})
+        http.check_request(http.request(client, request, "message", token))
+
+
+@pytest.mark.parametrize("text", ["收到，待核对 1 封。", "邮箱水位已冻结，本账户已登记 7 封，待人工对账。",
+                                  "收信水位区间有 5 个未知位置，待人工对账。"])
+def test_trial_outlet_passes_notices_with_url_and_short_private_values(tmp_path, text):
+    # G572：网址型私有配置的「https://」片段、统计 cookie「1」这类短值曾把出卡档的全部群消息拦下。
+    login = tmp_path / "mingdao-state.json"
+    login.write_text(json.dumps({"cookies": [{"value": "1"}, {"value": "synthetic-session-fragment"}]}))
+    login.chmod(0o600)
+    base = settings()
+    configured = ApprovalSettings(
+        base.app_id, base.app_secret, base.chat_id, base.bot_open_id, base.allowed_senders,
+        handoff_sensitive_urls=frozenset({"https://wiki.example.invalid/private-page"}),
+        trial_credentials=(("MINGDAO_BASE_URL", "https://records.example.invalid"), ("MAIL_SENT_FOLDER", "Sent")),
+        trial_credentials_complete=True)
+    transport = checked_transport(configured, tmp_path)
+    _outgoing(transport, text, "t-q8w7e6r5t4y3u2i1o0p9")
+    # 秘密本身仍拦：网址整值、长 cookie 的片段。
+    for leak in ("见 https://records.example.invalid 。", "片段 session-fragment"):
+        with pytest.raises(Exception):
+            _outgoing(transport, leak, "t-q8w7e6r5t4y3u2i1o0p9")
+
+
 def test_single_connection_callback_then_disabled_cli_recovery(tmp_path, monkeypatch):
     import sqlite3
     from threading import Event

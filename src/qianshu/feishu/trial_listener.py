@@ -85,6 +85,9 @@ def send_trial_message(transport, content, request_id, card, check):
     return response.data.message_id
 
 
+_FRAGMENT = 8  # 与 Outlet.configure 的片段宽度一致
+
+
 def checked_transport(settings, private_dir=None):
     guard = Outlet()
     credentials = {"FEISHU_APP_ID": settings.app_id, "FEISHU_APP_SECRET": settings.app_secret,
@@ -114,7 +117,12 @@ def checked_transport(settings, private_dir=None):
                 complete = False
         except (OSError, Stop, ValueError, KeyError, TypeError, RecursionError):
             complete = False
-    guard.configure(credentials)
+    # 网址按整值核对（与转交脱敏 exact_urls 一致）：网址前缀「https://」等公共片段会命中每个飞书请求地址，
+    # 按 8 字片段登记会把出卡档的全部群消息拦下（G572）。
+    urls = set(settings.handoff_sensitive_urls) | {
+        value for key, value in settings.trial_credentials if isinstance(key, str) and key.endswith("_URL")}
+    guard.configure({owner: value for owner, value in credentials.items() if value not in urls})
+    guard.credentials.update({owner: value for owner, value in credentials.items() if value in urls})
     lock = Lock()
     current = ContextVar("trial_outlet")
 
@@ -154,7 +162,8 @@ def checked_transport(settings, private_dir=None):
             for item in value:
                 check_content(item)
         elif isinstance(value, str):
-            if any(secret and secret in value for raw in guard.credentials.values()
+            # 短于片段宽度的值（如统计用 cookie「1」、文件夹名）不是可识别的秘密，与片段检查同一下限（G572）。
+            if any(len(secret) >= _FRAGMENT and secret in value for raw in guard.credentials.values()
                    for secret in (raw, raw.strip())):
                 raise OutletConflict()
 

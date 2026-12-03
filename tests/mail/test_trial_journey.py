@@ -894,7 +894,7 @@ def test_multipart_container_roles_follow_fetched_sections(journey, extension):
     assert trial.store.batch(1, 1)[3] and "含 1 个附件" in str(cards)
 
 
-@pytest.mark.parametrize("changed", ["TEXT", "1", "2", "HEADER", "structure", "generation", "seen"])
+@pytest.mark.parametrize("changed", ["TEXT", "1", "2", "HEADER", "structure", "generation"])
 def test_parse_reread_mismatch_freezes_before_http(journey, changed):
     parts = mixed(("plain", "BODY_A"), ("html", "<p>other</p>"))
     parts.tree[-3] = b"RELATED"
@@ -903,8 +903,6 @@ def test_parse_reread_mismatch_freezes_before_http(journey, changed):
     trial, inbox, requests, cards = journey(parts, "是")
     if changed == "generation":
         inbox.generation += 1
-    elif changed == "seen":
-        inbox.seen.add(2)
     elif changed == "structure":
         parts.tree[-2] = [b"START", b"<other>"]
     elif changed == "HEADER":
@@ -914,6 +912,15 @@ def test_parse_reread_mismatch_freezes_before_http(journey, changed):
     trial.poll()
     assert trial.box()["state"] == "frozen" and len(requests) == 1
     assert not any(card for card, _ in cards)
+
+
+def test_parse_reread_after_human_opened_still_cards(journey):
+    # G572：分拣后人工在邮箱里打开过（已读位从未读变已读），出卡阶段照常解析出卡，不冻结。
+    trial, inbox, requests, cards = journey(synthetic(2, "CURRENT"), "是")
+    inbox.seen.add(2)
+    trial.poll()
+    assert trial.box()["state"] != "frozen" and len(requests) == 2
+    assert any(card for card, _ in cards) and inbox.seen == {1, 2}
 
 
 @pytest.mark.parametrize("second", [False, True])
