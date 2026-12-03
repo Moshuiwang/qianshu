@@ -131,6 +131,9 @@ _PARALLEL = re.compile(r"^\s*([A-Za-z]+(?:\s*(?:/|&|、|和|and|,|，|\+)\s*[A-Z
 _PLATFORM_SPLIT = re.compile(r"\s*(?:/|&|、|和|and|,|，|\+)\s*")
 
 
+_LINE_PARALLEL = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]+(?:\s*(?:/|&|、|和|,|，|\+)\s*[A-Za-z]+)+(?![A-Za-z0-9])")
+
+
 def tier_wording(name: str | None) -> bool:
     key = normalize_package_name(name or "")
     return any(word in key for word in TIER_WORDS)
@@ -187,15 +190,19 @@ def resolve_offer(rows: tuple[Offer, ...], name: str, kind: str, day: date, *,
         else (stripped, "stripped")
     if len(hits) > 1:
         return None, "ambiguous"
+    if alias_name and len(alias) != 1:
+        # 别名登记的目标不在售（或不唯一）：按与命中不一致处理，两边都不采用（收敛轮 3）。
+        return None, "ambiguous"
     if hits:
         # 别名与唯一命中不一致时两边都不采用。
         return (hits[0], how) if not alias or alias == hits else (None, "ambiguous")
-    return (alias[0], "alias") if len(alias) == 1 else (None, "none")
+    return (alias[0], "alias") if alias else (None, "none")
 
 
 def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callable[[], PackageLevels],
                      rules: CompanyRules, today: date | None, aliases: PackageAliases | None = None,
-                     hints: list[str] | None = None) -> tuple[str, ...]:
+                     hints: list[str] | None = None, quote_lines: Sequence[str] = ()) -> tuple[str, ...]:
+    """quote_lines：节目包每条引文在原文中所在的整行，用来核对原文写出的并列平台是否全部进了结果。"""
     result = results["packages"]
     candidates = ()
 
@@ -283,8 +290,8 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
                 if gift_name is None:
                     return pending("gift_package_required")
                 base, how = lookup(gift_name, current=False)
-                # 并列写法的每一对、以及未写前缀而按尾段命中的受赠包，都须与当前包同平台。
-                if base is not None and (parallel or how == "stripped") and platform_of(base) != platform_of(current):
+                # 受赠包一律须与当前包同平台，申请明写了其他平台前缀也待核（6.2，收敛轮 1）。
+                if base is not None and platform_of(base) != platform_of(current):
                     return pending("gift_platform_mismatch")
             gift = copy_for(rows, base, day) if base else None
             if gift is None:
@@ -292,10 +299,17 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
             selected.append(PackageRow(current_package=current.name, gift_package=gift.name))
         if len(pairs) > 1:
             adjusted.append(EXPANDED_HINT.format(raw=row.current_package, names="、".join(resolved)))
+    covered = {row.current_package.split("_", 1)[0].casefold() for row in selected}
+    for line in quote_lines:
+        for match in _LINE_PARALLEL.finditer(line):
+            tokens = [token.casefold() for token in _PLATFORM_SPLIT.split(match.group(0)) if token]
+            # 引文所在整行写了并列平台（含本公司平台）时，每个平台都须进结果（收敛轮 2）。
+            if any(token in prefixes for token in tokens) and not set(tokens) <= covered:
+                return pending("package_platform_incomplete")
     results["packages"] = accept(result, selected, ValueSource.LOOKUP, rule="6.2.R6",
                                  inputs=("benefit_type", "company", "start_date", "packages"))
-    if tiers is not None and not can_use_absence(tiers) and not verified_value(tiers):
-        # 档位与具体包混列：档位待确认时整项待核，已查实的行保留供人工查看。
+    if tiers is not None and not can_use_absence(tiers):
+        # 本条有任何档位声明（不论状态）：整项待核，已查实的行保留供人工查看（收敛轮 4）。
         results["packages"] = issue(results["packages"], "package_tiers_unresolved")
     if adjusted and hints is not None:
         # 不自动补行：按申请所列行建单，提醒提交前核对。

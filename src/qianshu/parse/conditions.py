@@ -29,6 +29,17 @@ def _policy_text(policy: Policy, review: EvidenceReview, results: dict[str, Fiel
     return "\n".join(parts)
 
 
+def policy_body(policy: Policy, review: EvidenceReview) -> str:
+    """本条主段与续段原文。"""
+    parts = []
+    for span in (policy.main, *policy.continuations):
+        corrected = review.corrected_span(span) or span
+        block = review.sources.blocks.get(corrected.source_id)
+        if block is not None and 0 <= corrected.start < corrected.end <= len(block.text):
+            parts.append(block.text[corrected.start:corrected.end])
+    return "\n".join(parts)
+
+
 def matched_phrases(text: str) -> list[str]:
     compact = "".join(text.split())
     return [phrase for phrase in CONDITION_PHRASES if phrase in compact]
@@ -46,8 +57,9 @@ def shared_hits(policies: Sequence[Policy], review: EvidenceReview) -> list[str]
         text = list(block.text)
         for start, end in covered.get(block_id, ()):
             for index in range(max(start, 0), min(end, len(text))):
-                text[index] = "\n"
-        for piece in "".join(text).split("\n"):
+                text[index] = "\0"
+        # 只在政策范围处断开；换行和空白在 matched_phrases 里去掉后再匹配（收敛轮 6）。
+        for piece in "".join(text).split("\0"):
             hits.extend(matched_phrases(piece))
     return list(dict.fromkeys(hits))
 

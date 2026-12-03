@@ -110,7 +110,7 @@ def decode_company_ids(data: bytes) -> dict[str, str]:
             mapping[number] = company_id
         return mapping
     except (UnicodeError, ValueError, csv.Error):
-        _LOG.warning("公司编号对照表无效，别名表只按公司内部编号直接查")
+        _LOG.warning("公司编号对照表格式无效")
         return {}
 
 
@@ -175,14 +175,18 @@ def load_package_aliases(path: Path = DEFAULT_ALIASES_FILE,
         _LOG.warning("节目包别名表 sha256 与登记值不符或未登记，拒绝加载，只做包名归一匹配")
         return PackageAliases()
     aliases = decode_package_aliases(data)
-    if not aliases.by_company or company_ids_path is None:
+    if not aliases.by_company:
         return aliases
+    # 对照表决定别名归到哪家公司：缺失、读失败、未登记、不符或无效时，别名表整张不用（收敛轮 7）。
     try:
-        ids_data = company_ids_path.read_bytes()
+        ids_data = company_ids_path.read_bytes() if company_ids_path is not None else None
     except OSError:
-        return aliases
-    if hashlib.sha256(ids_data).hexdigest() != pins.get(company_ids_path.name, ""):
-        # 对照表决定别名归到哪家公司，未钉定时别名表整体不用。
-        _LOG.warning("公司编号对照表 sha256 与登记值不符或未登记，节目包别名表拒绝加载，只做包名归一匹配")
+        ids_data = None
+    if ids_data is None or hashlib.sha256(ids_data).hexdigest() != pins.get(company_ids_path.name, ""):
+        _LOG.warning("公司编号对照表缺失、读失败或 sha256 与登记值不符，节目包别名表拒绝加载，只做包名归一匹配")
         return PackageAliases()
-    return PackageAliases(aliases.by_company, decode_company_ids(ids_data))
+    ids = decode_company_ids(ids_data)
+    if not ids:
+        _LOG.warning("公司编号对照表无效，节目包别名表拒绝加载，只做包名归一匹配")
+        return PackageAliases()
+    return PackageAliases(aliases.by_company, ids)

@@ -44,10 +44,10 @@ def test_unprefixed_gift_only_on_other_platform_is_pending():
     assert pending(run(body, reply, offers=levels("XA_Gold", "XB_Gold", "XA_Silver")))
 
 
-def test_explicit_prefixed_gift_on_other_platform_is_kept():
+def test_explicit_prefixed_gift_on_other_platform_is_pending():
+    # 收敛轮 1：跨平台一律待核，申请明写前缀也不例外（6.2）。
     body, reply = package_case("升级权益", [("XB_Gold", "XA_Silver")], ["XB_Gold 升 XA_Silver"])
-    draft = run(body, reply, offers=levels("XB_Gold", "XA_Silver"))
-    assert pairs_of(draft) == [("XB_Gold", "XA_Silver_copy")]
+    assert pending(run(body, reply, offers=levels("XB_Gold", "XA_Silver")))
 
 
 # ---------- 2. 尾段匹配只剥一段平台前缀 ----------

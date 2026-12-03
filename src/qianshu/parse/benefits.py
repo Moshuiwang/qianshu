@@ -55,8 +55,11 @@ UPGRADE_GIFT_HINT = "赠送天数按原文「升级覆盖整个充值期」取�
 # Q3 只认这几类明示写法；时长写法用于识别充值时长引文与明示赠送时长。
 _COVER_WORDING = re.compile(r"(?:整个|全部|整段)充值(?:期|周期)|覆盖充值(?:期|周期|时长)"
                             r"|与充值(?:期|周期|时长|天数)(?:相同|一致)|充多[久长]升多[久长]")
-_DURATION = r"[0-9０-９一二两三四五六七八九十百]+\s*(?:个)?\s*(?:天|日|周|星期|月)"
+_DURATION = r"[0-9０-９一二两三四五六七八九十百半]+\s*(?:个)?\s*(?:天|日|周|星期|月|年)"
 _HAS_DURATION = re.compile(_DURATION)
+# 本条原文里的时长表达；日期（年月日连写、2099-01-10）不算。
+_ANY_DURATION = re.compile(r"(?<![年月0-9０-９\-/.])" + _DURATION + r"(?!\s*[0-9０-９一二三四五六七八九十])")
+_COVER_LIMITERS = ("不", "非", "仅", "只", "前", "部分")
 _GIFT_DURATION = re.compile(r"(?:送|赠|免费看|多看|加看|额外看)\s*" + _DURATION)
 ADJUSTMENT_HINTS = {
     _MONTH_HINT, _DOWNGRADE_HINT, *DEFAULT_HINTS.values(),
@@ -261,6 +264,7 @@ def _resolve_amount(results: dict[str, FieldResult], rate: TariffRate | None) ->
 
 def apply_benefit_rules(
     results: dict[str, FieldResult], catalog: BenefitCatalog, today: date | None, reported: set[str],
+    policy_text: str | None = None,
 ) -> list[str]:
     hints = []
     benefit = results["benefit_type"]
@@ -290,8 +294,16 @@ def apply_benefit_rules(
         recharge_texts = {quote.text for quote in recharge.evidence}
         gift_texts = [quote.text for quote in gift.evidence]
         related = [*gift_texts, *recharge_texts, *(quote.text for quote in results["benefit_type"].evidence)]
+        covers = [text for text in gift_texts if _COVER_WORDING.search(text)]
         quoted = (any(text in recharge_texts and _HAS_DURATION.search(text) for text in gift_texts)
-                  and any(_COVER_WORDING.search(text) for text in gift_texts))
+                  and bool(covers) and not any(word in text for text in covers for word in _COVER_LIMITERS))
+        if quoted and policy_text is not None:
+            # 白名单（收敛轮 5）：充值时长引文各只含一个时长，本条原文除这些引文外不得再有任何天数或时长。
+            rest = policy_text
+            for text in recharge_texts:
+                rest = rest.replace(text, "\n")
+            quoted = (all(len(_ANY_DURATION.findall(text)) == 1 for text in recharge_texts)
+                      and not _ANY_DURATION.search(rest))
         if (kind == "升级权益" and verified_value(recharge) and recharge.value == gift.value and quoted
                 and not any(_GIFT_DURATION.search(text) for text in related)):
             hints.append(UPGRADE_GIFT_HINT)

@@ -260,7 +260,8 @@ def test_tier_optional_parts_only_affect_tier(tmp_path, missing):
         assert draft.package_tier_candidates and draft.tier_field.uncertainty is None
     else:
         assert draft.tier_field.uncertainty and not draft.package_tier_candidates
-    if missing in {"package_tiers", "none", "platform"}:
+    # 收敛轮 4：本条有任何档位声明（不论状态）都使节目包整项待核。
+    if missing == "package_tiers":
         assert draft.packages.uncertainty is None and draft.packages.value[0].current_package == NAMES[0]
     else:
         # 档位仍待核：整个节目包字段待核，已查实的行留给人工查看（#221 审核修复 5）。
