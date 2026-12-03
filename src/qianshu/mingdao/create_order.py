@@ -144,8 +144,8 @@ def owner_label(owner):
     if isinstance(owner, str):
         return owner
     if isinstance(owner, tuple) and owner and isinstance(owner[0], str):
-        if owner[0] == "setting" and len(owner) == 3 and isinstance(owner[2], str):
-            return "setting:" + owner[2]
+        if owner[0] in ("setting", "handoff") and len(owner) == 3 and isinstance(owner[2], str):
+            return owner[0] + ":" + owner[2]
         return owner[0]
     return "other"
 
