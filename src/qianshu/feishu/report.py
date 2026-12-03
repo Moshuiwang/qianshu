@@ -20,6 +20,15 @@ SendResult = Literal["sent", "blocked", "failed"]
 
 # ---- 事件 ----
 
+
+@dataclass(frozen=True, kw_only=True)
+class BatchNotes:
+    """批次附注（G622）：测试单日期平移与规则放宽。shift_days 为 None 表示未平移。"""
+    shift_days: int | None = None
+    original_start: str = ""
+    original_end: str = ""
+    adjustments: tuple[str, ...] = ()
+
 @dataclass(frozen=True)
 class ItemValues:
     """演练单封报告里的一条政策：拟写入值与只读核对结果。"""
@@ -31,7 +40,7 @@ class ItemValues:
 
 
 @dataclass(frozen=True)
-class DrillReport:
+class DrillReport(BatchNotes):
     """单封演练报告（私有目录，不发群）。reply 为回复新写部分。"""
     country: str
     reply: str
@@ -58,7 +67,7 @@ class CreatedItem:
 
 
 @dataclass(frozen=True)
-class Created:
+class Created(BatchNotes):
     items: tuple[CreatedItem, ...]
     archive_url: str = ""
 
@@ -70,7 +79,7 @@ class UnbuiltItem:
 
 
 @dataclass(frozen=True)
-class Unbuilt:
+class Unbuilt(BatchNotes):
     items: tuple[UnbuiltItem, ...]
     reply: str = ""                                   # 回复新写部分（可空）
     fields: tuple[tuple[str, str], ...] = ()          # 需要补充或核对的申请字段（可空）
@@ -92,7 +101,7 @@ class WrongWriteHalt:
 
 
 @dataclass(frozen=True)
-class TestOrder:
+class TestOrder(BatchNotes):
     name: str
     created: bool
     url: str = ""
@@ -142,8 +151,21 @@ def _bullet(lines):
     return "\n".join(f"- {line}" for line in lines)
 
 
+def _notes(event, clean, bullet="- "):
+    lines = []
+    if isinstance(event, BatchNotes) and event.shift_days is not None:
+        lines.append(f"测试单：日期整体平移 {event.shift_days} 天（原始 {event.original_start}–{event.original_end}）")
+    if isinstance(event, BatchNotes) and event.adjustments:
+        lines.append("自动调整：\n" + "\n".join(bullet + clean(a) for a in event.adjustments))
+    return lines
+
+
 def format_message(event, clean: Callable[[str], str]) -> str:
     """群消息正文（不含 @）。clean 为遮盖函数，作用于申请来源的文字。"""
+    return "\n".join([_body(event, clean), *_notes(event, clean)])
+
+
+def _body(event, clean):
     match event:
         case DrillSummary():
             parts = [f"演练汇总（演练，未写入）：回放 {event.replayed} 封，对应不上 {event.unmatched} 封。"]
@@ -203,6 +225,9 @@ def format_drill_report(report: DrillReport, clean: Callable[[str], str]) -> str
     lines = ["# 演练报告（演练，未写入）", "", f"- 国家：{clean(report.country)}"]
     if report.attachments_unresolved:
         lines.append("- 附件未解析")
+    notes = _notes(report, clean)
+    if notes:
+        lines += [""] + notes
     lines += ["", "## 回复新写部分", "", clean(report.reply), ""]
     for number, item in enumerate(report.items, 1):
         lines += [f"## 政策 {number}：{clean(item.name)}", "",

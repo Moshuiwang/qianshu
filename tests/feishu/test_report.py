@@ -130,3 +130,23 @@ def test_send_failure_not_retried():
     rep = r.Reporter(boom, OutletGuard(()), _OWNER, Config({}))
     assert rep.report(r.ResultUnknown("存档")) == "failed"
     assert len(calls) == 1
+
+
+def test_test_order_date_shift_line():
+    rep, sent = _reporter()
+    rep.report(r.TestOrder("【测试】示例政策_08", True, _MD + "8", True, shift_days=30,
+                           original_start="2030-01-01", original_end="2030-01-31"))
+    assert sent == [f"测试单「【测试】示例政策_08」已建：{_MD}8；已删除，回读确认记录不存在。\n"
+                    "测试单：日期整体平移 30 天（原始 2030-01-01–2030-01-31）"]
+
+
+def test_adjustments_listed_and_omitted_when_empty():
+    rep, sent = _reporter()
+    items = (r.CreatedItem("示例政策_09", _MD + "9"),)
+    rep.report(r.Created(items, adjustments=("互斥组按默认填是", "开始日期早于今日，按今日")))
+    rep.report(r.Created(items, adjustments=()))
+    assert sent[0] == (f"已建单 1 条（新建状态，待人工提交）：\n- 示例政策_09：{_MD}9\n"
+                       "自动调整：\n- 互斥组按默认填是\n- 开始日期早于今日，按今日")
+    assert "自动调整" not in sent[1]
+    md = rep.drill_report(r.DrillReport("区域甲", "同意", (), adjustments=("互斥组按默认填是",)))
+    assert "自动调整：\n- 互斥组按默认填是" in md
