@@ -103,20 +103,21 @@ class Recovery:
             raise Hold()
         with self.covered_snapshot(mailbox, snapshot) as uids:
             entries = []
-            seen_flags = {}
             if action == "rebuild":
                 for uid in uids:
                     if not self.enabled():
                         raise Hold()
+                    seen = None
                     try:
                         seen = mailbox.read_seen(uid)
-                        seen_flags[uid] = seen
                         item, _ = read_segmented(mailbox, uid, seen)
                     except MailError:
                         item = MailItem(None, None, None, None, {})
+                    # 每封读完立即核对本次读信前后已读位未变（机器人只读）。整箱重建可达数小时，
+                    # 期间人工打开其他信属正常，不再在全部读完后统一比对、作废整轮（G576）。
+                    if seen is not None:
+                        mailbox.check_seen(uid, seen)
                     entries.append((uid, replace(item, fields={})))
-            for uid, seen in seen_flags.items():
-                mailbox.check_seen(uid, seen)
         if action == "check_legacy":
             store.check_legacy(scope, validity, next_uid, uids)
         else:
