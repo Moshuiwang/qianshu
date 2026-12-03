@@ -1741,3 +1741,30 @@ def test_interval_shape_error_still_freezes(tmp_path, monkeypatch, caplog):
         trial.poll()
     assert trial.box()["state"] == "frozen" and trial.box()["reason"] == "mapping"
     assert "E-TRIAL-FREEZE 原因=mapping 位置=scan 异常类型=MailError" in caplog.text
+
+
+@pytest.mark.parametrize("reply,unavailable", [
+    ("no", True), ("oserror", True), ("index", False)])
+def test_checked_classifies_transport_failures_only(reply, unavailable):
+    # 生产触发链：服务器回 NO、连接断开归为连接层读不到；回包解析异常仍是形状问题（G588）。
+    def call():
+        if reply == "no":
+            return "NO", [b"busy"]
+        raise OSError() if reply == "oserror" else IndexError()
+    with pytest.raises(MailError) as caught:
+        ReadOnlyMailbox._checked(call)
+    assert isinstance(caught.value, MailUnavailable) is unavailable
+
+
+@pytest.mark.parametrize("search,listed", [("unavailable", True), ("shape", False), ("gone", False)])
+def test_still_listed_branches(search, listed):
+    from qianshu.mail.trial import Trial
+
+    class Box:
+        def interval(self, first, last):
+            if search == "unavailable":
+                raise MailUnavailable("synthetic")
+            if search == "shape":
+                raise MailError("synthetic")
+            return ()
+    assert Trial.still_listed(Box(), 5) is listed

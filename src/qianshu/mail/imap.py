@@ -76,8 +76,11 @@ class ReadOnlyMailbox:
     def _checked(call: Callable, *args, **kwargs) -> list:
         try:
             status, data = call(*args, **kwargs)
-        except (imaplib.IMAP4.error, OSError, TypeError, IndexError, ValueError, OverflowError):
+        except (imaplib.IMAP4.error, OSError):
             raise MailUnavailable("IMAP 读取失败。") from None
+        except (TypeError, IndexError, ValueError, OverflowError):
+            # 回包解析类异常不算连接层读不到，照旧按形状问题处理（G588 审核 P2-2）。
+            raise MailError("IMAP 读取失败。") from None
         if status != "OK":
             raise MailUnavailable("IMAP 读取被服务器拒绝。")
         if not isinstance(data, (list, tuple)):

@@ -228,16 +228,16 @@ class Trial:
                     try:
                         mailbox.check_seen(uid, seen)
                     except MailError as exc:
-                        if aborted is None:
+                        if aborted is None or not isinstance(exc, MailUnavailable):
                             self.store.freeze(self.scope, "seen", "check_seen", exc)
-                        # 本轮已因读不到中止（以 EXAMINE 只读方式打开，取信只用 BODY.PEEK）：核对读不到同属
-                        # 暂时不可读，下一轮重读时照常核对（G588）。
+                        # 本轮已因读不到中止时，核对本身连接层读不到同属暂时不可读，下一轮重读时照常核对；
+                        # 已读位确实变化仍冻结（G588 审核 P2-3）。
                         break
             if aborted is not None:
                 self.unreadable(aborted.where, aborted.__cause__)
 
     def unreadable(self, where, error):
-        """写入任何收信状态之前读不到邮箱：只计数，连续满 10 轮发一条不含内容的提示（G587）。"""
+        """连接层读不到邮箱且未推进水位或登记：只计数，连续满 10 轮发一条不含内容的提示（G587、G588）。"""
         self.unread += 1
         _LOG.warning("E-TRIAL-UNREADABLE 位置=%s 异常类型=%s 连续=%d", where,
                      type(error).__name__ if error is not None else "-", self.unread)
