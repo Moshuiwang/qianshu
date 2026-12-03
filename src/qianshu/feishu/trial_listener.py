@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from html import escape
@@ -49,7 +49,7 @@ class OutletUnavailable(CredentialConflict):
     """发送前无法核对已配置的凭据来源或检查器。"""
 
 
-def send_trial_message(transport, content, request_id, card, check):
+def send_trial_message(transport, content, request_id, card, check, fresh=False):
     if (not getattr(transport, "order_http", None) or transport.im.message is not transport.order_http
             or not callable(getattr(transport, "before_send", None))
             or not callable(getattr(transport, "trial_action", None))):
@@ -71,7 +71,7 @@ def send_trial_message(transport, content, request_id, card, check):
         token = await transport._tenant_token()
         return await transport.im.message.acreate(request, RequestOption.builder().tenant_access_token(token).build())
     try:
-        with transport.trial_action(claim):
+        with (transport.trial_action(claim, fresh=True) if fresh else transport.trial_action(claim)):
             response = asyncio.run(deliver())
     except CredentialConflict:
         raise
@@ -97,7 +97,7 @@ def checked_transport(settings, private_dir=None):
             credentials[str(i)] = value
     for index, (key, value) in enumerate(settings.trial_credentials):
         if credentials.get(key) != value:
-            credentials[("setting", index)] = value
+            credentials[("setting", index, key)] = value
     complete = settings.trial_credentials_complete
     for directory in dict.fromkeys((private_dir, settings.trial_login_dir)):
         if directory is None:
@@ -129,16 +129,18 @@ def checked_transport(settings, private_dir=None):
     urls = url_values - plain
     guard.configure({owner: value for owner, value in credentials.items() if value not in urls})
     guard.credentials.update({owner: value for owner, value in credentials.items() if value in urls})
+    # 兜底通知重试用：只含启动时登记的凭据，不带运行中累积的令牌（G581）。
+    pristine = deepcopy(guard)
     lock = Lock()
     current = ContextVar("trial_outlet")
 
     claim_message = ContextVar("trial_message_claim", default=None)
 
     @contextmanager
-    def action(claim=None):
+    def action(claim=None, fresh=False):
         claim_token = claim_message.set(claim)
-        # 复制动作状态，共享只追加的凭据和片段登记表。
-        token = current.set(copy(guard))
+        # 复制动作状态，共享只追加的凭据和片段登记表；fresh 时用启动时登记的独立副本。
+        token = current.set(deepcopy(pristine) if fresh else copy(guard))
         try:
             yield
         finally:
@@ -168,9 +170,10 @@ def checked_transport(settings, private_dir=None):
             for item in value:
                 check_content(item)
         elif isinstance(value, str):
-            if any(secret and secret in value for raw in guard.credentials.values()
-                   for secret in (raw, raw.strip())):
-                raise OutletConflict()
+            hit = [owner for owner, raw in guard.credentials.items()
+                   if any(secret and secret in value for secret in (raw, raw.strip()))]
+            if hit:
+                raise OutletConflict(hit)
 
     def check_reason(reason):
         with lock:
@@ -286,8 +289,9 @@ class Listener:
                     body = (mention(target, "配置负责人") + " " if target else "") + text
                 try:
                     send_trial_message(self.transport, body, row["uuid"], False, claim)
-                except CredentialConflict:
-                    _LOG.error("E-TRIAL-MANUAL")
+                except CredentialConflict as exc:
+                    _LOG.error("E-TRIAL-MANUAL 出口=notification:%s 类别=%s", row["kind"].split(":")[0],
+                               ",".join(getattr(exc, "labels", ())) or type(exc).__name__)
                     with j.db:
                         j.db.execute("UPDATE trial_notification SET status='blocked' WHERE uuid=?", (row["uuid"],))
                         if row["kind"] != "manual":
@@ -309,7 +313,9 @@ class Listener:
                             raise ValueError
                 try:
                     send_trial_message(self.transport, MANUAL_NOTICE, row["uuid"], False, claim_feedback)
-                except CredentialConflict:
+                except CredentialConflict as exc:
+                    _LOG.error("E-TRIAL-MANUAL 出口=feedback 类别=%s",
+                               ",".join(getattr(exc, "labels", ())) or type(exc).__name__)
                     with j.db:
                         j.db.execute("UPDATE trial_feedback SET status='blocked' WHERE uuid=?", (row["uuid"],))
                     continue

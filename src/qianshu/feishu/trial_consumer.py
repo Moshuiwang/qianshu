@@ -188,7 +188,18 @@ def assemble(args, settings, state, handoff_path, *, switches, connected, sensit
 
 
 @contextmanager
-def running(arguments, connected):
+def _log_to(path, sensitive):
+    """子进程日志落到 consumer.log（JSON，按已登记凭据脱敏）。此前只有 approval 日志器有文件，
+    E-TRIAL-* 与出口拦截都进了 /dev/null，三次事故只能靠排除法（G582）。"""
+    import logging
+    from qianshu.logs import _JsonFileHandler
+    root = logging.getLogger()
+    root.addHandler(_JsonFileHandler(str(path), sensitive))
+    if root.level > logging.INFO or root.level == logging.NOTSET:
+        root.setLevel(logging.INFO)
+
+
+def running(arguments, connected, log=None):
     env, business, config, switches, expected = arguments
     args = SimpleNamespace(env_file=Path(env), business_env_file=Path(business) if business else None,
                            mingdao_config=Path(config) if config else None, trial_switches=Path(switches))
@@ -196,6 +207,8 @@ def running(arguments, connected):
     if _fingerprint(settings.app_id, settings.tenant_key or "", settings.chat_id, str(path.absolute())) != expected:
         raise ValueError("E-TRIAL-DISABLED")
     consumer = Consumer(args, path, settings, connected)
+    if log is not None:
+        _log_to(log, consumer.listener.transport.sensitive_values)
     try:
         state = consumer.listener.path
         if state.with_suffix(".dirty").exists() and not state.exists():

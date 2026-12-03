@@ -139,9 +139,21 @@ _MANUAL_NOTICE = "未建单（凭据冲突），转人工处理"
 _outlet = ContextVar("create_order_outlet", default=None)
 
 
+def owner_label(owner):
+    """出口拦截日志用的凭据类别：只给键名或类别，不含值（令牌、cookie 的登记键里带值或路径）。"""
+    if isinstance(owner, str):
+        return owner
+    if isinstance(owner, tuple) and owner and isinstance(owner[0], str):
+        if owner[0] == "setting" and len(owner) == 3 and isinstance(owner[2], str):
+            return "setting:" + owner[2]
+        return owner[0]
+    return "other"
+
+
 class OutletConflict(CredentialConflict):
-    def __init__(self):
+    def __init__(self, owners=()):
         super().__init__(_LOCAL_CONFLICT)
+        self.labels = tuple(sorted({owner_label(owner) for owner in owners}))
 
 
 class Outlet:
@@ -181,11 +193,12 @@ class Outlet:
     def check_text(self, text, spans=()):
         for index in range(len(text) - 7):
             owners = self.fragments.get(text[index:index + 8])
-            if owners and owners.difference(
+            hit = owners and owners.difference(
                 owner for start, end, owner in spans if start <= index and index + 8 <= end
-            ):
+            )
+            if hit:
                 self.conflict = True
-                raise OutletConflict()
+                raise OutletConflict(hit)
 
     def credential_span(self, value, owner, start):
         credential = self.credentials.get(owner)
@@ -248,6 +261,13 @@ class Outlet:
 
     def check_sdk_fields(self, outlet, value):
         if outlet == "tenant_credential":
+            # 令牌换代（G581/G582）：飞书新旧令牌共用固定前缀，旧令牌对共有片段的登记改归新令牌，
+            # 否则换令牌后取令牌即冲突、此后全部外发被拦。旧令牌整值与其余片段照旧登记、照旧拦截。
+            for fragment in credential_fragments((value, value.strip()), 8):
+                owners = self.fragments.get(fragment)
+                if owners:
+                    owners.difference_update([owner for owner in owners
+                                              if isinstance(owner, tuple) and owner[0] == "tenant" and owner[1] != value])
             self.configure({("tenant", value): value})
             self.check(value, ("tenant", value))
             return

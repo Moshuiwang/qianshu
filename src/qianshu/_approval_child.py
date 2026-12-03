@@ -63,7 +63,7 @@ def run():
                 from .feishu.trial_consumer import running
                 life = select.poll()
                 life.register(channel, select.POLLHUP | select.POLLERR | select.POLLRDHUP)
-                consumer = stack.enter_context(running(hook[1:], lambda: not life.poll(0)))
+                consumer = stack.enter_context(running(hook[1:], lambda: not life.poll(0), log=directory / "consumer.log"))
                 signal.alarm(5)
             elif hook:
                 import runpy
