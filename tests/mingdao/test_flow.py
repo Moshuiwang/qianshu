@@ -320,10 +320,19 @@ def env():
     today = now.date()
     server = Server(today)
     cfg = config()
+    # 默认带网页只读客户端（标签、资费、公司现查）；传 web=None 走历史复用兜底。
+    fake = Web(today)
+    cfg["flow"]["web"] = {
+        "company": {**WEB_TABLES["company"], "columns": COMPANY_COLS},
+        "tag": {**WEB_TABLES["tag"], "columns": TAG_COLS},
+        "tariff": {**WEB_TABLES["tariff"], "columns": TARIFF_COLS},
+    }
+    fake.reader = lambda **kw: W.from_config(cfg["flow"], fake.token, relogin=fake.relogin,
+                                             transport=httpx.MockTransport(fake.handler), **kw)
 
     def make(**changes):
         options = dict(transport=httpx.MockTransport(server.official), connect=server.connection,
-                       clock=lambda: now.timestamp())
+                       clock=lambda: now.timestamp(), web=fake.reader())
         options.update(changes)
         return F.Flow(options.pop("config", cfg), official_token=TOKEN, official_app_id=APP, login_token=LOGIN,
                       options_data=OPTIONS, **options)
@@ -334,7 +343,7 @@ def env():
         set_country(result, COMPANY_A)
         return result
 
-    return SimpleNamespace(server=server, config=cfg, make=make, export=export, today=today)
+    return SimpleNamespace(server=server, config=cfg, make=make, export=export, today=today, web=fake)
 
 
 def only(results):
@@ -379,10 +388,10 @@ def test_plan_buildable_values_and_read_only(env):
     ("missing_field", "缺少可核证据"),
     ("no_type_history", "本公司缺该类型历史政策"),
     ("type_tie", "本公司该类型历史政策不唯一"),
-    ("no_company", "本公司缺历史政策"),
+    ("no_company", "本公司在公司表中查不到"),
     ("two_companies", "公司不确定：需申请人补充"),
     ("company_id_conflict", "本条公司ID不唯一"),
-    ("new_tag", "新标签，标签表无读权限"),
+    ("new_tag", "缺标签：需配置人先建"),
     ("no_package", "本条缺节目包"),
     ("no_option", "本条缺字段「多买多送」的选项"),
     ("same_name", "平台已有同名记录"),
@@ -409,13 +418,12 @@ def test_each_skip_reason(env, change, reason):
     elif change == "no_company":
         company = COMPANY_B
     elif change == "two_companies":
-        for row in server.history:
-            row["c_company"] = [{"sid": COMPANY_ID, "name": "别名公司甲"}]
-        server.history[1]["c_company"] = [{"sid": OTHER_COMPANY, "name": "别名公司乙"}]
+        env.web.tables["company"].append({"rowid": OTHER_COMPANY, "f_name_cn": COMPANY_A, "f_code": "AB",
+                                          "f_id": "202"})
     elif change == "company_id_conflict":
         server.history[1]["c_company_id"] = "202"
     elif change == "new_tag":
-        server.tags[H1] = [{"rowId": TAG_ID, "k_tagname": "合成标签 "}]   # 逐字不同即不复用
+        env.web.tables["tag"][0]["f_tag_name"] = "合成标签 "   # 逐字不同即查不到
     elif change == "no_package":
         server.package_rows = lambda row: [{"rowId": PKG_ROW, "k_cur": [{"sid": PKG_CUR, "name": "别的包"}],
                                             "k_gift": [{"sid": PKG_GIFT, "name": "合成当前包_copy"}],
@@ -441,11 +449,16 @@ def test_each_skip_reason(env, change, reason):
     assert env.server.counts["write"] == 0
 
 
+def stub_tags(lookup, context, names, end_date):
+    """替身标签查找（绕过兜底路径的 R8 拦截，单测其后的历史复用逻辑）。"""
+    return O.compact([{"sid": TAG_ID}]), tuple((name, None) for name in names)
+
+
 def test_two_companies_resolved_by_keyword_name(env):
     env.server.history[1]["c_company"] = [{"sid": OTHER_COMPANY, "name": "别的公司"}]
     env.server.history[1]["c_company_id"] = "202"
-    item = built(env)
-    cells = {c["controlId"]: c["value"] for c in item.controls}
+    result = only(env.make(web=None, tag_lookup=stub_tags).plan(env.export(), "正式", COMPANY_A))
+    cells = {c["controlId"]: c["value"] for c in result.item.controls}
     assert json.loads(cells["c_company"]) == [{"sid": COMPANY_ID}] and cells["c_company_id"] == "101"
 
 
@@ -460,12 +473,15 @@ def test_package_uses_latest_history_row(env):
     assert OLD_CUR in {c["controlId"]: c["value"] for c in item.controls}["c_pkgs"]
 
 
-def test_tag_reused_from_older_history_and_lookup_is_replaceable(env):
-    env.server.tags = {H1: [], H2: [{"rowId": TAG_ID, "k_tagname": "合成标签"}]}
-    env.server.history[0]["c_tags"] = 0
-    env.server.history[1]["c_tags"] = 1
-    item = built(env)
-    assert json.loads({c["controlId"]: c["value"] for c in item.controls}["c_tags"]) == [{"sid": TAG_ID}]
+def test_history_fallback_with_tags_not_built_r8(env):
+    """编排者裁定：无网页客户端时历史复用拿不到标签结束日期，R8 无法核对，有标签的条目一律不建。"""
+    result = only(env.make(web=None).plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "标签结束日期无法核对"
+    # 没有标签的条目不受影响（兜底标签查找对空标签返回空关联，不拦截）。
+    assert F.history_tags(None, None, [], "2026-12-31") == ("[]", ())
+
+
+def test_tag_lookup_is_replaceable(env):
     calls = []
 
     def table_lookup(lookup, context, names, end_date):
@@ -499,15 +515,15 @@ def tariff_env(env, monkeypatch):
 
 
 def test_tariff_reused_from_history(tariff_env):
-    item = built(tariff_env)
-    cells = {c["controlId"]: c["value"] for c in item.controls}
+    result = only(tariff_env.make(web=None, tag_lookup=stub_tags).plan(tariff_env.export(), "正式", COMPANY_A))
+    cells = {c["controlId"]: c["value"] for c in result.item.controls}
     assert json.loads(cells["c_tariff"]) == [{"sid": TARIFF_ID}]
     assert cells["c_amount_mode"] == '["opt_tariff"]'
 
 
 def test_new_tariff_row_not_built(tariff_env):
     tariff_env.server.history[1]["c_tariff"] = [{"sid": TARIFF_ID, "name": "合成当前包-月-套餐B"}]
-    result = only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A))
+    result = only(tariff_env.make(web=None, tag_lookup=stub_tags).plan(tariff_env.export(), "正式", COMPANY_A))
     assert isinstance(result, F.Skip) and "新资费行，资费表无读权限" in result.reason
 
 
@@ -518,7 +534,19 @@ def test_test_mode_skips_combination_list_and_prefixes_name(env):
     assert item.name == "【测试】合成政策甲" and item.is_test
     cells = {c["controlId"]: c["value"] for c in item.controls}
     assert cells["c_name"] == "【测试】合成政策甲"
-    assert cells["c_url"] == "https://placeholder.invalid/history-approval-1111"  # 附录 A3 照抄模板链接
+    assert cells["c_url"] == F.APPROVAL_PENDING and not item.approval_bound   # 合同 v1.2：同走 bind_approval
+
+
+def test_test_mode_never_writes_template_approval_link(env):
+    flow = env.make()
+    item = built(env, mode="测试")
+    template_link = env.server.history[0]["c_url"]
+    assert all(template_link not in c["value"] for c in item.controls)
+    assert isinstance(flow.create(item), F.Failed) and env.server.counts["create"] == 0   # 未绑定不建
+    bound = flow.bind_approval(item, "https://feishu.cn/docx/SyntheticTest1")
+    assert flow.create(bound) == F.Created(CREATED)
+    assert env.server.payload["c_url"] == "https://feishu.cn/docx/SyntheticTest1"
+    assert template_link not in json.dumps(env.server.payload, ensure_ascii=False)
 
 
 def test_test_mode_builds_at_most_one(env):
@@ -547,7 +575,7 @@ def test_multi_company_only_missing_one_skipped(env):
     b_export = env.export()
     set_country(b_export, COMPANY_B)
     b = only(env.make().plan(b_export, "正式", COMPANY_B))
-    assert isinstance(b, F.Skip) and b.reason.startswith("本公司缺")
+    assert isinstance(b, F.Skip) and b.reason.startswith("本公司")
     # 公司识别名到政策表「公司名称」查找值的全局映射（如国家名别称），从配置读取。
     env.config["flow"]["company_names"] = {COMPANY_B: COMPANY_A}
     b = only(env.make().plan(b_export, "正式", COMPANY_B))
@@ -613,9 +641,7 @@ def test_create_connect_failure_is_failed(env):
 
 def created_item(env, mode="测试", flow=None):
     flow = flow or env.make()
-    item = built(env, mode=mode)
-    if mode != "测试":
-        item = flow.bind_approval(item, "https://feishu.cn/docx/Synthetic1")
+    item = flow.bind_approval(built(env, mode=mode), "https://feishu.cn/docx/Synthetic1")
     assert flow.create(item) == F.Created(CREATED)
     return flow, item
 
@@ -748,15 +774,7 @@ class Web:
 
 @pytest.fixture
 def web(env):
-    fake = Web(env.today)
-    env.config["flow"]["web"] = {
-        "company": {**WEB_TABLES["company"], "columns": COMPANY_COLS},
-        "tag": {**WEB_TABLES["tag"], "columns": TAG_COLS},
-        "tariff": {**WEB_TABLES["tariff"], "columns": TARIFF_COLS},
-    }
-    fake.reader = lambda **kw: W.from_config(env.config["flow"], fake.token, relogin=fake.relogin,
-                                             transport=httpx.MockTransport(fake.handler), **kw)
-    return fake
+    return env.web
 
 
 def web_plan(env, web, export=None, mode="正式", **kwargs):
@@ -829,7 +847,7 @@ def test_g620_history_fallback_same_rule(env):
     for row in env.server.history:
         row["c_company"] = [{"sid": COMPANY_ID, "name": "别名公司甲"}]
     env.server.history[1]["c_company"] = [{"sid": OTHER_COMPANY, "name": "别名公司乙"}]
-    assert only(env.make().plan(env.export(), "正式", COMPANY_A)).reason == F.UNCERTAIN_COMPANY
+    assert only(env.make(web=None).plan(env.export(), "正式", COMPANY_A)).reason == F.UNCERTAIN_COMPANY
 
 
 def test_web_tariff_found_and_missing(tariff_env, web):
@@ -863,7 +881,7 @@ def test_checklist_combo_overrides_company_level(env):
 def test_history_row_with_empty_company_id_still_selected(env, web, with_web):
     """同公司按公司关联判定：最新一条历史的「公司ID」为空，仍被选为照抄来源与节目包来源；公司ID 取最近一条非空值。"""
     env.server.history[0]["c_company_id"] = None
-    flow = env.make(web=web.reader()) if with_web else env.make()
+    flow = env.make(web=web.reader()) if with_web else env.make(web=None, tag_lookup=stub_tags)
     item = only(flow.plan(env.export(), "正式", COMPANY_A)).item
     cells = {c["controlId"]: c["value"] for c in item.controls}
     assert cells["c_note"] == "模板备注值-1111"           # 照抄来源仍是公司ID为空的 H1

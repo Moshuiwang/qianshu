@@ -148,8 +148,8 @@ class Flow:
         # 表单级照抄来源的现查规则（S-0-5）：同公司 + 同政策类型 + 同优惠类型 + 状态「配置完成」，取创建时间最新 1 条。
         # 可替换：`template_rule(lookup, context, values, controls)` 返回 rowId；返回 None 时再用私有配置按公司登记的兜底。
         self.template_rule = template_rule or latest_same_type_done
-        # 标签查找接口：默认从同公司历史政策复用（全名逐字相同）；标签表有读权限后可替换为按表现查。
-        # 签名 `tag_lookup(lookup, context, names, end_date) -> 已编码的关联单元格`，缺失抛 Missing。
+        # 标签查找接口：有网页客户端时按全名现查标签表；没有时走兜底（有标签即「标签结束日期无法核对」，不建）。
+        # 签名 `tag_lookup(lookup, context, names, end_date) -> (已编码的关联单元格, ((全名, 创建时间), ...))`，缺失抛 Missing。
         self.tag_lookup = tag_lookup or default_tags
         # 网页只读客户端（web_read.WebReader，只放行公司、标签、资费三张表的两个读接口）；None 时全部走历史复用。
         self.web = web
@@ -312,13 +312,8 @@ class Flow:
             elif control == company_id_control:
                 encoded = shown = O.encode_cell(context.company_id, spec)
             elif control == approval_control:
-                if mode == "测试":
-                    # 附录 A3：测试单照抄模板链接。
-                    link = template.get(control)
-                    O.require(O.receipt(link) and urlsplit(link).scheme in ("http", "https"), "模板任务审批链接无效")
-                    encoded = O.encode_cell(link, spec)
-                else:
-                    encoded, shown = APPROVAL_PENDING, "（本批存档链接）"
+                # 合同 v1.2（G610）：各档一律由 bind_approval 写入本批存档链接，测试单也不照抄模板链接。
+                encoded, shown = APPROVAL_PENDING, "（本批存档链接）"
             elif key == "company":
                 encoded, shown = O.encode_cell([{"sid": context.company}], spec), values["company"]
             elif key == "user_tags":
@@ -359,8 +354,7 @@ class Flow:
         return O.draft_cell(value, spec)
 
     def bind_approval(self, item, url):
-        """正式 / 演练：存档成功后把本批存档链接写进任务审批链接（附录 A2）。测试单不改写。"""
-        O.require(not item.is_test, "测试单不得改写任务审批链接")
+        """存档成功后把本批存档链接写进任务审批链接（附录 A2；测试单同一条路，合同 v1.2、G610）。"""
         O.require(O.receipt(url) and urlsplit(url).scheme == "https" and bool(urlsplit(url).hostname),
                   "本批存档链接无效，停单")
         spec = self.config["fields"][item.approval_control]
@@ -568,11 +562,12 @@ def web_tags(lookup, context, names, end_date):
 
 
 def history_tags(lookup, context, names, end_date):
-    """兜底：同公司历史政策的标签关联里全名逐字相同的行（不做归一）。没出现过的新标签本条不建；R8 无法核对。"""
-    control = next(c for c, spec in lookup.config["fields"].items() if spec.get("draft") == "user_tags")
-    selected = [lookup.history_relation_id(context, control, name, "新标签，标签表无读权限") for name in names]
-    O.require(len({s.lower() for s in selected}) == len(selected), "不同用户标签对应同一条记录")
-    return O.compact([{"sid": s} for s in selected]), tuple((name, None) for name in names)
+    """兜底：同公司历史政策的标签关联里全名逐字相同的行（不做归一）。
+
+    历史复用拿不到标签结束日期，R8 无法核对，有标签的条目一律不建（编排者裁定）；没有标签的条目不受影响。"""
+    if names:
+        raise Missing("标签结束日期无法核对")
+    return O.compact([]), ()
 
 
 CHECKLIST_SCHEMA = "qianshu-country-checklist/2"
