@@ -1,25 +1,62 @@
 """多行节目包与 R6。同一政策的所有行均通过后才投影。"""
 
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import replace
-import re
 from datetime import UTC, date, datetime
 
 from qianshu.draft import PackageRow
 
 from .companies import CompanyRules
-from .evidence import accept, issue, verified_value
+from .evidence import accept, can_use_absence, issue, verified_value
 from .package_aliases import PackageAliases, normalize_package_name
 from .package_levels import Offer, PackageLevels, copy_for, unique_offer
 from .protocol import Evidence, FieldResult, RequestedPackage, RequestedTier, ValueSource
 
 
-def _quoted_name(name: str, quotes: Sequence[Evidence]) -> bool:
-    """包名须出现在引文里；只容大小写、空格、下划线与连字符的差别（Q1 归一），不容补写前缀。"""
+_NAME_SEPARATORS = " \t_-－—–"
+_JOINERS = " \t_-－—–/&、,，+和"
+
+
+def _name_pattern(name: str) -> re.Pattern[str]:
+    """按词界定位完整包名表达式；分隔符之间只容大小写、空格、下划线与连字符的差别。"""
+    parts: list[str] = []
+    for char in name:
+        if char in _NAME_SEPARATORS:
+            if parts and parts[-1] != "SEP":
+                parts.append("SEP")
+        elif char.isalnum():
+            parts.append(re.escape(char))
+        else:
+            parts.append(r"\s*" + re.escape(char) + r"\s*")
+    body = "".join(r"[\s_\-－—–]+" if part == "SEP" else part for part in parts)
+    return re.compile(rf"(?<![A-Za-z0-9]){body}(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+_TRAILING_PARALLEL = re.compile(r"[A-Za-z]+(?:\s*(?:/|&|、|和|and|,|，|\+)\s*[A-Za-z]+)+$")
+
+
+def _written_platform_before(text: str, prefixes: set[str]) -> bool:
+    """名称前紧挨着并列平台写法（不论是否本公司平台），或紧挨着一个本公司平台前缀，
+    说明原文写出的平台没进申报的名称。"""
+    rest = text.rstrip(_JOINERS)
+    if _TRAILING_PARALLEL.search(rest):
+        return True
+    match = re.search(r"(?<![A-Za-z0-9])([A-Za-z]+)$", rest)
+    return bool(match) and match.group(1).casefold() in prefixes
+
+
+def _quoted_name(name: str, quotes: Sequence[Evidence], prefixes: set[str] | None = None) -> bool:
+    """包名须按词界完整出现在引文里（Q1、#225 规则 5）。给了本公司平台前缀时，
+    原文在名称前显式写出的平台（含并列写法）必须包含在申报的名称里，否则不算有据。"""
     if not name or name.strip() != name:
         return False
-    key = normalize_package_name(name)
-    return any(name in quote.text or (key and key in normalize_package_name(quote.text)) for quote in quotes)
+    pattern = _name_pattern(name)
+    for quote in quotes:
+        for match in pattern.finditer(quote.text):
+            if prefixes is None or not _written_platform_before(quote.text[:match.start()], prefixes):
+                return True
+    return False
 
 
 class _PendingRows(list[RequestedPackage]):
@@ -99,46 +136,61 @@ def tier_wording(name: str | None) -> bool:
     return any(word in key for word in TIER_WORDS)
 
 
-def expand_platforms(name: str, rows: tuple[Offer, ...]) -> list[str] | None:
-    """「DTT/DTH 某包」类并列平台写法展开成每个平台一个名字（#225 规则 5）。
-    平台以本公司销售品名的首段为准，不用全局平台表；不是并列写法时返回 None。"""
-    match = _PARALLEL.match(name)
+def company_prefixes(rows: tuple[Offer, ...]) -> set[str]:
+    """本公司销售品名首段（下划线前）即平台前缀，不用全局平台表。"""
+    return {row.name.split("_", 1)[0].casefold() for row in rows if "_" in row.name}
+
+
+def platform_of(offer: Offer) -> str | None:
+    return offer.name.split("_", 1)[0].casefold() if "_" in offer.name else None
+
+
+def expand_platforms(name: str | None, rows: tuple[Offer, ...]) -> dict[str, str] | None:
+    """「DTT/DTH 某包」类并列平台写法按平台展开（#225 规则 5）：平台（小写）-> 该平台的名字。
+    不是并列写法时返回 None。"""
+    match = _PARALLEL.match(name or "")
     if match is None:
         return None
-    prefixes = {row.name.split("_", 1)[0].casefold() for row in rows if "_" in row.name}
+    prefixes = company_prefixes(rows)
     platforms = [token for token in _PLATFORM_SPLIT.split(match.group(1)) if token]
     if len(platforms) < 2 or any(token.casefold() not in prefixes for token in platforms):
         return None
-    return [f"{token} {match.group(2).strip()}" for token in platforms]
+    if len({token.casefold() for token in platforms}) != len(platforms):
+        return None
+    return {token.casefold(): f"{token} {match.group(2).strip()}" for token in platforms}
+
+
 ALIAS_HINT = "简称 {raw} 按别名表取 {name}"
 NORMALIZED_HINT = "包名 {raw} 按销售品表归一取 {name}"
 
 
 def resolve_offer(rows: tuple[Offer, ...], name: str, kind: str, day: date, *,
                   aliases: PackageAliases | None = None, number: str | None = None) -> tuple[Offer | None, str]:
-    """按逐字名、归一名、别名表依次唯一查实。返回 (销售品, 方式)，方式为 exact / normalized / alias。
+    """返回 (销售品, 方式)，方式为 exact / normalized / stripped / alias / ambiguous / none。
 
-    归一名先按完整名比；完整名无命中时（申请未写平台等前缀），只在同公司在售同类包里按名称尾段唯一命中。
-    别名表只按本公司查，与归一结果不一致时不采用任何一方。
+    在同公司在售同类包的全集上数命中（同平台多条同名记录也算歧义）：先按归一后的完整名；
+    完整名无命中时，只剥掉一段本公司平台前缀后比对（更深的简称只走别名表）。
+    当前已有多个候选时一律待核，别名不能消除歧义；别名只在归一无命中时使用。
     """
-    exact = unique_offer(rows, name, kind, day)
-    if exact is not None:
-        return exact, "exact"
     key = normalize_package_name(name)
     if not key:
         return None, "none"
-    active = [row for row in rows if row.active(day) and row.kind == kind
-              and unique_offer(rows, row.name, kind, day) is row]
-    matches = [row for row in active if normalize_package_name(row.name) == key]
-    if not matches:
-        matches = [row for row in active if normalize_package_name(row.name).endswith("_" + key)]
+    active = [row for row in rows if row.active(day) and row.kind == kind]
     alias_name = aliases.lookup(number, name) if aliases is not None else None
-    alias = unique_offer(rows, alias_name, kind, day) if alias_name else None
-    if len(matches) == 1 and (alias is None or alias is matches[0]):
-        return matches[0], "normalized"
-    if alias is not None and (not matches or alias in matches):
-        return alias, "alias"
-    return None, "none"
+    alias = [row for row in active if normalize_package_name(row.name) == normalize_package_name(alias_name)] \
+        if alias_name else []
+    full = [row for row in active if normalize_package_name(row.name) == key]
+    prefixes = company_prefixes(rows)
+    stripped = [row for row in active if "_" in row.name and row.name.split("_", 1)[0].casefold() in prefixes
+                and normalize_package_name(row.name.split("_", 1)[1]) == key]
+    hits, how = (full, "exact" if len(full) == 1 and full[0].name == name else "normalized") if full \
+        else (stripped, "stripped")
+    if len(hits) > 1:
+        return None, "ambiguous"
+    if hits:
+        # 别名与唯一命中不一致时两边都不采用。
+        return (hits[0], how) if not alias or alias == hits else (None, "ambiguous")
+    return (alias[0], "alias") if len(alias) == 1 else (None, "none")
 
 
 def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callable[[], PackageLevels],
@@ -177,40 +229,44 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
     candidates = _candidates(rows, tiers.value, day) if verified_tier else ()
     if not verified_value(result):
         return pending("package_tier_pending", unlooked_up=True)
+    prefixes = company_prefixes(rows)
     for row in result.value:
-        if not _quoted_name(row.current_package, result.evidence):
+        if not _quoted_name(row.current_package, result.evidence, prefixes):
             return pending("package_name_missing_evidence", unlooked_up=True)
         if (benefit.value in ("升级权益", "特价优惠") and row.gift_package is not None
-                and not _quoted_name(row.gift_package, result.evidence)):
+                and not _quoted_name(row.gift_package, result.evidence, prefixes)):
             return pending("package_name_missing_evidence", unlooked_up=True)
     selected = []
     seen = set()
     adjusted: list[str] = []
 
-    def lookup(raw: str, *, current: bool) -> Offer | None:
+    def lookup(raw: str, *, current: bool) -> tuple[Offer | None, str]:
         # 别名只说明简称指哪个包，不说明它在申请里的位置：只在「当前节目包」位置按别名表取包（#225）。
         offer, how = resolve_offer(rows, raw, "基本", day, aliases=aliases if current else None, number=number)
-        if offer is not None and how != "exact":
+        if offer is not None and how not in ("exact", "ambiguous", "none"):
             adjusted.append((ALIAS_HINT if how == "alias" else NORMALIZED_HINT).format(raw=raw, name=offer.name))
-        return offer
+        return offer, how
 
-    def expanded(row: RequestedPackage) -> list[tuple[str, str | None]] | None:
+    def expanded(row: RequestedPackage) -> list[tuple[str, str | None, bool]] | None:
+        """按平台名配对（不按下标）。第三项为是否来自并列写法。"""
         currents = expand_platforms(row.current_package, rows)
+        gifts = expand_platforms(row.gift_package, rows)
         if currents is None:
-            return [(row.current_package, row.gift_package)]
-        gifts = expand_platforms(row.gift_package, rows) if row.gift_package is not None else None
-        if gifts is not None and len(gifts) != len(currents):
+            # 受赠包是并列写法而当前包不是：配对不清，待核。
+            return None if gifts is not None else [(row.current_package, row.gift_package, False)]
+        if row.gift_package is None:
+            return [(name, None, True) for name in currents.values()]
+        if gifts is None or gifts.keys() != currents.keys():
             return None
-        return [(name, gifts[index] if gifts is not None else row.gift_package)
-                for index, name in enumerate(currents)]
+        return [(currents[platform], gifts[platform], True) for platform in currents]
 
     for row in result.value:
         pairs = expanded(row)
         if pairs is None:
             return pending("package_lookup_pending")
         resolved = []
-        for current_name, gift_name in pairs:
-            current = lookup(current_name, current=True)
+        for current_name, gift_name, parallel in pairs:
+            current, _ = lookup(current_name, current=True)
             if current is None or current.id in seen:
                 # 并列平台的每个平台都须唯一查实，任一查不实整条待核。
                 return pending("package_lookup_pending")
@@ -221,12 +277,15 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
                 same = (None, current_name, row.current_package, base.name, base.name + "_copy")
                 if gift_name not in same and normalize_package_name(gift_name) not in {
                         normalize_package_name(name) for name in same[1:]}:
-                    if lookup(gift_name, current=False) is not base:
+                    if lookup(gift_name, current=False)[0] is not base:
                         return pending("gift_package_conflict")
             else:
                 if gift_name is None:
                     return pending("gift_package_required")
-                base = lookup(gift_name, current=False)
+                base, how = lookup(gift_name, current=False)
+                # 并列写法的每一对、以及未写前缀而按尾段命中的受赠包，都须与当前包同平台。
+                if base is not None and (parallel or how == "stripped") and platform_of(base) != platform_of(current):
+                    return pending("gift_platform_mismatch")
             gift = copy_for(rows, base, day) if base else None
             if gift is None:
                 return pending("package_copy_pending")
@@ -235,6 +294,9 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
             adjusted.append(EXPANDED_HINT.format(raw=row.current_package, names="、".join(resolved)))
     results["packages"] = accept(result, selected, ValueSource.LOOKUP, rule="6.2.R6",
                                  inputs=("benefit_type", "company", "start_date", "packages"))
+    if tiers is not None and not can_use_absence(tiers) and not verified_value(tiers):
+        # 档位与具体包混列：档位待确认时整项待核，已查实的行保留供人工查看。
+        results["packages"] = issue(results["packages"], "package_tiers_unresolved")
     if adjusted and hints is not None:
         # 不自动补行：按申请所列行建单，提醒提交前核对。
         hints.extend([ROWS_HINT.format(count=len(selected)), *dict.fromkeys(adjusted)])

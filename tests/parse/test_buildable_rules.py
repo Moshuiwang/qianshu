@@ -59,12 +59,15 @@ def write_aliases(tmp_path, data, *, pin="match", ids=True):
     """pin：match 登记一致；mismatch 登记别的值；unregistered 登记文件里没有这个文件；missing 无登记文件。"""
     path = tmp_path / "aliases.json"
     path.write_bytes(data)
-    (tmp_path / "company-ids.tsv").write_text(f"公司内部编号\t公司ID\n{NUMBER}\tCID-1\n", encoding="utf-8")
+    ids_path = tmp_path / "company-ids.tsv"
+    ids_path.write_text(f"公司内部编号\t公司ID\n{NUMBER}\tCID-1\n", encoding="utf-8")
+    ids_pin = f"{hashlib.sha256(ids_path.read_bytes()).hexdigest()}  company-ids.tsv\n"
     pins = tmp_path / "pins" / "060-packages.sha256"
     pins.parent.mkdir(exist_ok=True)
     digest = {"match": hashlib.sha256(data).hexdigest(), "mismatch": "0" * 64}.get(pin)
     if pin != "missing":
-        pins.write_text(f"{digest}  aliases.json\n" if digest else f"{'1' * 64}  extra_rows.json\n", encoding="utf-8")
+        pins.write_text((f"{digest}  aliases.json\n" if digest else f"{'1' * 64}  extra_rows.json\n") + ids_pin,
+                        encoding="utf-8")
     env = tmp_path / ".env"
     env.write_text(f"{PINS_KEY}={pins}\n", encoding="utf-8")
     return load_package_aliases(path, tmp_path / "company-ids.tsv" if ids else None, env_file=env)
@@ -153,12 +156,13 @@ def test_upgrade_rows_need_unique_target_and_copy():
         ("XA_Gold", "XA_Silver_copy")]
 
 
-def test_alias_v3_resolves_ambiguous_short_name(tmp_path):
-    aliases = write_aliases(tmp_path, alias_document([alias_entry("Gold", "XB_Gold")]))
-    body, reply = package_case("赠送时长", [("GOLD", None)], ["GOLD 包用户"])
+def test_alias_v3_resolves_unmatched_short_name(tmp_path):
+    # 别名只用于归一与剥一段前缀都无命中的简称；当前已有多个候选时不用别名解歧义（见 test_buildable_fixes）。
+    aliases = write_aliases(tmp_path, alias_document([alias_entry("G1", "XB_Gold")]))
+    body, reply = package_case("赠送时长", [("g1", None)], ["g1 包用户"])
     draft = run(body, reply, offers=levels("XA_Gold", "XB_Gold"), aliases=aliases)
     assert draft.packages.value[0].current_package == "XB_Gold"
-    assert "简称 GOLD 按别名表取 XB_Gold" in draft.hints and ROWS_HINT.format(1) in draft.hints
+    assert "简称 g1 按别名表取 XB_Gold" in draft.hints and ROWS_HINT.format(1) in draft.hints
 
 
 @pytest.mark.parametrize("case", ["one_doc", "schema_v1", "schema_v2", "conflict", "twin_platform",
@@ -183,8 +187,9 @@ def test_alias_not_adopted(tmp_path, case, caplog):
     assert run(body, reply, offers=levels("XA_Gold"), aliases=aliases).packages.value[0].current_package == "XA_Gold"
 
 
-def test_alias_with_platform_prefix_may_have_twin(tmp_path):
-    aliases = write_aliases(tmp_path, alias_document([alias_entry("xb gold", "XB_Gold", twin=True)]))
+def test_alias_with_platform_prefix_and_no_twin_is_adopted(tmp_path):
+    # 带孪生平台标记的条目一律不采用（审核修复 11，见 test_buildable_fixes）。
+    aliases = write_aliases(tmp_path, alias_document([alias_entry("xb gold", "XB_Gold")]))
     assert aliases.lookup(NUMBER, "XB  Gold") == "XB_Gold"
 
 
@@ -213,13 +218,13 @@ def test_pin_status_reports_each_outcome(tmp_path):
 
 
 def test_alias_only_applies_to_current_package_position(tmp_path):
-    aliases = write_aliases(tmp_path, alias_document([alias_entry("gold", "XB_Gold")]))
+    aliases = write_aliases(tmp_path, alias_document([alias_entry("g1", "XB_Gold")]))
     # 当前包位置：按别名取包。
-    body, reply = package_case("升级权益", [("Gold", "XB_Silver")], ["Gold 包用户升 XB_Silver"])
+    body, reply = package_case("升级权益", [("g1", "XB_Silver")], ["g1 包用户升 XB_Silver"])
     draft = run(body, reply, offers=levels("XA_Gold", "XB_Gold", "XB_Silver"), aliases=aliases)
     assert [(r.current_package, r.gift_package) for r in draft.packages.value] == [("XB_Gold", "XB_Silver_copy")]
-    # 升级目标位置：别名不适用，Gold 在两个平台都有，待核。
-    body, reply = package_case("升级权益", [("XB_Silver", "Gold")], ["XB_Silver 包用户升 Gold"])
+    # 升级目标位置：别名不适用，待核。
+    body, reply = package_case("升级权益", [("XB_Silver", "g1")], ["XB_Silver 包用户升 g1"])
     draft = run(body, reply, offers=levels("XA_Gold", "XB_Gold", "XB_Silver"), aliases=aliases)
     assert draft.packages.value is None and draft.packages.uncertainty
 
@@ -283,6 +288,13 @@ def test_upgrade_gift_days_unwritten_stays_pending():
                                                   ("赠送时长", 30, False)])
 def test_upgrade_covering_whole_recharge_period(kind, gift, ok):
     body, reply = scenario(kind)
+    if kind == "升级权益":
+        # 原条款写明「送七天」时覆盖写法冲突（审核修复 6），换成未写赠送时长的合成条款。
+        terms = "充一个月占位甲包，升级看占位乙包"
+        body, reply = scenario(kind, benefit_type=field(kind, terms), recharge_days=field(30, terms),
+                               gift_days=field(7, terms),
+                               packages=field([{"current_package": "占位甲包", "gift_package": "占位乙包"}],
+                                              "① 占位甲包", terms))
     finding = reply["policies"][0]["fields"]["gift_days"]
     sentence = "升级覆盖整个充值期"
     body = body + "\n" + sentence
@@ -315,7 +327,8 @@ def test_population_description_is_not_a_condition(text):
 def test_model_reported_condition_blocks_and_unwritten_does_not():
     body, reply = scenario("赠送时长", applicable_conditions=field(["限指定营业厅"], "限指定营业厅"))
     draft = run(body, reply, offers=levels())
-    assert "限指定营业厅" in draft.user_scope.uncertainty.reason
+    # 原因用固定文案，不回显模型短语（审核修复 9）。
+    assert draft.user_scope.uncertainty.reason == f"{CONDITION_REASON}（模型另报适用条件，请看原文引文）"
     body, reply = scenario("赠送时长")
     assert run(body, reply, offers=levels()).user_scope.uncertainty is None
 

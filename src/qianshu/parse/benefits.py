@@ -1,5 +1,6 @@
 """优惠类型、时长格式与业务默认值。"""
 
+import re
 from dataclasses import dataclass, replace
 from datetime import date
 from fractions import Fraction
@@ -49,11 +50,18 @@ DEFAULT_HINTS = {
 }
 NAME_FROM_TAG_HINT = "政策名取自标签"
 UPGRADE_COVERS_RECHARGE = "upgrade_covers_recharge"
+PENALTY_OMITTED_HINT = "罚停天数原文未写，按留空处理"
 UPGRADE_GIFT_HINT = "赠送天数按原文「升级覆盖整个充值期」取充值天数"
+# Q3 只认这几类明示写法；时长写法用于识别充值时长引文与明示赠送时长。
+_COVER_WORDING = re.compile(r"(?:整个|全部|整段)充值(?:期|周期)|覆盖充值(?:期|周期|时长)"
+                            r"|与充值(?:期|周期|时长|天数)(?:相同|一致)|充多[久长]升多[久长]")
+_DURATION = r"[0-9０-９一二两三四五六七八九十百]+\s*(?:个)?\s*(?:天|日|周|星期|月)"
+_HAS_DURATION = re.compile(_DURATION)
+_GIFT_DURATION = re.compile(r"(?:送|赠|免费看|多看|加看|额外看)\s*" + _DURATION)
 ADJUSTMENT_HINTS = {
     _MONTH_HINT, _DOWNGRADE_HINT, *DEFAULT_HINTS.values(),
     "可看天数按 1 月 = 30 天换算", "罚停天数按 1 月 = 30 天换算",
-    NAME_FROM_TAG_HINT, UPGRADE_GIFT_HINT,
+    NAME_FROM_TAG_HINT, UPGRADE_GIFT_HINT, PENALTY_OMITTED_HINT,
 }
 CONFIRMATION_REASONS = {
     "downgrade_confirmation": _DOWNGRADE_HINT,
@@ -269,11 +277,23 @@ def apply_benefit_rules(
         results["cancel_on_downgrade"] = issue(downgrade, "downgrade_confirmation")
         hints.append(_DOWNGRADE_HINT)
 
+    penalty = results.get("penalty_days")
+    if penalty is not None and can_use_absence(penalty) and penalty.statement.reason_code == "field_not_reported":
+        # G623：模型漏报罚停天数按原文未写留空，记进「自动调整」（审核修复 10）。
+        hints.append(PENALTY_OMITTED_HINT)
+
     gift = results["gift_days"]
     if verified_value(gift) and gift.statement.reason_code == UPGRADE_COVERS_RECHARGE:
         # Q3（保守）：原文明确「升级覆盖整个充值期」时，模型按充值天数报赠送天数；程序核对一致才放行。
+        # 赠送天数须同时引到充值时长原文与明示覆盖原文；相关引文里另有明示赠送时长的，视为冲突待核。
         recharge = results["recharge_days"]
-        if kind == "升级权益" and verified_value(recharge) and recharge.value == gift.value:
+        recharge_texts = {quote.text for quote in recharge.evidence}
+        gift_texts = [quote.text for quote in gift.evidence]
+        related = [*gift_texts, *recharge_texts, *(quote.text for quote in results["benefit_type"].evidence)]
+        quoted = (any(text in recharge_texts and _HAS_DURATION.search(text) for text in gift_texts)
+                  and any(_COVER_WORDING.search(text) for text in gift_texts))
+        if (kind == "升级权益" and verified_value(recharge) and recharge.value == gift.value and quoted
+                and not any(_GIFT_DURATION.search(text) for text in related)):
             hints.append(UPGRADE_GIFT_HINT)
         else:
             results["gift_days"] = issue(gift, "upgrade_gift_unconfirmed")

@@ -12,7 +12,8 @@
     关键词       <- 默认公司留空；同组其他公司取 --field-local 去掉国家名、分隔符和「公司」后的余下部分
     公司ID       <- rowid（只写进 company-ids.tsv，供节目包别名表按公司 ID 查）
 --field-status 不为 1 的行、找不到所属国家的行跳过并计数。关键词为空或同国重复时报错退出，不写文件。
-输出文件权限 0600。标准输出只含来源文件名、行数、跳过数与 sha256。
+输出文件权限 0600。先写同目录临时文件，两份都用解析器同一读取函数回读核对后再改名替换；核对失败删掉临时文件、
+不动原文件。标准输出只含来源文件名、行数、跳过数与 sha256。
 
 回读核对（输出另含 pin_check：按私有配置 PACKAGE_PINS_FILE 或 --pins 指定的登记文件给出「一致／不符／未登记／登记文件缺失」）：
     1. sha256sum 两个输出文件，与 output_sha256 / ids_sha256 一致；
@@ -28,7 +29,7 @@ import re
 import sys
 from pathlib import Path
 
-from qianshu.parse.package_aliases import pin_status, pins_file_from_config, read_pins
+from qianshu.parse.package_aliases import decode_company_ids, pin_status, pins_file_from_config, read_pins
 from qianshu.parse.companies import load_company_rules
 
 RULES = Path(__file__).resolve().parent.parent / "rules"
@@ -129,11 +130,18 @@ def main() -> int:
     data = (HEADER + "".join(lines)).encode("utf-8")
     id_data = (IDS_HEADER + "".join(ids)).encode("utf-8")
     target, id_target = args.out / "companies.tsv", args.out / "company-ids.tsv"
-    write_private(target, data)
-    write_private(id_target, id_data)
-    count = loaded_count(target)
-    if count != len(lines):
-        sys.exit(f"生成结果回读不一致：写出 {len(lines)} 家，解析器读到 {count} 家")
+    temporary, id_temporary = (path.with_name(path.name + ".tmp") for path in (target, id_target))
+    write_private(temporary, data)
+    write_private(id_temporary, id_data)
+    count = loaded_count(temporary)
+    id_count = len(decode_company_ids(id_temporary.read_bytes()))
+    if count != len(lines) or id_count != len(ids):
+        temporary.unlink()
+        id_temporary.unlink()
+        sys.exit(f"生成结果回读不一致：写出 {len(lines)} 家、{len(ids)} 条编号，"
+                 f"解析器读到 {count} 家、{id_count} 条；未替换原文件")
+    os.replace(temporary, target)
+    os.replace(id_temporary, id_target)
     print(json.dumps({
         "source_file": args.source.name, "source_rows": len(rows), "source_sha256": sha256(raw),
         "skipped_rows": skipped, "output_file": target.name, "output_rows": len(lines),

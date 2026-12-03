@@ -3,7 +3,9 @@
 用法：
     uv run python scripts/gen_benefit_catalog.py --source <boss_dvb_offer_level_YYYYMMDD.csv 或其所在目录> --out <输出目录>
 
-package_names 取全部公司「在售」的「基本包」名称，去重后按字典序排列；tariffs 留空（本来源没有资费版本）。
+package_names 取全部公司「在售」的「基本包」名称，去重后按字典序排列。本来源没有资费版本：输出文件已存在时原样保留其
+tariffs，不存在时 tariffs 留空；已有文件不是有效 JSON 或 tariffs 不是列表时报错退出，不覆盖。
+先写同目录临时文件、用解析器回读核对（包名数与资费数都须一致）后再改名替换，核对失败不动原文件。
 同名包在多家公司出现时只记一次，到期目标包按名称唯一核实（与解析器 catalog_package 同口径）。
 输出文件权限 0600。标准输出只含来源文件名、行数与 sha256。
 
@@ -54,6 +56,21 @@ def write_private(path: Path, data: bytes) -> None:
         stream.write(data)
 
 
+def existing_tariffs(path: Path) -> list:
+    """已有受信表的 tariffs 原样保留；文件不存在时为空。"""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return []
+    try:
+        tariffs = json.loads(raw.decode("utf-8-sig")).get("tariffs")
+    except (UnicodeError, ValueError, AttributeError):
+        sys.exit("已有 benefit-catalog.json 不是有效 JSON，未覆盖，请人工核对")
+    if not isinstance(tariffs, list):
+        sys.exit("已有 benefit-catalog.json 的 tariffs 不是列表，未覆盖，请人工核对")
+    return tariffs
+
+
 def verify(path: Path, pins: Path | None) -> int:
     names = len(load_benefit_catalog(path).package_names)
     print(json.dumps({"file": path.name, "pin_check": pin_check(path, pins), "sha256": sha256(path.read_bytes()), "package_names_loaded": names}, ensure_ascii=False))
@@ -80,15 +97,21 @@ def main() -> int:
         if row["record_type"] == "OFFER" and row["offer_type"] == "基本" and row["status"] == "在售" \
                 and row["offer_name"].strip() == row["offer_name"] and row["offer_name"]:
             names.add(row["offer_name"])
-    data = (json.dumps({"tariffs": [], "package_names": sorted(names)}, ensure_ascii=False, indent=1) + "\n").encode()
     target = args.out / "benefit-catalog.json"
-    write_private(target, data)
-    loaded = len(load_benefit_catalog(target).package_names)
-    if loaded != len(names):
-        sys.exit(f"生成结果回读不一致：写出 {len(names)} 个包名，解析器读到 {loaded} 个")
+    tariffs = existing_tariffs(target)
+    data = (json.dumps({"tariffs": tariffs, "package_names": sorted(names)}, ensure_ascii=False, indent=1)
+            + "\n").encode()
+    temporary = target.with_name(target.name + ".tmp")
+    write_private(temporary, data)
+    catalog = load_benefit_catalog(temporary)
+    if len(catalog.package_names) != len(names) or len(catalog.tariffs) != len(tariffs):
+        temporary.unlink()
+        sys.exit(f"生成结果回读不一致：写出 {len(names)} 个包名、{len(tariffs)} 条资费，"
+                 f"解析器读到 {len(catalog.package_names)} 个、{len(catalog.tariffs)} 条；未替换原文件")
+    os.replace(temporary, target)
     print(json.dumps({
         "source_file": source.name, "source_rows": total, "source_sha256": sha256(raw),
-        "output_file": target.name, "package_names": len(names), "output_sha256": sha256(data),
+        "output_file": target.name, "package_names": len(names), "tariffs_kept": len(tariffs), "output_sha256": sha256(data),
         "pin_check": pin_check(target, args.pins),
         "readback": "解析器 load_benefit_catalog 读到的 package_names 条数 = package_names",
     }, ensure_ascii=False))

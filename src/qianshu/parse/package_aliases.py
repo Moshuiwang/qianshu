@@ -30,7 +30,7 @@ _SEPARATORS = re.compile(r"[\s_\-－—–]+")
 
 
 def normalize_package_name(name: str) -> str:
-    """大小写、空格、下划线与连字符归一：「DTT classic」「dtt-Classic」都归一为「dtt_classic」。"""
+    """大小写、空格、下划线与连字符归一：「XA gold」「xa-Gold」都归一为「xa_gold」。"""
     return _SEPARATORS.sub("_", name.strip()).strip("_").casefold()
 
 
@@ -84,9 +84,8 @@ def decode_package_aliases(data: bytes) -> PackageAliases:
                     or not isinstance(alias, str) or not isinstance(package, str)
                     or not alias.strip() or not package.strip()):
                 continue
-            key, target = normalize_package_name(alias), normalize_package_name(package)
-            if entry.get("catalog_twin_platform") is not False and key != target and target.endswith("_" + key):
-                # 无前缀简称而公司另一平台有同名包（或该标记缺失）：按冲突处理，不采用。
+            if entry.get("catalog_twin_platform") is not False:
+                # 公司另一平台有同名包，或该标记缺失：一律不采用（审核修复 11）。
                 continue
             chosen.setdefault(normalize_package_name(alias), set()).add(package.strip())
         # 同一简称在同公司指向多个包时不采用。
@@ -96,7 +95,7 @@ def decode_package_aliases(data: bytes) -> PackageAliases:
     return PackageAliases(by_company)
 
 
-def _decode_company_ids(data: bytes) -> dict[str, str]:
+def decode_company_ids(data: bytes) -> dict[str, str]:
     try:
         reader = csv.reader(StringIO(data.decode("utf-8-sig"), newline=""), delimiter="\t", strict=True)
         if next(reader, None) != _COMPANY_IDS_HEADER:
@@ -161,29 +160,29 @@ def pin_status(path: Path, pins: dict[str, str] | None) -> str:
 
 def load_package_aliases(path: Path = DEFAULT_ALIASES_FILE,
                          company_ids_path: Path | None = DEFAULT_COMPANY_IDS_FILE, *,
-                         pins_file: Path | None = None, expected_sha256: str | None = None,
-                         env_file: Path = DEFAULT_ENV_FILE) -> PackageAliases:
-    """先按登记的 sha256 校验再加载。expected_sha256 只供离线回测直接指定。"""
+                         pins_file: Path | None = None, env_file: Path = DEFAULT_ENV_FILE) -> PackageAliases:
+    """别名表与公司编号对照表都先按同一登记文件校验 sha256 再加载（G625）。"""
     try:
         data = path.read_bytes()
     except OSError:
         # 别名表缺失是正常情形（未部署），只做归一匹配。
         return PackageAliases()
-    expected = (expected_sha256 or "").strip().lower()
-    if not expected:
-        pins = read_pins(pins_file or pins_file_from_config(env_file))
-        if pins is None:
-            _LOG.warning("钉定登记文件缺失或无效（%s），节目包别名表拒绝加载，只做包名归一匹配", PINS_KEY)
-            return PackageAliases()
-        expected = pins.get(path.name, "")
-    if hashlib.sha256(data).hexdigest() != expected:
+    pins = read_pins(pins_file or pins_file_from_config(env_file))
+    if pins is None:
+        _LOG.warning("钉定登记文件缺失或无效（%s），节目包别名表拒绝加载，只做包名归一匹配", PINS_KEY)
+        return PackageAliases()
+    if hashlib.sha256(data).hexdigest() != pins.get(path.name, ""):
         _LOG.warning("节目包别名表 sha256 与登记值不符或未登记，拒绝加载，只做包名归一匹配")
         return PackageAliases()
     aliases = decode_package_aliases(data)
     if not aliases.by_company or company_ids_path is None:
         return aliases
     try:
-        ids = _decode_company_ids(company_ids_path.read_bytes())
+        ids_data = company_ids_path.read_bytes()
     except OSError:
         return aliases
-    return PackageAliases(aliases.by_company, ids)
+    if hashlib.sha256(ids_data).hexdigest() != pins.get(company_ids_path.name, ""):
+        # 对照表决定别名归到哪家公司，未钉定时别名表整体不用。
+        _LOG.warning("公司编号对照表 sha256 与登记值不符或未登记，节目包别名表拒绝加载，只做包名归一匹配")
+        return PackageAliases()
+    return PackageAliases(aliases.by_company, decode_company_ids(ids_data))

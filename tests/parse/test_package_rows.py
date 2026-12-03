@@ -254,13 +254,19 @@ def test_tier_optional_parts_only_affect_tier(tmp_path, missing):
     elif missing in tier:
         del tier[missing]
     draft = parse_one(body, reply, load(tmp_path / "levels.csv", details()))
-    assert draft.packages.uncertainty is None and draft.packages.value[0].current_package == NAMES[0]
     if missing == "package_tiers":
         assert draft.tier_field is None
     elif missing in {"none", "platform"}:
         assert draft.package_tier_candidates and draft.tier_field.uncertainty is None
     else:
         assert draft.tier_field.uncertainty and not draft.package_tier_candidates
+    if missing in {"package_tiers", "none", "platform"}:
+        assert draft.packages.uncertainty is None and draft.packages.value[0].current_package == NAMES[0]
+    else:
+        # 档位仍待核：整个节目包字段待核，已查实的行留给人工查看（#221 审核修复 5）。
+        assert draft.packages.value is None
+        assert any(getattr(c.value[0], "gift_package", "") == NAMES[0] + "_copy"
+                   for c in draft.packages.uncertainty.candidates)
 
 
 @pytest.mark.parametrize("key", ["role", "tier"])
@@ -273,14 +279,14 @@ def test_unknown_tier_enum_only_requires_tier_confirmation(tmp_path, key):
     )
     draft = parse_one(body, reply, load(tmp_path / "levels.csv", details()))
     assert draft.tier_field.uncertainty and not draft.package_tier_candidates
-    assert draft.packages.uncertainty is None
-    row, = draft.packages.value
-    assert (row.current_package, row.gift_package) == (NAMES[0], NAMES[0] + "_copy")
+    assert draft.packages.value is None and draft.packages.uncertainty
+    assert any([(r.current_package, r.gift_package) for r in c.value] == [(NAMES[0], NAMES[0] + "_copy")]
+               for c in draft.packages.uncertainty.candidates)
     assert draft.benefit_type.value == "赠送时长"
 
 
 @pytest.mark.parametrize("status", ["歧义", "冲突", "带条件", "缺证据", "确定"])
-def test_unverified_tier_does_not_clear_verified_rows(tmp_path, monkeypatch, status):
+def test_unverified_tier_makes_packages_pending_but_keeps_rows(tmp_path, monkeypatch, status):
     pairs = [(name, None) for name in NAMES[:2]]
     body, reply = example("赠送时长", pairs, cancel_on_downgrade=field("是", "降包取消"))
     levels = load(tmp_path / "levels.csv", details())
@@ -292,13 +298,15 @@ def test_unverified_tier_does_not_clear_verified_rows(tmp_path, monkeypatch, sta
         evidence=[quote(body, "错误摘录" if status == "确定" else "政策标题")],
     )
     draft = parse_one(body, reply, levels)
-    assert [row.current_package for row in draft.packages.value] == list(NAMES[:2])
-    assert draft.packages.uncertainty is None and draft.tier_field.uncertainty
+    # 档位待核时整项待核（#221 审核修复 5），已查实的行作为候选保留。
+    assert draft.packages.value is None and draft.tier_field.uncertainty
+    assert any([(r.current_package, r.gift_package) for r in c.value] == [(n, n + "_copy") for n in NAMES[:2]]
+               for c in draft.packages.uncertainty.candidates)
     pages = card_pages(body, reply)
     text = "\n".join(element.get("text", {}).get("content", "") for page in pages for element in page.elements)
-    assert "政策 1 · 处理状态\n解析完成，待群卡片同意" in text
+    assert "政策 1 · 处理状态\n解析完成，待群卡片同意" not in text
     summary, = _mail_summary(pages, approved=True)
-    assert any("通过校验 1 条，需人工核对 0 条" in element.get("text", {}).get("content", "")
+    assert any("通过校验 0 条，需人工核对 1 条" in element.get("text", {}).get("content", "")
                for element in summary.elements)
     assert "节目包档位 · 待确认" in text
     assert ("缺证据" if status == "确定" else status) in text
