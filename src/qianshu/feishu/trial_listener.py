@@ -85,6 +85,9 @@ def send_trial_message(transport, content, request_id, card, check):
     return response.data.message_id
 
 
+_FRAGMENT = 8  # 与 Outlet.configure 的片段宽度一致
+
+
 def checked_transport(settings, private_dir=None):
     guard = Outlet()
     credentials = {"FEISHU_APP_ID": settings.app_id, "FEISHU_APP_SECRET": settings.app_secret,
@@ -107,14 +110,25 @@ def checked_transport(settings, private_dir=None):
                 value = cookie["value"]
                 if not isinstance(value, str):
                     raise ValueError
-                if value.strip():
+                # 会话 cookie 都远长于片段宽度；统计用的短值（如「1」）不是秘密，登记后会拦下任何含该数字的群消息（G572）。
+                if len(value.strip()) >= _FRAGMENT:
                     credentials[("cookie", directory, index)] = value
         except FileNotFoundError:
             if directory == settings.trial_login_dir:
                 complete = False
         except (OSError, Stop, ValueError, KeyError, TypeError, RecursionError):
             complete = False
-    guard.configure(credentials)
+    # 网址按整值核对（与转交脱敏 exact_urls 一致）：网址前缀「https://」等公共片段会命中每个飞书请求地址，
+    # 按 8 字片段登记会把出卡档的全部群消息拦下（G572）。
+    # 按来源键判断：与非网址字段同值的仍按片段核对（README「其他敏感字段即使与网址类字段取值相同，仍按原规则匹配」）。
+    url_values = set(settings.handoff_sensitive_urls) | {
+        value for key, value in settings.trial_credentials if key.endswith("_URL")}
+    plain = {settings.app_id, settings.app_secret, settings.chat_id, *settings.handoff_sensitive_values,
+             *(value for key, value in settings.trial_credentials if not key.endswith("_URL")),
+             *(value for owner, value in credentials.items() if isinstance(owner, tuple) and owner[0] == "cookie")}
+    urls = url_values - plain
+    guard.configure({owner: value for owner, value in credentials.items() if value not in urls})
+    guard.credentials.update({owner: value for owner, value in credentials.items() if value in urls})
     lock = Lock()
     current = ContextVar("trial_outlet")
 

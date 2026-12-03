@@ -239,7 +239,7 @@ class Trial:
         if not self.store.budget_open():
             self.flush()
             return
-        rows = list(self.store.db.execute("""SELECT r.*,min(l.uid) uid,l.initial_seen FROM registration r
+        rows = list(self.store.db.execute("""SELECT r.*,min(l.uid) uid FROM registration r
             JOIN location l ON l.registration=r.id WHERE r.scope=? AND l.generation=?
             AND r.status IN ('triage','parse') GROUP BY r.id ORDER BY r.id""", (self.scope, gen)))
         for row in rows:
@@ -251,7 +251,8 @@ class Trial:
                 if not card and uid in fresh:
                     item, text = fresh.pop(uid), None
                 else:
-                    item, text = self.read(mailbox, uid, row["initial_seen"])
+                    # 只核对本次读信前后已读位未变（read / check_seen）；人工打开过的信已读位变化属正常，不再冻结（G572）。
+                    item, text = self.read(mailbox, uid)
                 if not self.verify_generation(mailbox):
                     break
                 mailbox.check_seen(uid, self.seen[uid])
