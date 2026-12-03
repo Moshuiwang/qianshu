@@ -179,6 +179,7 @@ class Server:
         self.fail_relations = set()
         self.tag_names = {TAG_ID: "合成标签"}
         self.logs = [self.log_entry("", "", "st_new", "新建")]
+        self.on_logs = None         # 读状态历史时触发（模拟删前窗口内被人改动）
 
     @staticmethod
     def log_entry(old_value, old_text, new_value, new_text):
@@ -236,6 +237,8 @@ class Server:
                 return self.ok({"rows": rows, "total": len(rows)})
         if path.startswith(f"{ROWS}/{CREATED}"):
             if path.endswith("/logs"):
+                if self.on_logs is not None:
+                    self.on_logs()
                 if self.logs is None:
                     return httpx.Response(503, json={"success": False})
                 return self.ok({"logs": self.logs})
@@ -748,7 +751,7 @@ from qianshu.mingdao import web_read as W  # noqa: E402
 
 WEB_TABLES = {name: {"worksheet_id": "ws_web_" + name, "app_id": "app_other", "view_id": "view_" + name}
               for name in W.TABLES}
-COMPANY_COLS = {"name_cn": "f_name_cn", "code": "f_code", "id": "f_id"}
+COMPANY_COLS = {"name_cn": "f_name_cn", "code": "f_code", "id": "f_id", "country_id": "f_country"}
 TAG_COLS = {"name": "f_tag_name", "end": "f_tag_end"}
 TARIFF_COLS = {"company": "f_rate_company", "package": "f_pkg", "price_plan": "f_plan",
                "unit": "f_unit", "version": "f_ver", "start": "f_rate_start", "end": "f_rate_end"}
@@ -765,8 +768,9 @@ class Web:
         self.relogins = 0
         self.calls = []
         self.count_bias = 0
+        self.keyword_exact = False  # True：关键词只命中逐字相等的列值（模拟搜索不带出影子标签）
         self.tables = {
-            "company": [{"rowid": COMPANY_ID, "f_name_cn": COMPANY_A, "f_code": "AA", "f_id": "101"}],
+            "company": [{"rowid": COMPANY_ID, "f_name_cn": COMPANY_A, "f_code": "AA", "f_id": "101", "f_country": "C1"}],
             "tag": [{"rowid": TAG_ID, "f_tag_name": "合成标签", "ctime": "2026-11-29 08:00:00",
                      "f_tag_end": (today + timedelta(days=30)).isoformat() + " 00:00:00"}],
             "tariff": [{"rowid": TARIFF_ID, "f_rate_company": json.dumps([{"sid": COMPANY_ID}]), **rate},
@@ -788,7 +792,8 @@ class Web:
         table = next(k for k, v in WEB_TABLES.items() if v["worksheet_id"] == body["worksheetId"])
         if request.url.path == W.INFO:
             return httpx.Response(200, json={"state": 1, "data": {"controls": []}})
-        rows = [r for r in self.tables[table] if any(body["keyWords"] in str(v) for v in r.values())]
+        rows = [r for r in self.tables[table] if any(
+            (body["keyWords"] == str(v)) if self.keyword_exact else (body["keyWords"] in str(v)) for v in r.values())]
         size, page = body["pageSize"], body["pageIndex"]
         chunk = rows[(page - 1) * size: page * size]
         return httpx.Response(200, json={"state": 1, "data": {"resultCode": 1, "count": len(rows) + self.count_bias,
@@ -924,7 +929,7 @@ def test_review1_cross_country_whole_letter_not_built(env):
     result["value"] = COMPANY_B
     result["statement"]["value"] = COMPANY_B
     results = env.make().plan(export, "正式", COMPANY_A)
-    assert len(results) == 2 and all(isinstance(r, F.Skip) and r.reason == "跨国申请，整封不建" for r in results)
+    assert len(results) == 2 and all(isinstance(r, F.Skip) and r.reason == "跨国或国家不明，整封不建" for r in results)
 
 
 def test_review1_dedupe_covers_normalized_same_name(env):
@@ -1004,5 +1009,124 @@ def test_g623_base_tag_only_built(env):
 
 def test_g623_image_shadow_only_not_built(env):
     env.web.tables["tag"][0]["f_tag_name"] = "合成标签_image"
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "标签存在 _image 影子版本：需人工选择"
+
+
+
+# ---------------------------------------------------------------- 第二轮审核修复
+
+def _unconfirmed(result, how):
+    if how == "needs_confirmation":
+        result.update(needs_confirmation=True)
+        result["statement"]["status"] = "歧义"
+    elif how == "empty":
+        result.update(value=None, has_value=False)
+        result["statement"]["value"] = None
+    elif how == "candidates":
+        result["statement"]["candidates"] = [COMPANY_A, COMPANY_B]
+
+
+@pytest.mark.parametrize("how", ["needs_confirmation", "empty", "candidates", "missing"])
+def test_review2_unconfirmed_country_whole_letter_not_built(env, how):
+    """1. 任一条国家不是「已确定且等于本封」：整封不建。"""
+    export = add_named_draft(env.export(), "p2", "合成政策乙", 1)
+    if how == "missing":
+        del export["drafts"][1]["field_results"]["country"]
+    else:
+        _unconfirmed(export["drafts"][1]["field_results"]["country"], how)
+    results = env.make().plan(export, "正式", COMPANY_A)
+    assert len(results) == 2 and all(isinstance(r, F.Skip) and r.reason == "跨国或国家不明，整封不建"
+                                     for r in results)
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_review2_package_control_absent_reads_relations(env, readable):
+    """2. 列表行没带节目包控件：显式读这一条的关联行，读不到即「节目包读取未确认」，不跳到更早一条。"""
+    del env.server.history[0]["c_pkgs"]
+    if not readable:
+        env.server.fail_relations = {H1}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    if readable:
+        assert isinstance(result, F.Buildable), result
+        packages = json.loads({c["controlId"]: c["value"] for c in result.item.controls}["c_pkgs"])
+        assert json.loads(packages[0][0]["value"])[0]["sid"] == PKG_CUR
+    else:
+        assert isinstance(result, F.Skip) and result.reason == "节目包读取未确认"
+
+
+def test_review2_tariff_missing_end_column_not_built(tariff_env):
+    """3. 资费行完全没有结束日列：证据不足不建（明确为空才算未截止）。"""
+    for row in tariff_env.web.tables["tariff"]:
+        del row["f_rate_end"]
+    result = only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "资费表缺列，无法核对"
+    for row in tariff_env.web.tables["tariff"]:
+        row["f_rate_end"] = ""
+    assert isinstance(only(tariff_env.make().plan(tariff_env.export(), "正式", COMPANY_A)), F.Buildable)
+
+
+@pytest.mark.parametrize("logs", ["no_status_record", "went_pending"])
+def test_review2_delete_requires_positive_new_only_history(env, logs):
+    """4. 状态历史须正面证明一直是「新建」：没有可识别的状态记录或进过别的状态都不删。"""
+    flow, item = created_item(env)
+    entry = Server.log_entry("", "", "st_new", "新建")
+    if logs == "no_status_record":
+        entry["content"]["logData"] = []
+        env.server.logs = [entry]
+    else:
+        env.server.logs = [entry, Server.log_entry("st_new", "新建", "st_pending", "待审批"),
+                           Server.log_entry("st_pending", "待审批", "st_new", "新建")]
+    assert flow.delete_test(CREATED, item.name) == F.Failed("状态历史无法证明未提交")
+    assert env.server.counts["delete"] == 0
+
+
+def test_review2_delete_rereads_before_request(env):
+    """4. 读完状态历史、发删除前再回读一次；名称被改即不删。"""
+    flow, item = created_item(env)
+    env.server.on_logs = lambda: env.server.created.update(c_name="【测试】被人改名")
+    result = flow.delete_test(CREATED, item.name)
+    assert isinstance(result, F.Failed) and env.server.counts["delete"] == 0
+
+
+@pytest.mark.parametrize("case", ["no_code_column", "sibling_unregistered", "sibling_registered"])
+def test_review2_company_code_and_country_group(env, case):
+    """5. 命中行缺 Code 列不建；同一 COUNTRY_ID 下多家公司须在 company_codes 登记且代码一致。"""
+    table = env.web.tables["company"]
+    if case == "no_code_column":
+        del table[0]["f_code"]
+    else:
+        table.append({"rowid": OTHER_COMPANY, "f_name_cn": "合成别公司", "f_code": "BB", "f_id": "202",
+                      "f_country": "C1"})
+    if case == "sibling_registered":
+        env.config["flow"]["company_codes"] = {"合成公司": "AA"}
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    if case == "sibling_registered":
+        assert isinstance(result, F.Buildable), result
+    else:
+        assert isinstance(result, F.Skip) and result.reason == F.UNCERTAIN_COMPANY
+
+
+def test_review2_dedupe_alnum_name_buildable(env):
+    """6. 纯字母数字的名称照常查重、可建。"""
+    result = only(env.make().plan(env.export(policy_name="ABC123"), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+
+
+def test_review2_dedupe_fullwidth_alnum_blocked(env):
+    """6. 平台已有全角「ＡＢＣ１２３」，本条半角「ABC123」按归一同名拦下；反向亦然。"""
+    env.server.existing.append({"rowId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "c_name": "ＡＢＣ１２３"})
+    result = only(env.make().plan(env.export(policy_name="ABC123"), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "平台已有同名记录，未建单"
+    env.server.existing[0]["c_name"] = "ABC123"
+    result = only(env.make().plan(env.export(policy_name="ＡＢＣ１２３"), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "平台已有同名记录，未建单"
+
+
+def test_review2_image_shadow_found_by_exact_query(env):
+    """7. 关键词搜索不带出影子标签时，单独精确查一次「全名_image」仍能拦下。"""
+    env.web.keyword_exact = True
+    env.web.tables["tag"].append(dict(env.web.tables["tag"][0], rowid="cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                                      f_tag_name="合成标签_image"))
     result = only(env.make().plan(env.export(), "正式", COMPANY_A))
     assert isinstance(result, F.Skip) and result.reason == "标签存在 _image 影子版本：需人工选择"

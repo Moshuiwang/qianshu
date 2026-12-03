@@ -823,18 +823,14 @@ class Official:
         require(status is not None, error)
         return Record(record_id, name, status, utc(raw["_updatedAt"], platform=True), state)
 
-    def find(self, name, fold=None, *, require_page_signal=False, contains=None):
+    def find(self, name, fold=None, *, require_page_signal=False):
         """官方同名查询：明道云端按原串精确查询。fold 为归一函数时（#154 正式单传入 `name_key`），查询前按它算出
-        本条的归一名，返回后候选行名称按同一函数归一、与本条相同即算同名命中；未传时按原串逐字相等（X5 不变）。
-        contains 给出时改为按该子串「包含」查询（060 flow 传入归一名中的稳定子串，覆盖全半角等归一同名）。"""
+        本条的归一名，返回后候选行名称按同一函数归一、与本条相同即算同名命中；未传时按原串逐字相等（X5 不变）。"""
         same = fold or (lambda value: value)
         wanted = same(name)
         spec = self.config["search"]
         control = spec["name_control"]
         condition = {"type": "condition", "field": control, "operator": "eq", "value": name}
-        if contains is not None:
-            require(receipt(contains), "查重子串无效")
-            condition = {"type": "condition", "field": control, "operator": "contains", "value": contains}
         records = {}
         for view in spec["view_ids"]:
             def fetch(page):
@@ -1000,6 +996,7 @@ class Official:
                             require(mapped in allowed and (not label or mapped == label), invalid_status)
                         elif label:
                             require(label in allowed, invalid_status)
+        return rows
 
     def delete(self, current):
         condition = self.config["delete"]["condition"]

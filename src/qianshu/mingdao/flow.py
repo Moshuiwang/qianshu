@@ -15,10 +15,8 @@
 公司表、标签表、资费表现有凭据不可读（S-0-5），一律从政策表的同公司历史政策现查与复用。
 """
 
-import functools
 import http.client
 import json
-import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field, replace
@@ -40,7 +38,7 @@ RECORD_ID_PATH = ("data", "data", "rowid")
 APPROVAL_PENDING = "\0待绑定本批存档链接\0"
 # G620：国家名对应多家公司、关键词也区分不开时的固定原因码（不猜、不默认取其中一家）。
 UNCERTAIN_COMPANY = "公司不确定：需申请人补充"
-CROSS_COUNTRY = "跨国申请，整封不建"
+CROSS_COUNTRY = "跨国或国家不明，整封不建"
 PACKAGES_UNCONFIRMED = "节目包读取未确认"
 HISTORY_UNPROVEN = "状态历史无法证明未提交"
 LOGIN_EXPIRED = "明道云网页登录失效，重新登录一次后仍失效，本批不建"
@@ -137,32 +135,13 @@ def name_key(name):
     return " ".join(unicodedata.normalize("NFKC", name).split()) if isinstance(name, str) else ""
 
 
-@functools.cache
-def _unstable_chars():
-    """归一后会出现、但不只由自身产生的字符：某个别的码位经 NFKC 后含它，或它本身会被 NFKC 改写。
-    查重的子串只用不在此集合内的字符，平台上任何 name_key 同名的原串都必然逐字含这段子串。"""
-    unstable = set()
-    for code in range(sys.maxunicode + 1):
-        char = chr(code)
-        # 只有带分解表项的码位与韩文音节（算法合成，无分解表项）会被 NFKC 改写或由别的码位合成。
-        if not 0xD800 <= code <= 0xDFFF and (unicodedata.decomposition(char) or 0xAC00 <= code <= 0xD7A3):
-            unstable.add(char)
-            unstable.update(unicodedata.normalize("NFKC", char))
-    return frozenset(unstable)
-
-
-def stable_substring(name):
-    """name_key(name) 中最长的一段「稳定」字符（不含空白、不受 NFKC 合成或兼容映射影响）；没有时返回空串。"""
-    unstable = _unstable_chars()
-    best, run = "", ""
-    for char in name_key(name):
-        if char.isspace() or char in unstable or unicodedata.combining(char):
-            run = ""
-            continue
-        run += char
-        if len(run) > len(best):
-            best = run
-    return best
+def name_variants(name):
+    """平台查重的精确查询变体：原串、NFKC 归一串、ASCII 全角化串、空白折叠串（审核第二轮第 6 项），去重保序。
+    这四种覆盖不到的归一同名写法见 CREATE_ORDER.md「060 flow」查重一条的剩余风险。"""
+    folded = name_key(name)
+    fullwidth = "".join("\u3000" if c == " " else chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in folded)
+    variants = [name, unicodedata.normalize("NFKC", name), fullwidth, folded]
+    return list(dict.fromkeys(v for v in variants if O.receipt(v)))
 
 
 # ---------------------------------------------------------------- 主体
@@ -192,7 +171,7 @@ class Flow:
         # #225 清单（结构见 `checklist_items`）；None 时按现查与历史复用规则执行。
         self.checklist = checklist
         if web is not None:
-            columns = {"company": ("name_cn", "code", "id"), "tag": ("name", "end"),
+            columns = {"company": ("name_cn", "code", "id", "country_id"), "tag": ("name", "end"),
                        "tariff": ("company", "package", "price_plan", "unit", "version", "start", "end")}
             spec = self.flow.get("web")
             O.require(isinstance(spec, dict) and all(
@@ -264,16 +243,8 @@ class Flow:
             return []
         if not O.receipt(company):
             return [Skip(i, _policy_id(d), _raw_name(d, mode), "公司（国家）不明或跨公司，整封不建") for i, d in enumerate(rows)]
-        # 整封先核国家证据（审核第 1 项）：任一条出现与本封不同的国家即整封不建，不逐条放行。
-        countries = set()
-        for draft in rows:
-            results_map = draft.get("field_results") if isinstance(draft, dict) else None
-            country = results_map.get("country") if isinstance(results_map, dict) else None
-            if country is not None and not isinstance(country, dict):
-                countries.add(object())
-            elif isinstance(country, dict) and country.get("value") is not None:
-                countries.add(country.get("value"))
-        if countries - {company}:
+        # 整封先核国家证据：任一条的国家不是「已确定且等于本封」（待确认、候选多国、为空、结构异常）即整封不建。
+        if not all(_country_confirmed(draft, company) for draft in rows):
             return [Skip(i, _policy_id(d), _raw_name(d, mode), CROSS_COUNTRY) for i, d in enumerate(rows)]
         names = [name_key(_raw_name(d, mode)) for d in rows]
         results = []
@@ -387,13 +358,15 @@ class Flow:
         O.require(len(tag_ids) == len(values["user_tags"]), "用户标签与查得的标签行数不一致", Missing)
         tags = tuple(zip(tag_ids, values["user_tags"]))
 
-        # 平台查重（审核第 2 项）：按归一名中最长的稳定子串做「包含」查询，分页须完整（#62），再本地按 name_key 比较；
-        # 任何 name_key 同名的原串都逐字含这段子串。取不出稳定子串即证明不了覆盖，不建。
-        probe = stable_substring(values["policy_name"])
-        O.require(probe, "平台查重无法证明覆盖归一同名，未建单")
+        # 平台查重：对 name_variants 的每个变体分别做服务端精确查询，分页须完整（#62），合并后本地按 name_key 比较；
+        # 任一次查询分页不完整或报错即不建。台账按 Message-ID 去重是另一道防线。
+        same = set()
         try:
-            same = lookup.api.find(values["policy_name"], fold=name_key, require_page_signal=True, contains=probe)
-        except O.Stop:
+            for variant in name_variants(values["policy_name"]):
+                same.update(sid.lower() for sid in lookup.api.find(variant, fold=name_key, require_page_signal=True))
+        except O.OutletConflict:
+            raise
+        except Exception:
             raise O.Stop("平台查重分页不完整，未建单") from None
         O.require(not same, "平台已有同名记录，未建单")
         return Item(index=index, policy_id=policy_id, name=values["policy_name"], company=company, mode=mode,
@@ -507,6 +480,21 @@ class Flow:
 
     # ------------------------------------------------------------ delete_test
 
+    def _always_new(self, rows):
+        """状态历史里至少有一条可识别的状态改动，且每条改动前后都只是「新建」（前值可为空，即创建）。"""
+        official = self.config["official"]
+        status_map = official["status_map"]
+
+        def status(value, label):
+            return status_map.get(value) if value else (label or None)
+
+        changes = [change for row in rows if isinstance(row, dict)
+                   for change in (row.get("content") or {}).get("logData", [])
+                   if isinstance(change, dict) and change.get("id") == official["status_control"]]
+        return bool(changes) and all(
+            status(c.get("newValue"), c.get("newText")) == O._NEW
+            and status(c.get("oldValue"), c.get("oldText")) in (None, O._NEW) for c in changes)
+
     def delete_test(self, record_id, ledger_name):
         """附录 A3：只删台账登记的测试单；删前三项核对，删除只发一次。"""
         if not (O.uuid_record(record_id) and O.receipt(ledger_name) and ledger_name.startswith(TEST_PREFIX)):
@@ -522,19 +510,29 @@ class Flow:
                 raise
             except Exception:
                 return Failed("删除前回读未确认，未删除")
-            if current.name != ledger_name:
-                return Failed("删除前名称与台账不一致，未删除")
-            if current.record_id.lower() != record_id.lower():
-                return Failed("删除前记录 ID 与台账不一致，未删除")
-            if current.status != O._NEW:
-                return Failed("删除前状态不是「新建」，未删除")
-            # 状态历史须能证明从未进入「待配置」及后续状态；读不到、不完整或曾进入都不删（审核第 7 项）。
+            failure = _delete_mismatch(current, record_id, ledger_name)
+            if failure:
+                return Failed(failure)
+            # 状态历史须完整读取并正面证明从创建到现在一直是「新建」；读不到、不完整、无可识别状态记录或进过别的状态都不删。
             try:
-                api.history(current)
+                O.require(self._always_new(api.history(current)), HISTORY_UNPROVEN)
             except O.OutletConflict:
                 raise
             except Exception:
                 return Failed(HISTORY_UNPROVEN)
+            # 发删除前再回读一次名称、ID 与状态。
+            try:
+                raw = api.read(record_id)
+                if raw is O._MISSING:
+                    return Failed("删除前回读不到记录，未删除")
+                current = api.record(api.detail(raw, record_id))
+            except O.OutletConflict:
+                raise
+            except Exception:
+                return Failed("删除前回读未确认，未删除")
+            failure = _delete_mismatch(current, record_id, ledger_name)
+            if failure:
+                return Failed(failure)
             refused = None
             try:
                 api.delete(replace(current, record_id=record_id))
@@ -621,7 +619,9 @@ def web_tags(lookup, context, names, end_date):
     selected, created = [], []
     for name in names:
         found = lookup.web_rows("tag", name)
-        O.require(not image_shadow_conflict(name, found, columns, context),
+        # 影子标签单独精确查一次「全名_image」，不依赖关键词搜索会不会带出它（第二轮第 7 项）。
+        shadow = [] if name.endswith(IMAGE_SUFFIX) else lookup.web_rows("tag", name + IMAGE_SUFFIX)
+        O.require(not image_shadow_conflict(name, [*found, *shadow], columns, context),
                   "标签存在 _image 影子版本：需人工选择", Missing)
         rows = [row for row in found if row.get(columns["name"]) == name]
         if not rows:
@@ -661,6 +661,30 @@ def history_tags(lookup, context, names, end_date):
     if names:
         raise Missing("标签结束日期无法核对")
     return O.compact([]), ()
+
+
+def _delete_mismatch(current, record_id, ledger_name):
+    if current.name != ledger_name:
+        return "删除前名称与台账不一致，未删除"
+    if current.record_id.lower() != record_id.lower():
+        return "删除前记录 ID 与台账不一致，未删除"
+    if current.status != O._NEW:
+        return "删除前状态不是「新建」，未删除"
+    return None
+
+
+def _country_confirmed(draft, company):
+    """本条国家须已确定且等于本封：有值、无需确认、陈述状态「确定」、陈述值与候选都只有本封国家。"""
+    results = draft.get("field_results") if isinstance(draft, dict) else None
+    country = results.get("country") if isinstance(results, dict) else None
+    statement = country.get("statement") if isinstance(country, dict) else None
+    if not isinstance(statement, dict):
+        return False
+    candidates = statement.get("candidates", [])
+    return (country.get("value") == company and country.get("has_value") is True
+            and country.get("needs_confirmation") is False and statement.get("status") == "确定"
+            and statement.get("value") == company and isinstance(candidates, list)
+            and all((c.get("value") if isinstance(c, dict) else c) == company for c in candidates))
 
 
 def _relation_sids(value):
@@ -830,23 +854,32 @@ class Lookup:
             raise Missing("本公司在公司表中查不到")
         code = flow.get("company_codes", {}).get(company_name)
         if code is not None:
-            # 登记了公司代码时，只命中一行也要求代码相等（审核第 8 项）。
+            # 登记了公司代码时，只命中一行也要求代码相等。
             rows = [row for row in rows if row.get(columns["code"]) == code]
         if len(rows) != 1:
             raise Missing(UNCERTAIN_COMPANY)  # G620：不猜、不默认取其中一家
         row, = rows
+        # 命中行须有 Code；同一 COUNTRY_ID 下有多家公司时，须在 company_codes 登记且代码一致（第二轮第 5 项）。
+        country_id = row.get(columns["country_id"])
+        if not O.receipt(row.get(columns["code"])) or country_id in (None, ""):
+            raise Missing(UNCERTAIN_COMPANY)
+        siblings = [r for r in self.web_rows("company", str(country_id))
+                    if str(r.get(columns["country_id"])) == str(country_id)]
+        O.require(any(r.get("rowid") == row["rowid"] for r in siblings), UNCERTAIN_COMPANY, Missing)
+        if len(siblings) > 1 and code is None:
+            raise Missing(UNCERTAIN_COMPANY)
         O.require(row.get(columns["id"]) not in (None, ""), "本条公司ID缺失", Missing)
         return row["rowid"], row[columns["id"]]
 
     def web_tariff(self, context, tariff, start_date):
         """资费表现查（审核第 4 项）：先按公司关联（行 ID）限定，再要求包、计划、单位、版本逐字相同，
-        且生效区间含调整后的开始日期（开始日必填；结束日为空视为未截止）；适用行须唯一。缺列或取值读不懂即不建。"""
+        且生效区间含调整后的开始日期（开始日必填；结束日列须返回，明确为空才视为未截止）；适用行须唯一。缺列或取值读不懂即不建。"""
         columns = self.config["flow"]["web"]["tariff"]["columns"]
         start = O.calendar_date(start_date, "开始日期无效")
         version = tariff.get("version") or None
         rows = []
         for row in self.web_rows("tariff", tariff["base_package"]):
-            O.require(all(columns[key] in row for key in ("company", "package", "price_plan", "unit", "start")),
+            O.require(all(columns[key] in row for key in ("company", "package", "price_plan", "unit", "start", "end")),
                       "资费表缺列，无法核对", Missing)
             if [sid.lower() for sid in _relation_sids(row[columns["company"]])] != [context.company.lower()]:
                 continue
@@ -938,7 +971,8 @@ class Lookup:
         for package in packages:
             wanted = O.draft_package_names(package)
             for row in context.rows:
-                if row.get(control) in (None, "", 0, []):
+                # 列表行明确为空才算本条无节目包；控件没随列表返回（None）时显式读这一条的关联行，不跳过。
+                if control in row and row[control] in (None, "", 0, []):
                     continue
                 # 只有完整读到且确认零命中才回退到更早一条（审核第 3 项）；读失败、分页不全、缺子控件、
                 # 同一行内该包对不唯一，都按「节目包读取未确认」停下。
