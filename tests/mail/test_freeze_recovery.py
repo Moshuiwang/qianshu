@@ -314,3 +314,36 @@ def test_service_confirmation_metadata_only(tmp_path, monkeypatch, case, reason,
             assert retry != request and store.request_confirmation(*keys, retry_of=request) == retry
             trial.poll()
             assert store.row("SELECT status FROM recovery_request WHERE id=?", retry)[0] == "restored"
+
+
+@pytest.mark.parametrize("opened", ["other", "self"])
+def test_rebuild_checks_seen_per_message(tmp_path, monkeypatch, opened):
+    # G576：整箱重建可达数小时。期间人工打开另一封已读完的信属正常，不再作废整轮；
+    # 正在读的这封在读信前后已读位变化（机器人只读不成立）仍作废并保持冻结。
+    from trial_segments import Inbox as Box
+    store, inbox = Store(tmp_path / "trial"), Inbox()
+    inbox.add(synthetic(2, "second"))
+    inbox.add(synthetic(3, "third"))
+    trial = revision_trial(store, inbox, [])
+    trial.poll()
+    original = Box.uid
+
+    def touch(box, command, *args):
+        result = original(box, command, *args)
+        if command == "FETCH" and args[1] == "(BODY.PEEK[TEXT])":
+            if opened == "other" and args[0] == "3":
+                box.seen.add(2)
+            elif opened == "self" and args[0] == "2":
+                box.seen.add(2)
+        return result
+
+    with closing(store.db):
+        store.freeze(trial.scope, "mapping")
+        monkeypatch.setattr(Box, "uid", touch)
+        trial.poll()
+        box = trial.box()
+        assert box["state"] == "frozen"
+        assert box["reason"] == ("reconciling" if opened == "other" else "mapping")
+        if opened == "other":
+            confirm_snapshot(store, trial, box)
+            assert trial.box()["state"] == "active"
