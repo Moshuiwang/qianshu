@@ -37,7 +37,7 @@ def test_dryrun_writes_nothing_and_posts_one_summary(e2e):
     e2e.flow.missing.add("乙国")
     e2e.mail.reply("<r1@example.com>", "<a1@example.org>", when=T0 - timedelta(days=3))
     e2e.mail.reply("<r2@example.com>", "<a2@example.org>", when=T0 - timedelta(days=2))
-    e2e.mail.reply("<r3@example.com>", "<a1@example.org>", "同意，但请先核对", when=T0 - timedelta(days=1))
+    e2e.mail.reply("<r3@example.com>", "<a1@example.org>", "暂不同意", when=T0 - timedelta(days=1))  # G673 换用否定回复
     e2e.run(times=2)
     assert e2e.flow.count("create") == 0 and e2e.flow.count("delete") == 0
     assert e2e.publish.calls == []
