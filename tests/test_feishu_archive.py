@@ -402,7 +402,8 @@ def test_preview_masks_entire_header_block(setup, anchor):
     )
     batch = excerpt_batch(batch, "使用场景", context, context)
     preview = a.preview_archive_batch(batch, config=cfg)
-    assert preview.blocks[3].split("　", 1)[1] == "[已脱敏]\r\n>\r\nScenario: 可见明细"
+    # 0.6.4.2（G693）：多行列值写入时换行改为空格（续行并入上一列后按一行写）。
+    assert preview.blocks[3].split("　", 1)[1] == "[已脱敏] > Scenario: 可见明细"
 
 
 @pytest.mark.parametrize("label,quote,allowed", [
@@ -477,7 +478,8 @@ def test_x8b_preview_binds_exact_published_blocks(setup, binding):
     quote = "政策原文\n内部审批备注\n模拟终端账号"
     batch = excerpt_batch(batch, "政策内容", quote, quote)
     preview = a.preview_archive_batch(batch, config=cfg)
-    assert quote in preview.body and preview.fingerprint != original.fingerprint
+    # 0.6.4.2（G693）：多行列值按一行写，换行改为空格。
+    assert " ".join(quote.splitlines()) in preview.body and preview.fingerprint != original.fingerprint
     digest = {"missing": None, "old_preview": original.fingerprint, "matching": preview.fingerprint}[binding]
     register(batch, owner_release="X8b", preview_fingerprint=digest)
     result = run(batch)

@@ -587,34 +587,95 @@ def _field(draft: Any, name: str) -> str | None:
 _COLUMN_LINE = re.compile(r"([^：:\r\n]+)[：:][ \t]*([^\r\n]*)")
 
 
+ARCHIVE_SEE_SOURCE = "见原文"
+
+
 def archive_columns(parsed: Any, body: str):
-    """存档五列（活动周期、每个标签的用户数、政策内容、使用场景、标签名称）只取本条原文段内带列名的单行值。
-    审核 #4：某列的值之后、下一个列名之前（含末列之后）还有非空行时，无法确定它属于哪一列，存档失败、整批不建；
-    不做续行拼接。缺列、重复列或空值同样失败。"""
+    """存档五列（活动周期、每个标签的用户数、政策内容、使用场景、标签名称）取本条原文段内带列名的值。
+    0.6.4.2（G693）：某列值之后、下一个列名之前的非空行（续行）并入上一列；列名后为空时取其后续行；
+    组末缺列填「见原文」并标注本条列值由解析结果填写。段落取不到或同组重复列时 raise ValueError，
+    由 archive_policy 降级用解析字段填写。"""
     from ..draft import SourceExcerpt
     from ..feishu.archive import _FIELDS, ArchivePolicy
 
     span = parsed.source_span
     if not span or not 0 <= span[0] < span[1] <= len(body):
         raise ValueError
-    groups, group, started = [], {}, False
+    groups, group, current = [], {}, None
     for line in re.finditer(r"[^\r\n]+", body[span[0]:span[1]]):
-        text = line[0]
+        text, offset = line[0], span[0] + line.start()
         match = _COLUMN_LINE.fullmatch(text)
         field = match[1].strip() if match else None
         if field in _FIELDS:
-            if field in group or not match[2].strip():
+            if field in group:
                 raise ValueError
-            group[field] = SourceExcerpt(text=match[2], start=span[0] + line.start() + match.start(2))
-            started = True
+            value = match[2]
+            group[field] = SourceExcerpt(text=value, start=offset + match.start(2)) if value.strip() else None
+            current = field
             if set(group) == set(_FIELDS):
                 groups.append(group)
                 group = {}
-        elif started and text.strip():
-            raise ValueError
-    if group or not groups:
+        elif current is not None and text.strip():
+            target = groups[-1] if not group and groups else group
+            if current not in target:
+                continue
+            quote = target[current]
+            begin = quote.start if quote is not None else offset
+            target[current] = SourceExcerpt(text=body[begin:offset + len(text)], start=begin)
+    if group:
+        groups.append(group)
+    if not groups:
         raise ValueError
-    return ArchivePolicy(parsed.policy_type.value, tuple(groups))
+    derived = False
+    filled = []
+    for item in groups:
+        row = {}
+        for field in _FIELDS:
+            quote = item.get(field)
+            if quote is None:
+                quote, derived = SourceExcerpt(text=ARCHIVE_SEE_SOURCE), True
+            row[field] = quote
+        filled.append(row)
+    return ArchivePolicy(_kind(parsed), tuple(filled), derived=derived)
+
+
+def _value(parsed: Any, name: str):
+    return getattr(getattr(parsed, name, None), "value", None)
+
+
+def _kind(parsed: Any) -> str:
+    kind = _value(parsed, "policy_type")
+    return kind if kind in ("定向政策", "公开政策") else "定向政策"
+
+
+def archive_fallback(parsed: Any):
+    """0.6.4.2（G693）降级：本条原文段落取不到时，五列由已解析字段填写，取不到的列填「见原文」；
+    存档里标注「本条列值由解析结果填写，请以原文为准」。值同样过遮盖与出口比对（feishu/archive）。"""
+    from ..draft import SourceExcerpt
+    from ..feishu.archive import ArchivePolicy
+
+    def text(value: Any) -> str | None:
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    start, end = text(_value(parsed, "start_date")), text(_value(parsed, "end_date"))
+    tags = _value(parsed, "user_tags")
+    tags = [t.strip() for t in tags if isinstance(t, str) and t.strip()] if isinstance(tags, list) else []
+    values = {
+        "活动周期": f"{start} 至 {end}" if start and end else None,
+        "每个标签的用户数": None,
+        "政策内容": text(_value(parsed, "policy_name")),
+        "使用场景": text(_value(parsed, "user_scope")),
+        "标签名称": "、".join(tags) or None,
+    }
+    group = {field: SourceExcerpt(text=value or ARCHIVE_SEE_SOURCE) for field, value in values.items()}
+    return ArchivePolicy(_kind(parsed), (group,), derived=True)
+
+
+def archive_policy(parsed: Any, body: str):
+    try:
+        return archive_columns(parsed, body)
+    except Exception:
+        return archive_fallback(parsed)
 
 
 class ArchiveAdapter:
@@ -639,12 +700,14 @@ class ArchiveAdapter:
             if ref is not None:
                 refs.setdefault(ref.index, ref)
         country = next((item.country or item.company for item in batch.items if item.country or item.company), None)
+        if not refs:
+            return Failed("material_refs")
+        if country is None:
+            return Failed("material_country")
         try:
-            if not refs or country is None:
-                raise ValueError
-            policies = tuple(archive_columns(refs[index].parsed, batch.application_text) for index in sorted(refs))
+            policies = tuple(archive_policy(refs[index].parsed, batch.application_text) for index in sorted(refs))
         except Exception:
-            return Failed("存档材料不完整（缺带列名的原文段落），本批不建")
+            return Failed("material_columns")
         material = A.PublishBatch(
             version=hashlib.sha256(batch.application_id.encode()).hexdigest()[:16],
             utc_date=self.now().date(), country=country, body=batch.application_text, policies=policies,

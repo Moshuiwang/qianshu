@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -36,6 +37,14 @@ from .ports import (
 from .redact import redact
 
 _LOG = logging.getLogger(__name__)
+_ARCHIVE_CODE = re.compile(r"[a-z_]+(?::[a-z_]+)*")
+
+
+def archive_code(reason: str | None) -> str:
+    """存档失败或未知的固定短码（0.6.4.2）：取「stage:reason」或适配层短码（如 material_columns），
+    丢掉其后的中文说明；不是固定短码的一律记 unspecified，不把原文或链接写进日志与群消息。"""
+    head = (reason or "").split("：", 1)[0].strip()
+    return head if _ARCHIVE_CODE.fullmatch(head) else "unspecified"
 READ_FAILURE_NOTICE = timedelta(hours=1)
 WHOLE = "整封"
 UNREADABLE = "邮件读不出，交人工"
@@ -528,13 +537,15 @@ class Engine:
         try:
             result = self.archive.publish(batch, test)
         except Exception:
-            result = Unknown("存档调用异常")
+            result = Unknown("call_exception")
         if isinstance(result, Link):
             self.report(ArchiveOutcome(batch.application_id, test, "published", result.url))
         elif isinstance(result, Failed):
+            _LOG.warning("approval_archive outcome=failed stage_reason=%s", archive_code(result.reason))
             self.report(ArchiveOutcome(batch.application_id, test, "failed", reason=result.reason))
         else:
-            result = result if isinstance(result, Unknown) else Unknown("存档返回无法识别")
+            result = result if isinstance(result, Unknown) else Unknown("unrecognized")
+            _LOG.warning("approval_archive outcome=unknown stage_reason=%s", archive_code(result.reason))
             self.report(ArchiveOutcome(batch.application_id, test, "unknown", reason=result.reason))
         return result
 
@@ -619,6 +630,7 @@ class Engine:
         published = self._publish(batch, True)
         if not isinstance(published, Link):
             why = "【测试】存档失败，本批不建" if isinstance(published, Failed) else "【测试】存档结果未知，本批不建"
+            why += f"（{archive_code(published.reason)}）"
             reasons = [(item.name, why), *reasons]
         else:
             created = self._create_one("test", reply, batch, item, True, published.url)
@@ -654,6 +666,7 @@ class Engine:
             published = self._publish(batch, False)
             if not isinstance(published, Link):
                 why = "存档失败，本批不建" if isinstance(published, Failed) else "存档结果未知，本批不建"
+                why += f"（{archive_code(published.reason)}）"
                 reasons += [(item.name, why) for item in ok]
                 ok = []
             for index, item in enumerate(ok):
