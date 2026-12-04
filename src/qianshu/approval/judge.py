@@ -5,7 +5,7 @@ import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
-from ..mail.message import _ATTRIBUTION, authored_reply
+from ..mail.message import _ATTRIBUTION, _DIVIDER, _REPLY_ORIGINAL_DIVIDER, authored_reply
 
 AGREE = "同意"
 # 附录 A1 的 9 个词，加编排者裁定补充的 3 个（只会让判为同意的变少）。
@@ -164,22 +164,66 @@ class _VisibleText(HTMLParser):
             self.lines[-1] += data
 
 
+# 0.6.3 J1（astra P1）：可剥的引文头只认客户端真实格式（按 0.6.2 演练 38 封与 s0-8 样本），形如
+# 「姓名 <地址>于2026年7月2日 周四15:16写道：」「姓名 <地址> 于2026年7月31日周五 04:09写道:」，
+# 以及 s0-8 样本里的「在 2026年10月15日 09:30，姓名<地址> 写道：」。
+# 纯文本侧宽松的 _ATTRIBUTION（.+写道:）前缀什么都能吃，不再用于 HTML 剥行。
+# 姓名：2～3 个汉字，或 1～2 个英文单词，或不写；不得含审批词。地址必须是 <…@…>。日期、星期、时间写死。
+_HEADER_NAME = r"(?P<name>[\u4e00-\u9fff]{2,3}|[A-Za-z]{1,20}(?: [A-Za-z]{1,20})?)"
+_HEADER_ADDRESS = r"<[^<>\s@]+@[^<>\s@]+>"
+_CLIENT_QUOTE_HEADER = re.compile(
+    rf"(?:{_HEADER_NAME} ?)?{_HEADER_ADDRESS} ?于 ?\d{{4}}年\d{{1,2}}月\d{{1,2}}日 ?周[一二三四五六日天] ?"
+    r"\d{1,2}:\d{2} ?写道[:：]"
+    # s0-8 样本里另一客户端的纯文本格式：「在 2026年10月15日 09:30，姓名<地址> 写道：」（NFKC 后逗号为半角）
+    rf"|在 ?\d{{4}}年\d{{1,2}}月\d{{1,2}}日 ?\d{{1,2}}:\d{{2}}[,，] ?(?:{_HEADER_NAME.replace('name', 'name2')} ?)?"
+    rf"{_HEADER_ADDRESS} ?写道[:：]")
+_HEADER_NAME_DENY = ("同意", "审批", "不", "否", "拒", "驳", "缓", "停", "待", "撤")
+_HEADER_NAME_DENY_EN = {"no", "not", "reject", "rejected", "deny", "denied", "hold", "wait", "pending", "pause",
+                        "later", "ok", "yes", "agree", "approve", "approved"}
+
+
+def is_client_quote_header(line: str) -> bool:
+    """整行（NFKC 归一、空白折叠为单个空格后）是否为客户端真实格式的引文头，且姓名位不含审批词。"""
+    flat = " ".join(unicodedata.normalize("NFKC", line).split())
+    match = _CLIENT_QUOTE_HEADER.fullmatch(flat)
+    if match is None:
+        return False
+    name = match.group("name") or match.group("name2") or ""
+    if any(word in name for word in _HEADER_NAME_DENY):
+        return False
+    return not any(word in _HEADER_NAME_DENY_EN for word in name.casefold().split())
+
+
 def _quote_header_index(parser: _VisibleText) -> int | None:
-    """0.6.3：第一个 blockquote 之前紧贴的那行引文头（「某某 <地址> 于 … 写道:」）的下标，没有则 None。
+    """0.6.3：第一个 blockquote 之前紧贴的那行引文头的下标，没有则 None。
 
     三条同时成立才算：是 blockquote 之前最后一行非空可见文字；与 blockquote 之间没有其他非空可见文字；
-    整行完全匹配纯文本侧的引文头规则 _ATTRIBUTION。另加一条只收紧的限制：行内含「同意」不算引文头。
+    整行是客户端真实格式的引文头（J1：is_client_quote_header，不再用宽松的 _ATTRIBUTION）。
+    其他写法一律不剥，交给不一致判定（交人工）。
     """
     if parser.first_quote is None:
         return None
     for index in range(parser.first_quote - 1, -1, -1):
-        flat = unicodedata.normalize("NFKC", parser.lines[index]).strip()
-        if not flat:
+        if not parser.lines[index].strip():
             continue
-        if _ATTRIBUTION.fullmatch(flat) and AGREE not in _normalized(flat):
-            return index
-        return None
+        return index if is_client_quote_header(parser.lines[index]) else None
     return None
+
+
+def _plain_header_ok(content: str) -> bool:
+    """J1：只有纯文本、没有 HTML 段时，纯文本切分若是在「…写道:」引文头处切开的，该行须是客户端真实格式。
+
+    纯文本切分（mail.message.authored_reply）的 _ATTRIBUTION 是既有行为，不改；这里只在判同意时多一道核对。
+    """
+    for line in content.strip().splitlines():
+        stripped = line.strip()
+        if stripped.startswith((">", "＞")) or _REPLY_ORIGINAL_DIVIDER.fullmatch(stripped):
+            return True
+        if _DIVIDER.fullmatch(stripped):
+            return True
+        if _ATTRIBUTION.fullmatch(stripped):
+            return is_client_quote_header(stripped)
+    return True
 
 
 def _html_authored(content: str) -> str | None:
@@ -241,7 +285,7 @@ def judge_reply(parts: tuple[tuple[str, str], ...]) -> Verdict:
     authored = []
     for kind, content in sources:
         text = authored_reply(kind, content, require_separator=True)
-        if text is None:
+        if text is None or (not html and not _plain_header_ok(content)):
             return Verdict(False, "新写部分切不准，交人工", None, raw_mentions)
         if not text.strip():
             return Verdict(False, "新写部分为空", None, raw_mentions)

@@ -25,7 +25,9 @@ def _judge(html: str, plain: str = PLAIN):
 @pytest.mark.parametrize("html", [
     f"<div>同意</div><div>{HEAD}</div>{QUOTE}",
     f"<div>同意</div><div><br></div><div>{HEAD}<br></div><div><br></div>{QUOTE}",   # 中间只有空行
-    f"<p>同意</p><p>钱七 &lt;qianqi@example.com&gt; wrote:</p>{QUOTE}",                 # 英文引文头
+    f"<p>同意</p><p>钱七 &lt;qianqi@example.com&gt;于2026年7月2日 周四15:16写道：</p>{QUOTE}",  # 另一种真实空格位置
+    f"<p>同意</p><p>Wu Jiu &lt;wujiu@example.com&gt;于2026年7月2日 周四15:16写道：</p>{QUOTE}",  # 英文名
+    f"<p>同意</p><p>&lt;wujiu@example.com&gt;于2026年7月2日 周四15:16写道：</p>{QUOTE}",          # 不写姓名
 ])
 def test_quote_header_before_blockquote_is_stripped(html):
     verdict = _judge(html)
@@ -104,3 +106,63 @@ def test_real_format_samples(path):
 
 def test_real_format_samples_present():
     assert len(list(SAMPLES.glob("*.json"))) == 2
+
+
+# ---------- 0.6.3 J1（astra P1）：HTML 侧只剥客户端真实格式的引文头 ----------
+
+J1_PLAIN_QUOTE = "> 合成原文\n> 合成原文第二行"
+
+
+def _j1(line: str):
+    """纯文本与 HTML 同步：第一行「同意」，第二行是 line，之后接引文。"""
+    plain = f"同意\n{line}\n{J1_PLAIN_QUOTE}"
+    html_line = line.replace("<", "&lt;").replace(">", "&gt;")
+    html = f"<div>同意</div><div>{html_line}</div>{QUOTE}"
+    return plain, html
+
+
+J1_LINES = [
+    "第二项暂缓，申请人写道：",                                                  # astra 原例
+    "另外，申请人写道：",                                                        # 变体 1：前缀「另外」
+    "另外 吴九 <wujiu@example.com> 于2026年7月31日周五 04:09写道:",
+    "另外吴九 <wujiu@example.com> 于2026年7月31日周五 04:09写道:",
+    "不同意 <wujiu@example.com> 于2026年7月31日周五 04:09写道:",                  # 变体 2：姓名位写「不同意」
+    "不同意 <wujiu@example.com>于2026年7月2日 周四15:16写道：",
+    "暂缓 <wujiu@example.com>于2026年7月2日 周四15:16写道：",
+    "Not yet <wujiu@example.com>于2026年7月2日 周四15:16写道：",
+    "钱七 <wujiu@example.com> wrote:",                                           # 其他格式一律不剥
+    "钱七 <wujiu@example.com> 于2026-07-31 04:09写道:",
+    "钱七 于2026年7月31日周五 04:09写道:",                                       # 无地址
+    "在 2026年10月15日 09:30，暂缓<wujiu@example.com> 写道：",                      # 第二种格式，姓名位放审批词
+    "在 2026年10月15日 09:30，第二项暂缓 吴九<wujiu@example.com> 写道：",
+    "在 2026年12月1日，申请人 写道：",                                            # 缺时间与地址
+]
+
+
+@pytest.mark.parametrize("line", J1_LINES)
+def test_j1_loose_header_in_both_parts_is_not_approved(line):
+    plain, html = _j1(line)
+    verdict = judge_reply((("text/plain", plain), ("text/html", html)))
+    assert not verdict.approved, verdict.reason
+
+
+@pytest.mark.parametrize("line", J1_LINES)
+def test_j1_loose_header_plain_only_is_uncut(line):
+    plain, _ = _j1(line)
+    verdict = judge_reply((("text/plain", plain),))
+    assert not verdict.approved and "切不准" in verdict.reason
+
+
+@pytest.mark.parametrize("line", [
+    "吴九 <wujiu@example.com> 于2026年7月31日周五 04:09写道:",
+    "钱七 <qianqi@example.com>于2026年7月2日 周四15:16写道：",
+    "在 2026年10月15日 09:30，赵六<zhaoliu@example.com> 写道：",
+])
+def test_j1_client_header_still_approved(line):
+    plain, html = _j1(line)
+    assert judge_reply((("text/plain", plain), ("text/html", html))).approved
+    assert judge_reply((("text/plain", plain),)).approved
+
+
+def test_j1_plain_only_divider_reply_unaffected():
+    assert judge_reply((("text/plain", PLAIN),)).approved

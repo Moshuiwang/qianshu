@@ -24,9 +24,12 @@ def test_keyword_rule(text, approved):
 
 
 def test_reply_cut_uses_authored_part_only():
-    body = "同意\n\n在 2026年12月1日，申请人 写道：\n> 是否同意？"
+    # 0.6.3 J1：只有纯文本时，引文头须是客户端真实格式；原「在 2026年12月1日，申请人 写道：」改判切不准。
+    body = "同意\n\n在 2026年12月1日 09:30，赵六<zhaoliu@example.com> 写道：\n> 是否同意？"
     verdict = judge_reply((("text/plain", body),))
     assert verdict.approved and verdict.authored == "同意"
+    loose = "同意\n\n在 2026年12月1日，申请人 写道：\n> 是否同意？"
+    assert not judge_reply((("text/plain", loose),)).approved
 
 
 def test_html_only_reply_needs_cut():
