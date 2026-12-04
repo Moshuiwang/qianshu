@@ -2,10 +2,13 @@ import fcntl
 import os
 import signal
 
+import pytest
+
 from test_listener_replay import cli, empty, observations, until
 from test_production_replay import case_at, observed, stop
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 def test_blocked_root_handler_does_not_hold_listener_or_exit(tmp_path):
     case = case_at(tmp_path, "first", "single", fault="raise", switches=("true", "false"))
     # 在真正的关闭边界把根处理器卡在 emit 内，并持有 Handler 锁。
@@ -52,6 +55,7 @@ listener_replay.record = record
     assert "CRITICAL 收信登记库关闭失败" in db.with_name("trial-050.fault").read_text()
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 def test_listener_error_and_mail_close_fault_exit_with_blocked_handler(tmp_path):
     case = case_at(tmp_path, "first", "single", fault="raise", switches=("true", "false"))
     with (case / "sitecustomize.py").open("a") as setup:

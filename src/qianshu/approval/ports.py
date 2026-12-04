@@ -109,6 +109,8 @@ class PlanItem:
     existing_same_tag: tuple[tuple[str | None, str | None, str | None], ...] = ()
     # 本条对应 drafts / original_dates 的序号；测试档据此逐条核对平移基准（审核 #4）。
     draft_index: int | None = None
+    # 本批存档链接（G610）：主路在登记「已发送」前写入并落台账，重启后回读端口据此还原任务审批链接（S-1-4）。
+    approval_url: str | None = None
 
 
 def shift_to_today(start: str, end: str | None, today: date) -> tuple[str, str | None, int]:

@@ -17,6 +17,21 @@
 | `QIANSHU_APPROVAL_REPLAY_LIMIT` | 演练一次性回放解析上限，默认 100（不计入每日上限） |
 | `QIANSHU_APPROVAL_DRILL_DIR` | 演练产出目录（dryrun 必填），部署指向 `.private/history-pairs/drill/` |
 
+## 装配与启动（S-1-4）
+
+`python -m qianshu --approval <档位私有文件> --env-file <业务私有配置> --mingdao-config <明道云私有配置>
+[--trial-switches <050 开关文件>] [--companies-file ...]`：单独的常驻进程，单线程每 300 秒跑一轮 `Engine.run_once`。
+`--handoff-only` 不再装配 050 试运行路径（传了 `--trial-switches` 只提示后忽略），代码删除留到 W5。
+
+启动前拒绝：档位不为 off 且任一 `MAIL_TRIAL_*_ENABLED` 为开；测试 / 正式档 `FEISHU_ARCHIVE_LINK_SHARE_ENTITY` 不是
+`tenant_readable` / `tenant_editable`（G635，演练档只提示）；测试 / 正式档业务私有配置缺 `FEISHU_CONFIGURATOR_OPEN_ID`。
+
+适配层（`adapters.py`）：`ExportParser` 把整封解析结果打包成 Flow 的 export；`MingdaoAdapter` 把 Flow 结果映射成
+`PlanItem`（演练档同名命中只作对照、测试档以原始日期判定后整体平移、R8 按平移后结束日期现查），`create` 先绑定存档链接，
+重启后凭台账 `values` 与 `approval_url` 还原拟写入值回读，还原不了返回 Failed；`ArchiveAdapter` → `feishu.archive.publish`；
+`ReportAdapter` → `feishu.report.Reporter`，演练汇总的不建原因按 `block_category` 归到 `report.BLOCK_REASONS`。
+出口比对登记值（`service.sensitive_values`）含飞书 / 明道云凭据、官方接口令牌与应用 ID、网页会话 cookie。
+
 ## 守望者命令（只动本地台账）
 
 `python -m qianshu.approval status|clear-stop|reset-test|reset-replay --state PATH [--note 依据]`；
@@ -71,8 +86,9 @@
 | `generated_at` | UTC ISO 时刻 |
 | `source` | `window`（回放窗口）/ `targets`（登记目标） |
 | `window_days` / `replay_limit` | 本轮参数 |
-| `replies` | 回复计数，按逻辑回复（同一 Message-ID 的多份副本算一封）：`logical`（逻辑回复数）、`extra_copies`（多出的副本份数，另列）、`approved`、`unmatched`（判为同意但对不上原申请）、`not_approved`、`not_owner`、`not_unique`（收件箱同一 Message-ID 多份）、`unreadable`（读不出）、`missing_target` |
+| `replies` | 回复计数，按逻辑回复（同一 Message-ID 的多份副本算一封）：`logical`（逻辑回复数）、`extra_copies`（多出的副本份数，另列）、`approved`（判同意数）、`unmatched`（判为同意但对不上原申请）、`not_approved`（全部未判同意，含下两项）、`whitelist_missed`（提到「同意」但白名单未命中）、`cut_uncertain`（新写部分切不准）、`not_owner`、`not_unique`（收件箱同一 Message-ID 多份）、`unreadable`（读不出）、`missing_target` |
 | `applications` | `parsed`（完成）、`failed`（按 status 计数）、`interrupted`（已占用但中途中断，不重跑） |
+| `totals` | 全部条目合计（S-1-4）：`{items, buildable（可建数）, blocked, reasons{原因码: 计数}}` |
 | `same_tag` | G626：`{blocked, renewal, overlap, undetermined}`，正式档会被同标签门禁拦下的条数（演练档 plan 不拦，按 existing_same_tag 计），其中续期 / 重叠 / 无法判定 |
 | `limit_reached` / `remaining` | 是否达到回放上限、剩余未跑封数；达到时另有 `note`：「已达回放上限，余 N 封未跑」 |
 | `by_country` / `by_combo` / `by_company` | 键为国家（缺省「国家不明」）/「政策类型 × 优惠类型」/ 公司（缺省「公司不明」）；值为 `{items, buildable, blocked, rate, compared, compared_with_diff, names_compared, names_matched, name_match_rate, reasons{原因码: 计数}, categories{needs_applicant, needs_configurer, other}, tags_total, tags_available, tags_unknown, tag_rate}`；`rate` = buildable / items，对照（duplicate）条目不计入 blocked；`tag_rate` = tags_available / (tags_total − tags_unknown)，即「同意时刻标签可查率」；`name_match_rate` = names_matched / names_compared（G624，按公司看 `by_company`） |

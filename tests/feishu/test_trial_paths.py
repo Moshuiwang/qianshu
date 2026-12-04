@@ -327,6 +327,7 @@ def test_trial_outlet_sends_long_quoted_card_with_same_domain_addresses(tmp_path
         _outgoing(transport, result_card(replace(page, number=i, total=len(pages))), "t-q8w7e6r5t4y3u2i1o0p9")
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 def test_single_connection_callback_then_disabled_cli_recovery(tmp_path, monkeypatch):
     import sqlite3
     from threading import Event

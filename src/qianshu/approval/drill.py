@@ -80,7 +80,8 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
             ledger.mark_replay_reply(row.message_id, "unreadable", None, row.sent_at, engine.now())
             continue
         if not verdict.approved:
-            outcome, app_id = "not_approved", None
+            # S-1-4 第 9 项：未判同意再细分「切不准」与「提到同意但白名单未命中」，汇总里另列计数。
+            outcome, app_id = _not_approved_outcome(verdict), None
         else:
             authored = verdict.authored_parts
             app_row = ledger.find("inbox", row.in_reply_to) if row.in_reply_to else None
@@ -134,6 +135,16 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
     if remaining == 0 or limit_reached:
         if ledger.notice_once(SUMMARY_NOTICE, engine.now()):
             engine.report(DrillSummary(stats))
+
+
+CUT_UNCERTAIN = "not_approved:cut"
+NOT_WHITELISTED = "not_approved:whitelist"
+
+
+def _not_approved_outcome(verdict: Any) -> str:
+    if "切不准" in (verdict.reason or ""):
+        return CUT_UNCERTAIN
+    return NOT_WHITELISTED if verdict.mentions_agree else "not_approved"
 
 
 def _replay_one(engine: Engine, app_id: str, reply: Mapping[str, Any], text: str) -> None:
@@ -364,7 +375,11 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
             "extra_copies": sum(copies.get(reply_id, 1) - 1 for reply_id in replayed),
             "approved": replies["approved"],
             "unmatched": replies["unmatched"],
-            "not_approved": replies["not_approved"],
+            # not_approved 为全部未判同意（含下面两项细分）；whitelist_missed：提到「同意」但白名单未命中；
+            # cut_uncertain：新写部分切不准。
+            "not_approved": replies["not_approved"] + replies[NOT_WHITELISTED] + replies[CUT_UNCERTAIN],
+            "whitelist_missed": replies[NOT_WHITELISTED],
+            "cut_uncertain": replies[CUT_UNCERTAIN],
             "not_owner": replies["not_owner"],
             "not_unique": replies["not_unique"],
             "unreadable": replies["unreadable"],
@@ -375,6 +390,8 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
             "failed": dict(failed),
             "interrupted": interrupted,
         },
+        # S-1-4 第 9 项：全部条目的可建 / 不建合计（不建原因明细见 by_country 等的 reasons）。
+        "totals": _totals(ledger),
         "same_tag": {"blocked": same_tag["blocked"], "renewal": same_tag["renewal"],
                      "overlap": same_tag["overlap"], "undetermined": same_tag["unknown"]},
         "limit_reached": limit_reached,
@@ -386,6 +403,19 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
     if limit_reached:
         stats["note"] = f"已达回放上限，余 {remaining} 封未跑"
     return stats
+
+
+def _totals(ledger: Any) -> dict[str, Any]:
+    items = buildable = blocked = 0
+    reasons: dict[str, int] = defaultdict(int)
+    for row in ledger.replay_items():
+        items += 1
+        if row["buildable"]:
+            buildable += 1
+        else:
+            blocked += 1
+            reasons[row["reason_code"] or row["reason"] or "未注明"] += 1
+    return {"items": items, "buildable": buildable, "blocked": blocked, "reasons": dict(reasons)}
 
 
 def default_markdown(record: Mapping[str, Any]) -> str:

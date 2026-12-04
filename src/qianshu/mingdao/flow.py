@@ -612,7 +612,9 @@ class CompanyContext:
     name: str             # 申请所指公司识别名
     company: str          # 公司关联行 ID
     company_id: object    # 隐藏数值字段「公司ID」
-    rows: tuple           # 同公司历史政策列表行，按创建时间新到旧
+    rows: tuple           # 同公司历史政策列表行，按创建时间新到旧；已排除状态仍是「新建」的记录（#225）
+    # 同公司全部政策（含「新建」），只用于同标签查重：机器人刚建、尚未提交的单也要拦住重复申请。
+    all_rows: tuple = ()
 
 
 def latest_same_type_done(lookup, context, values, controls):
@@ -942,10 +944,15 @@ class Lookup:
                 raise Missing("历史政策公司关联读取未确认") from None
             if [s.lower() for s, _ in items] == [sid.lower()]:
                 own.append(row)
-        ordered = sorted(own, key=self.created, reverse=True)
+        everything = sorted(own, key=self.created, reverse=True)
+        # #225 清单：照抄来源、节目包复用与公司ID只取已配置的历史政策，排除状态仍是「新建」的记录。
+        official = self.config["official"]
+        status, status_map = official["status_control"], official.get("status_map") or {}
+        ordered = [row for row in everything
+                   if O._NEW not in (_text(row.get(status)), status_map.get(_text(row.get(status))))]
         written = self._company_id(ordered, history["company_id_control"])
         O.require(str(written) == str(company_id), "公司ID与公司表不一致", Missing)
-        return CompanyContext(name, sid, written, tuple(ordered))
+        return CompanyContext(name, sid, written, tuple(ordered), tuple(everything))
     @staticmethod
     def _company_id(ordered, control):
         """「公司ID」只作待写入值：同公司（按公司关联判定）最近一条非空记录的值，且该公司下非空值唯一。
@@ -1019,7 +1026,7 @@ class Lookup:
         if not wanted:
             return []
         hits = []
-        for row in context.rows:
+        for row in context.all_rows or context.rows:
             value = row.get(control)
             if value in ("", 0, []):
                 continue

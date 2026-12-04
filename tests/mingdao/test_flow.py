@@ -1227,3 +1227,16 @@ def test_review4_company_and_tariff_first_query_use_column_filters(tariff_env):
     filters = {(f["controlId"], tuple(f["values"])) for b in bodies for f in b["filterControls"]}
     assert {("f_name_cn", (COMPANY_A,)), ("f_code", (COMPANY_A,)), ("f_pkg", ("合成当前包",))} <= filters
     assert all(b["keyWords"] == "" and b["filterControls"] for b in bodies)
+
+
+def test_s14_history_and_template_exclude_new_status_records(env):
+    """S-1-4 第 7 项（#225 清单）：照抄来源与节目包复用排除状态仍是「新建」的历史政策；同标签查重仍看得到它。"""
+    env.server.history[0]["c_status"] = [{"key": "st_new", "value": "新建"}]
+    env.server.history[1]["c_benefit_type"] = [{"key": "k2", "value": "赠送时长"}]
+    item = built(env)
+    cells = {c["controlId"]: c["value"] for c in item.controls}
+    assert cells["c_note"] == "模板备注值-1212"
+    assert OLD_CUR in cells["c_pkgs"] and PKG_CUR not in cells["c_pkgs"]
+    env.server.tags[H1] = [{"rowId": TAG_ID, "k_tagname": "合成标签"}]
+    formal = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(formal, F.Skip) and formal.reason == F.SAME_TAG

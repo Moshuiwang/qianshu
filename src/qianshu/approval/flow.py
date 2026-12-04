@@ -12,6 +12,7 @@ import logging
 from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -51,7 +52,8 @@ def _item_json(item: PlanItem) -> str:
                        "policy_type": item.policy_type, "benefit_type": item.benefit_type,
                        "company": item.company, "values": dict(item.values),
                        "shift_days": item.shift_days, "original_start": item.original_start,
-                       "original_end": item.original_end}, ensure_ascii=False, default=str)
+                       "original_end": item.original_end, "draft_index": item.draft_index,
+                       "approval_url": item.approval_url}, ensure_ascii=False, default=str)
 
 
 def _item_from_ledger(row: Any) -> PlanItem:
@@ -61,7 +63,8 @@ def _item_from_ledger(row: Any) -> PlanItem:
                     policy_type=data.get("policy_type"), benefit_type=data.get("benefit_type"),
                     values=data.get("values") or {}, buildable=True, company=data.get("company"),
                     shift_days=data.get("shift_days"), original_start=data.get("original_start"),
-                    original_end=data.get("original_end"))
+                    original_end=data.get("original_end"), draft_index=data.get("draft_index"),
+                    approval_url=data.get("approval_url"))
 
 
 class Engine:
@@ -329,6 +332,8 @@ class Engine:
             # 测试单与正式单都填本批存档链接（G610）；链接为空直接判失败，不调用 create、不占额度。
             self._not_built(reply, batch, ((item.name, "存档链接为空，未建"),))
             return None
+        # 链接随条目落台账：重启后回读端口凭 values 与它还原拟写入值（S-1-4）。
+        item = replace(item, approval_url=approval_url)
         send_id = self.ledger.register_send(scope, app_id, item.key, item.name, test, self.now(),
                                             country=item.country, company=item.company, item_json=_item_json(item))
         try:
