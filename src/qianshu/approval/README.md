@@ -53,6 +53,7 @@
 不建留痕（G684）：每条不建原因写日志 `approval_not_built code=<归类>:<原因指纹 8 位>`（不写原文），原因文字写台账 `not_built_log` 表（新表幂等建立，旧台账无需迁移）。
 登录失效告警（G682）另在台账记 `login-down:<UTC 日期>`（同日至多报一次，重启后不重报；同日恢复后再失效不再告警，靠逐封提示兜底），并写日志 `approval_login_down reported=1|0`（群消息发出 / 未发出）。
 逃出一轮的非邮箱类异常连续 3 轮时在群里报一次并 @，恢复后再报一次「已恢复」（不 @）。
+建单侧放宽（G686 / G687，产品文档 F4.1c）：影子标签、同名标签多条、历史并列、资费无公司关联、公司与公司ID定位改为「选定 + 自动调整写明依据」。影子标签规律读私有配置 `QIANSHU_SHADOW_TAGS_PATH`（缺省 `.private/history-pairs/packages/shadow_tags.json`，schema `qianshu-shadow-tags/N`），读不到即跳过规律、按申请写法选。
 
 头部索引（0.6.2，G640 / G659）：按 UID 区间取完整头部 `BODY.PEEK[HEADER]`（163 对 `HEADER.FIELDS` 不返回 Date、
 并把 From 改写成 ENVELOPE 地址结构，发件人与时刻会全部解析为空）。静默失败检测：本轮新入索引至少 10 封且解析不出发件人的

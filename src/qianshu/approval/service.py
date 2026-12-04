@@ -238,7 +238,8 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     web = W.from_config(mingdao["flow"], session.token, relogin=session.relogin)
     # 0.6.4：#225 清单（私有，缺失或读不懂时按无清单处理）接入明道云侧，作模型补全的默认值来源。
     flow = F.Flow(mingdao, official_token=token, official_app_id=app, login_token=session.token,
-                  options_data=options, web=web, checklist=load_checklist(business))
+                  options_data=options, web=web, checklist=load_checklist(business),
+                  shadow_tags=load_private_json(business, SHADOW_KEY, DEFAULT_SHADOW))
     secrets = [sensitive_values(business, token, app)]
     model = configured_model(load_model_config(env_file=env_file, config=config))
 
@@ -277,6 +278,22 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
 CHECKLIST_KEY = "QIANSHU_CHECKLIST_PATH"
 DEFAULT_CHECKLIST = Path(".private/country-playbook/checklist.json")
 FILL_PROMPT_KEY = "QIANSHU_FILL_PROMPT_PATH"
+
+
+SHADOW_KEY = "QIANSHU_SHADOW_TAGS_PATH"
+DEFAULT_SHADOW = Path(".private/history-pairs/packages/shadow_tags.json")
+
+
+def load_private_json(business: Mapping[str, str], key: str, default: Path) -> Any:
+    """私有 JSON（如 #225 shadow_tags.json）：路径取业务私有配置 key，缺省为运行目录下 default；读不到返回 None。"""
+    import json
+
+    path = Path(business.get(key) or default)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _LOG.warning("approval_private_json_unavailable key=%s", key)
+        return None
 
 
 def load_checklist(business: Mapping[str, str]) -> Any:

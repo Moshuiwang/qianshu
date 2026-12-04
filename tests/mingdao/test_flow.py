@@ -419,10 +419,8 @@ def test_plan_buildable_values_and_read_only(env):
     ("trigger_yes", "触发次数、多买多送或生效倍数须人工确认"),
     ("missing_field", "缺少可核证据"),
     ("no_type_history", "本公司缺该类型历史政策"),
-    ("type_tie", "本公司该类型历史政策不唯一"),
     ("no_company", "本公司在公司表中查不到"),
     ("two_companies", "公司不确定：需申请人补充"),
-    ("company_id_conflict", "本条公司ID不唯一"),
     ("new_tag", "缺标签：需配置人先建"),
     ("no_package", "本条缺节目包"),
     ("no_option", "本条缺字段「多买多送」的选项"),
@@ -893,7 +891,10 @@ def test_history_row_with_empty_company_id_still_selected(env, web):
     assert PKG_CUR in cells["c_pkgs"]                      # 节目包也取自 H1
     assert cells["c_company_id"] == "101"                  # 取自 H2（最近一条非空）
     env.server.history[1]["c_company_id"] = None
-    assert only(env.make().plan(env.export(), "正式", COMPANY_A)).reason == "本条公司ID不唯一或缺失"
+    # 0.6.4（G686）：历史都没有公司ID时取公司表值，写进自动调整。
+    item = only(env.make().plan(env.export(), "正式", COMPANY_A)).item
+    assert {c["controlId"]: c["value"] for c in item.controls}["c_company_id"] == "101"
+    assert any("公司ID取公司表值" in a for a in item.adjustments)
 
 
 
@@ -970,11 +971,14 @@ def test_review1_single_company_row_still_checks_code(env):
 
 # ---------------------------------------------------------------- G623 _image 影子标签（第 9 项）
 
-def test_g623_base_and_image_shadow_tag_not_built(env):
+def test_g623_base_and_image_shadow_tag_picks_text_spelling(env):
+    """0.6.4（G686）：无 #225 规律时，同时有 X 与 X_image 取与申请写法一致的 X，写进自动调整。"""
     shadow = dict(env.web.tables["tag"][0], rowid="cccccccc-cccc-4ccc-8ccc-cccccccccccc", f_tag_name="合成标签_image")
     env.web.tables["tag"].append(shadow)
     result = only(env.make().plan(env.export(), "正式", COMPANY_A))
-    assert isinstance(result, F.Skip) and result.reason == "标签存在 _image 影子版本：需人工选择"
+    assert isinstance(result, F.Buildable), result
+    assert result.item.tags == ((TAG_ID, "合成标签"),)
+    assert any("申请原文写法" in a for a in result.item.adjustments)
 
 
 def test_g623_base_tag_only_built(env):
@@ -1080,6 +1084,10 @@ def test_review2_company_code_and_country_group(env, case):
     result = only(env.make().plan(env.export(), "正式", COMPANY_A))
     if case == "sibling_registered":
         assert isinstance(result, F.Buildable), result
+    elif case == "sibling_unregistered":
+        # 0.6.4（G686）：同国多家、未登记代码时按公司表精确命中的一家取值，写进自动调整。
+        assert isinstance(result, F.Buildable), result
+        assert any("同国多家公司" in a for a in result.item.adjustments)
     else:
         assert isinstance(result, F.Skip) and result.reason == F.UNCERTAIN_COMPANY
 
@@ -1101,12 +1109,14 @@ def test_review2_dedupe_fullwidth_alnum_blocked(env):
 
 
 def test_review2_image_shadow_found_by_exact_query(env):
-    """7. 关键词搜索不带出影子标签时，单独精确查一次「全名_image」仍能拦下。"""
+    """7. 关键词搜索不带出影子标签时，单独精确查一次「全名_image」仍能查到；按 #225 规律选 image。"""
     env.web.keyword_exact = True
     env.web.tables["tag"].append(dict(env.web.tables["tag"][0], rowid="cccccccc-cccc-4ccc-8ccc-cccccccccccc",
                                       f_tag_name="合成标签_image"))
-    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
-    assert isinstance(result, F.Skip) and result.reason == "标签存在 _image 影子版本：需人工选择"
+    rules = {"schema": "qianshu-shadow-tags/3", "companies": {COMPANY_ID: {"pick": "image"}}}
+    result = only(env.make(shadow_tags=rules).plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert result.item.tags == (("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "合成标签_image"),)
 
 
 
@@ -1422,3 +1432,115 @@ def test_064_two_rounds_of_401_each_round_relogins_once(env, web):
     assert flow.ready() is False and web.relogins == 2
     web.valid = {"tok-new-bbbbbbbbbbbb"}
     assert flow.ready() is True          # 会话恢复后照常可用
+
+
+# ---------------------------------------------------------------- 0.6.4 G686/G687：放宽门槛（选定 + 自动调整写明依据）
+
+SHADOW_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+
+def _add_shadow(env):
+    env.web.tables["tag"].append(dict(env.web.tables["tag"][0], rowid=SHADOW_ID, f_tag_name="合成标签_image"))
+
+
+def test_g686_shadow_rule_picks_image(env):
+    _add_shadow(env)
+    rules = {"schema": "qianshu-shadow-tags/3", "companies": {COMPANY_ID: {"pick": "image"}}}
+    result = only(env.make(shadow_tags=rules).plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert result.item.tags == ((SHADOW_ID, "合成标签_image"),)
+    assert any("#225 影子标签规律" in a for a in result.item.adjustments)
+
+
+def test_g686_shadow_rule_image_only_without_rule_still_manual(env):
+    """反例：只有 X_image、申请写 X、无规律可依：仍交人工。"""
+    env.web.tables["tag"][0]["f_tag_name"] = "合成标签_image"
+    rules = {"schema": "qianshu-shadow-tags/3", "companies": {COMPANY_ID: {"pick": None}}}
+    result = only(env.make(shadow_tags=rules).plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == "标签存在 _image 影子版本：需人工选择"
+
+
+def test_g686_shadow_rule_bad_schema_ignored():
+    assert F.shadow_pick({"schema": "other", "companies": {"x": {"pick": "image"}}}, "x") is None
+    assert F.shadow_pick({"schema": "qianshu-shadow-tags/3", "companies": {"X": {"pick": "image"}}}, "x") == "image"
+
+
+def test_g686_duplicate_tag_takes_latest(env):
+    row = env.web.tables["tag"][0]
+    env.web.tables["tag"].append(dict(row, rowid=SHADOW_ID, ctime="2099-01-01 00:00:00"))
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert result.item.tags == ((SHADOW_ID, "合成标签"),)
+    assert any("取创建时间最新一条" in a for a in result.item.adjustments)
+
+
+def test_g686_duplicate_tag_r8_still_checked(env):
+    """反例：选出的最新同名标签结束日期早于政策结束：R8 照样拦下。"""
+    row = env.web.tables["tag"][0]
+    env.web.tables["tag"].append(dict(row, rowid=SHADOW_ID, ctime="2099-01-01 00:00:00", f_tag_end="2000-01-01"))
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and F.R8_TAG_END_EARLIER in result.reason
+
+
+def test_g686_history_tie_takes_latest(env):
+    server = env.server
+    server.history[1].update(c_benefit_type=[{"key": "k2", "value": "赠送时长"}],
+                             _createdAt=server.history[0]["_createdAt"])
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert "历史政策多条并列，取最新一条为照抄来源" in result.item.adjustments
+
+
+def test_g686_history_no_tie_no_note(env):
+    """反例：创建时间不并列时不写这条调整。"""
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert not any("并列" in a for a in result.item.adjustments)
+
+
+def test_g686_company_id_conflict_uses_table(env):
+    env.server.history[1]["c_company_id"] = "202"
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert {c["controlId"]: c["value"] for c in result.item.controls}["c_company_id"] == "101"
+    assert any("公司ID取公司表值" in a for a in result.item.adjustments)
+
+
+def test_g686_company_id_consistent_no_note(env):
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert not any("公司ID" in a for a in result.item.adjustments)
+
+
+def test_g686_company_same_name_two_rows_still_manual(env):
+    """反例：公司表两行中文名都等于解析所得公司，仍定位不了：交人工。"""
+    env.web.tables["company"].append({"rowid": OTHER_COMPANY, "f_name_cn": COMPANY_A, "f_code": "AB", "f_id": "202"})
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == F.UNCERTAIN_COMPANY
+
+
+def test_g686_company_code_hit_disambiguated_by_name(env):
+    """正例：按代码与中文名各命中一家，取中文名等于解析所得公司的一家。"""
+    env.web.tables["company"].append({"rowid": OTHER_COMPANY, "f_name_cn": "合成别公司", "f_code": COMPANY_A,
+                                      "f_id": "202", "f_country": "C9"})
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert any("中文名定位" in a for a in result.item.adjustments)
+
+
+def test_g686_tariff_without_company_column_unique(tariff_env):
+    env = tariff_env
+    rows = env.web.tables["tariff"]
+    rows[:] = [rows[0]]
+    del rows[0]["f_rate_company"]
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Buildable), result
+    assert "资费按包名与国家匹配（资费表无公司关联列）" in result.item.adjustments
+
+
+def test_g686_tariff_without_company_column_not_unique(tariff_env):
+    """反例：无公司关联列时两行都匹配：不唯一，交人工。"""
+    env = tariff_env
+    for row in env.web.tables["tariff"]:
+        del row["f_rate_company"]
+    result = only(env.make().plan(env.export(), "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and "本条资费行查不到或不唯一" in result.reason
