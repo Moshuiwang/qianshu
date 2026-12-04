@@ -372,3 +372,147 @@ def main(args: Any) -> int:
         restore()
         ledger.close()
     return 0
+
+
+# ---------------------------------------------------------------- 0.6.4.3 守望者一次性命令 delete-test（G696）
+
+RUN_DIR = Path(".private/run")
+RUN_FILES = ("approval-060.pgid", "approval-060.pid")
+DELETE_REFUSED_MARKS = ("官方删除被拒", "删除请求未确认", "删除后回读", "回读仍见记录", "删除调用")
+
+
+def main_running(run_dir: Path = RUN_DIR) -> bool:
+    """常驻主路是否在跑：运行目录下登记的进程组 / 进程号仍存活即算在跑；文件读不懂按在跑处理（宁可拒绝）。"""
+    import os
+
+    for name, probe in zip(RUN_FILES, (os.killpg, os.kill)):
+        path = run_dir / name
+        if not path.exists():
+            continue
+        try:
+            number = int(path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return True
+        if number <= 1:
+            return True
+        try:
+            probe(number, 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            return True
+        return True
+    return False
+
+
+def _delete_retry_eligible(row: Any) -> str | None:
+    """返回不处理的原因；None 表示可处理（测试单、删除前置失败、删除请求从未发出）。"""
+    from ..mingdao.flow import HISTORY_OTHER, HISTORY_UNPROVEN, TEST_PREFIX
+
+    if not row["test"]:
+        return "不是测试单"
+    if not str(row["name"]).startswith(TEST_PREFIX):
+        return "名称不以【测试】开头"
+    if row["status"] != "delete_failed":
+        return f"状态为 {row['status']}，不是删除前置失败"
+    if not row["record_id"]:
+        return "台账没有记录 ID"
+    detail = row["detail"] or ""
+    if any(mark in detail for mark in DELETE_REFUSED_MARKS):
+        return "删除请求已发出过，不重发"
+    if detail in (HISTORY_UNPROVEN, HISTORY_OTHER) or detail.endswith("未删除"):
+        return None
+    return "失败原因不是删除前置失败"
+
+
+def delete_test_once(ledger: Any, mingdao: Any, now: Callable[[], Any], *,
+                     send_id: int | None = None) -> tuple[int, str]:
+    """处理一条删除前置失败的测试单：先登记 deleting，再按主路同一 delete_test 只发一次。返回 (退出码, 输出行)。"""
+    from .ports import Deleted, Failed
+
+    rows = ledger.sends()
+    if send_id is not None:
+        rows = [row for row in rows if row["id"] == send_id]
+        if not rows:
+            return 2, f"send {send_id}：台账无此行"
+        why = _delete_retry_eligible(rows[0])
+        if why is not None:
+            return 2, f"send {send_id}：拒绝（{why}）"
+        row = rows[0]
+    else:
+        candidates = [row for row in rows if _delete_retry_eligible(row) is None]
+        if not candidates:
+            return 2, "没有可处理的删除前置失败测试单"
+        row = candidates[0]
+    record_id = row["record_id"]
+    ledger.update_send(row["id"], "deleting", now(), detail=row["detail"])
+    try:
+        result = mingdao.delete_test(record_id, row["name"])
+    except Exception:
+        from .ports import Unknown
+        result = Unknown("删除调用异常")
+    outcome = "deleted" if isinstance(result, Deleted) else "failed" if isinstance(result, Failed) else "unknown"
+    reason = getattr(result, "reason", "") or ""
+    ledger.update_send(row["id"], f"delete_{outcome}", now(), detail=reason or None)
+    _LOG.warning("approval_delete_test_command send=%d outcome=%s", row["id"], outcome)
+    line = f"send {row['id']}：{outcome}（{reason or '回读确认记录不存在'}），名称 {row['name']}，记录 {record_id[:8]}…"
+    return (0 if outcome == "deleted" else 1), line
+
+
+def delete_test_main(args: Any, *, run_dir: Path = RUN_DIR) -> int:
+    """`python -m qianshu --approval … --env-file … --mingdao-config … delete-test [--id N]`。"""
+    import sys
+    from datetime import datetime, timezone
+
+    from ..config import approval_config
+    from ..logs import setup_logging
+
+    if main_running(run_dir):
+        print("060 常驻主路正在运行，请先停止再执行 delete-test。", file=sys.stderr)
+        return 2
+    try:
+        settings = approval_config(args.approval, trial_path=args.trial_switches)
+        if settings.state_path is None or settings.state_path.name.startswith(LEGACY_PREFIX):
+            raise ConfigError(STATE_REFUSED)
+        if not settings.state_path.exists():
+            raise ConfigError("060 台账不存在。")
+        if args.mingdao_config is None:
+            raise ConfigError("delete-test 须指定 --mingdao-config。")
+        business = read_business(args.env_file)
+        setup_logging(business)
+        mingdao = build_delete_adapter(business, args.mingdao_config)
+    except ConfigError as error:
+        print(error, file=sys.stderr)
+        return 1
+    except Exception as error:
+        print(f"delete-test 装配失败（{type(error).__name__}），请核对私有配置。", file=sys.stderr)
+        return 1
+    from .ledger import Ledger
+
+    ledger = Ledger(settings.state_path)
+    try:
+        code, line = delete_test_once(ledger, mingdao, lambda: datetime.now(timezone.utc), send_id=args.id)
+    finally:
+        ledger.close()
+    print(line, file=sys.stdout if code == 0 else sys.stderr)
+    return code
+
+
+def build_delete_adapter(business: Mapping[str, str], mingdao_config: Path) -> Any:
+    """只装配官方接口（删前回读、状态历史、删除）；不连网页只读、邮箱、飞书与模型。"""
+    from ..mingdao import create_order as O
+    from ..mingdao import flow as F
+    from .adapters import MingdaoAdapter
+
+    mingdao = O.decode(O.private_bytes(mingdao_config))
+    official = mingdao["official"]
+    token, app = business.get(official["token_key"]), business.get(official["app_id_key"])
+    if not (O.receipt(token) and O.receipt(app)):
+        raise ConfigError("明道云官方接口凭据缺失。")
+    options = (Path(O.__file__).resolve().parents[3] / "rules" / "parse-options.tsv").read_bytes()
+
+    def no_session() -> str:
+        raise RuntimeError("delete-test 不使用网页会话")
+
+    flow = F.Flow(mingdao, official_token=token, official_app_id=app, login_token=no_session, options_data=options)
+    return MingdaoAdapter(flow)

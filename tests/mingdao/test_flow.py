@@ -680,10 +680,22 @@ def test_readback_workflow_field_not_excluded_without_config(env):
 
 # ---------------------------------------------------------------- delete_test
 
-def test_delete_test_success(env):
+def test_delete_test_success(env, caplog):
     flow, item = created_item(env)
-    assert flow.delete_test(CREATED, item.name) == F.Deleted(CREATED)
+    with caplog.at_level("WARNING"):
+        assert flow.delete_test(CREATED, item.name) == F.Deleted(CREATED)
     assert env.server.counts["delete"] == 1
+    assert "approval_delete_history proven=1 reason=ok" in caplog.text
+
+
+def test_delete_test_record_id_mismatch_refused(env):
+    """0.6.4.3：回读到的记录 ID 与台账不一致即不删（D15 三项之一）。"""
+    flow, item = created_item(env)
+    env.server.created["rowId"] = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+    result = flow.delete_test(CREATED, item.name)
+    # 官方详情校验先拦下（记录编号未确认），兜底还有 _delete_mismatch 的记录 ID 比对；两者都是「未删除」。
+    assert isinstance(result, F.Failed) and result.reason.endswith("未删除")
+    assert env.server.counts["delete"] == 0
 
 
 @pytest.mark.parametrize(("change", "reason"), [
@@ -951,15 +963,21 @@ def test_review1_tag_readback_checks_full_name(env):
 
 
 @pytest.mark.parametrize("history", ["configured", "unreadable"])
-def test_review1_delete_requires_status_history(env, history):
-    """7. 状态历史曾进入「待配置」或读不到：不删。"""
+def test_review1_delete_status_history_hint(env, history, caplog):
+    """7.（0.6.4.3 改口径）状态历史曾进入「待配置」：不删；读不到只作提示、照常删除。"""
     flow, item = created_item(env)
     env.server.logs = None if history == "unreadable" else [
         Server.log_entry("", "", "st_new", "新建"), Server.log_entry("st_new", "新建", "st_cfg", "待配置"),
         Server.log_entry("st_cfg", "待配置", "st_new", "新建")]
-    result = flow.delete_test(CREATED, item.name)
-    assert result == F.Failed("状态历史无法证明未提交")
-    assert env.server.counts["delete"] == 0
+    with caplog.at_level("WARNING"):
+        result = flow.delete_test(CREATED, item.name)
+    if history == "configured":
+        assert result == F.Failed(F.HISTORY_OTHER)
+        assert env.server.counts["delete"] == 0
+    else:
+        assert result == F.Deleted(CREATED)
+        assert env.server.counts["delete"] == 1
+        assert "approval_delete_history proven=0 reason=unreadable" in caplog.text
 
 
 def test_review1_single_company_row_still_checks_code(env):
@@ -1048,8 +1066,8 @@ def test_review2_tariff_missing_end_column_not_built(tariff_env):
 
 
 @pytest.mark.parametrize("logs", ["no_status_record", "went_pending"])
-def test_review2_delete_requires_positive_new_only_history(env, logs):
-    """4. 状态历史须正面证明一直是「新建」：没有可识别的状态记录或进过别的状态都不删。"""
+def test_review2_delete_history_other_status_blocks(env, logs):
+    """4.（0.6.4.3 改口径）没有可识别的状态记录只作提示、照常删除；明确进过「待审批」等别的状态不删。"""
     flow, item = created_item(env)
     entry = Server.log_entry("", "", "st_new", "新建")
     if logs == "no_status_record":
@@ -1058,8 +1076,12 @@ def test_review2_delete_requires_positive_new_only_history(env, logs):
     else:
         env.server.logs = [entry, Server.log_entry("st_new", "新建", "st_pending", "待审批"),
                            Server.log_entry("st_pending", "待审批", "st_new", "新建")]
-    assert flow.delete_test(CREATED, item.name) == F.Failed("状态历史无法证明未提交")
-    assert env.server.counts["delete"] == 0
+    if logs == "no_status_record":
+        assert flow.delete_test(CREATED, item.name) == F.Deleted(CREATED)
+        assert env.server.counts["delete"] == 1
+    else:
+        assert flow.delete_test(CREATED, item.name) == F.Failed(F.HISTORY_OTHER)
+        assert env.server.counts["delete"] == 0
 
 
 def test_review2_delete_rereads_before_request(env):
@@ -1131,12 +1153,16 @@ def test_review3_country_candidates_key_required(env):
                                      for r in results)
 
 
-def test_review3_delete_history_must_start_with_creation(env):
-    """2. 状态历史第一条须是「空 → 新建」；只有「新建 → 新建」找不到创建记录即不删。"""
+@pytest.mark.parametrize("logs", ["no_creation", "empty"])
+def test_review3_delete_history_missing_creation_still_deletes(env, logs, caplog):
+    """2.（0.6.4.3 改口径）缺「空 → 新建」创建记录或历史为空（明道云日志延迟）：三项一致照常删除，只记提示。"""
     flow, item = created_item(env)
-    env.server.logs = [Server.log_entry("st_new", "新建", "st_new", "新建")]
-    assert flow.delete_test(CREATED, item.name) == F.Failed("状态历史无法证明未提交")
-    assert env.server.counts["delete"] == 0
+    env.server.logs = [] if logs == "empty" else [Server.log_entry("st_new", "新建", "st_new", "新建")]
+    with caplog.at_level("WARNING"):
+        assert flow.delete_test(CREATED, item.name) == F.Deleted(CREATED)
+    assert env.server.counts["delete"] == 1
+    code = "incomplete" if logs == "empty" else "no_creation"
+    assert f"approval_delete_history proven=0 reason={code}" in caplog.text
 
 
 def test_review3_no_web_client_whole_batch_not_built(env):
@@ -1195,12 +1221,12 @@ def test_review3_package_null_value_reads_relations(env):
 
 # ---------------------------------------------------------------- 收敛复核（第四轮）
 
-def test_review4_delete_creation_must_be_strictly_earliest(env):
-    """1. 创建记录与其他状态改动同一时刻：不删。"""
+def test_review4_delete_creation_not_strictly_earliest_only_hint(env):
+    """1.（0.6.4.3 改口径）创建记录与其他「新建」改动同一时刻：只作提示，照常删除。"""
     flow, item = created_item(env)
     env.server.logs = [Server.log_entry("", "", "st_new", "新建"), Server.log_entry("st_new", "新建", "st_new", "新建")]
-    assert flow.delete_test(CREATED, item.name) == F.Failed("状态历史无法证明未提交")
-    assert env.server.counts["delete"] == 0
+    assert flow.delete_test(CREATED, item.name) == F.Deleted(CREATED)
+    assert env.server.counts["delete"] == 1
 
 
 @pytest.mark.parametrize("readable", [True, False])

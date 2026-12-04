@@ -925,13 +925,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--approval", type=Path,
                         help="060 主路档位私有文件（QIANSHU_APPROVAL_MODE 等）；与 --env-file、--mingdao-config "
                              "一起单独启动新主路常驻服务。--trial-switches 只用于核对 050 开关未开。")
+    parser.add_argument("approval_command", nargs="?", choices=("delete-test",), metavar="delete-test",
+                        help="守望者一次性命令（0.6.4.3）：与 --approval、--env-file、--mingdao-config 一起，"
+                             "补删一张删除前置失败、删除请求从未发出的【测试】单；常驻主路在跑时拒绝。")
+    parser.add_argument("--id", type=int, help="delete-test 指定台账 send 行号；不给则取第一条可处理行。")
     args = parser.parse_args(argv)
+    if (args.approval_command is not None or args.id is not None) and args.approval is None:
+        parser.error("delete-test 与 --id 只与 --approval 一起使用。")
+    if args.id is not None and args.approval_command is None:
+        parser.error("--id 只与 delete-test 一起使用。")
     if args.approval is not None:
         others = (args.window_start, args.window_end, args.state, args.inject, args.mail, args.handoff_only,
                   args.list_recovery, args.trial_publish_switches, args.trial_import_spend, args.trial_reconcile,
                   args.business_env_file, args.raw_output_dir)
         if any(value not in (None, False) for value in others):
             parser.error("--approval 只与 --env-file、--mingdao-config、--companies-file、--trial-switches 一起使用。")
+        if args.approval_command == "delete-test":
+            from .approval.service import delete_test_main
+            return delete_test_main(args)
         from .approval.service import main as approval_main
         return approval_main(args)
     deploy = [name for name in ("trial_init_archive_ledger", "trial_halt", "trial_release_handoff",
