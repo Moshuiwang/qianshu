@@ -178,19 +178,35 @@ _ROOT = Path(__file__).resolve().parents[3]
 
 def _login_script(state_file: Path) -> bool:
     """跑一次现有登录脚本；它把状态写到仓库 .private/mingdao-state.json，与本进程读取位置不同即不跑。"""
+    import importlib.util
     import subprocess
     import sys
 
-    if state_file.resolve() != (_ROOT / ".private" / "mingdao-state.json").resolve():
-        _LOG.error("mingdao_relogin_unsupported state_path_mismatch=1")
+    def failed(reason: str) -> bool:
+        # 0.6.4：重登失败一律留一行日志（只有原因类别，不带输出与凭据）。
+        _LOG.warning("mingdao_relogin ok=0 reason=%s", reason)
         return False
+
+    if state_file.resolve() != (_ROOT / ".private" / "mingdao-state.json").resolve():
+        return failed("state_path_mismatch")
+    # 登录脚本依赖 playwright（可选依赖组 mingdao-check）；装不上就不跑脚本。
+    try:
+        available = importlib.util.find_spec("playwright") is not None
+    except Exception:
+        available = False
+    if not available:
+        return failed("missing_dependency")
     try:
         done = subprocess.run([sys.executable, str(_ROOT / "scripts" / "check_mingdao_login.py")], cwd=_ROOT,
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=300, check=False)
+    except subprocess.TimeoutExpired:
+        return failed("timeout")
     except Exception:
-        return False
-    return done.returncode == 0
+        return failed("error")
+    if done.returncode != 0:
+        return failed("returncode")
+    return True
 
 
 def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingdao_config: Path, *,

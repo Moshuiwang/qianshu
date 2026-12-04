@@ -115,12 +115,13 @@ def test_login_down_before_claim_then_recovers(e2e):
     e2e.run(times=2)
     assert e2e.pipeline.calls == 0 and e2e.flow.count("create") == 0
     assert not e2e.ledger.application_claimed("live", "<a1@example.org>")
-    [alert] = e2e.messages("明道云登录失效")
+    # 0.6.4 起另有逐封提示「明道云登录失效，下一轮重试」（每封一次），这里只数登录失效告警本身。
+    [alert] = [m for m in e2e.messages("明道云登录失效") if "下一轮重试" not in m]
     assert alert.startswith(AT)
     e2e.flow.login_ok = True
     e2e.run()
     assert e2e.flow.count("create") == 1 and e2e.messages("已建单 1 条")
-    assert len(e2e.messages("明道云登录失效")) == 1
+    assert len([m for m in e2e.messages("明道云登录失效") if "下一轮重试" not in m]) == 1
 
 
 def test_session_reads_state_file_each_time_and_refreshes_outlets(tmp_path):
@@ -236,3 +237,69 @@ def test_startup_checks_login_once_before_loop(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(S, "run_forever", lambda engine, stop, **kw: engine.run_once())
     assert cli.main(_files(tmp_path, mode, "anyone_readable")) == 0
     assert calls == ["login", "round"]
+
+
+# ---------------------------------------------------------------- 0.6.4：重登失败留痕
+
+def test_064_login_down_posts_per_application_notice_once(e2e):
+    e2e.flow.login_ok = False
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    e2e.run(times=2)
+    assert not e2e.ledger.application_claimed("live", "<a1@example.org>")
+    assert len(e2e.messages("明道云登录失效，下一轮重试")) == 1
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("mismatch", "state_path_mismatch"), ("missing", "missing_dependency"), ("returncode", "returncode"),
+    ("timeout", "timeout"), ("error", "error"),
+])
+def test_064_relogin_failure_logs_reason(monkeypatch, caplog, tmp_path, case, reason):
+    import importlib.util
+    import subprocess
+
+    state = tmp_path / "x.json" if case == "mismatch" else S._ROOT / ".private" / "mingdao-state.json"
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if case == "missing" else object())
+    ran = []
+
+    def run(*args, **kwargs):
+        ran.append(1)
+        if case == "timeout":
+            raise subprocess.TimeoutExpired("x", 300)
+        if case == "error":
+            raise OSError("合成")
+        return subprocess.CompletedProcess(args, 1)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with caplog.at_level("WARNING"):
+        assert S._login_script(state) is False
+    assert f"mingdao_relogin ok=0 reason={reason}" in caplog.text
+    assert bool(ran) is (case in ("returncode", "timeout", "error"))
+
+
+# ---------------------------------------------------------------- 0.6.4 G682：LoginDown 留痕
+
+def test_g682_login_down_logged_and_recorded_in_ledger(e2e, caplog):
+    e2e.flow.login_ok = False
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    with caplog.at_level("WARNING"):
+        e2e.run(times=2)
+    assert caplog.text.count("approval_login_down reported=1") == 1
+    assert e2e.ledger.has_notice(f"login-down:{e2e.clock().date().isoformat()}")
+    # 重启（新 Engine，内存标志清空）后同日不重报。
+    with caplog.at_level("WARNING"):
+        e2e.run()
+    assert caplog.text.count("approval_login_down reported=1") == 1
+    assert len([m for m in e2e.messages("明道云登录失效") if "下一轮重试" not in m]) == 1
+
+
+def test_g682_login_down_send_failure_logged_reported_0(e2e, caplog):
+    def refuse(text):
+        raise R.NotDelivered("合成：群发送未交出")
+
+    e2e.reporter.announce = refuse
+    e2e.flow.login_ok = False
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    with caplog.at_level("WARNING"):
+        e2e.run()
+    assert "approval_login_down reported=0" in caplog.text
+    assert e2e.ledger.has_notice(f"login-down:{e2e.clock().date().isoformat()}")

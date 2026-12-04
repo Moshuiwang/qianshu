@@ -44,8 +44,12 @@
 存档五列由 `archive_columns` 只取原文段内带列名的单行值；某列值之后、下一列名之前（含末列之后）还有非空行即存档失败、整批不建。
 
 明道云会话（`service.MingdaoSession`）：网页只读与建单共用，每次取用现读 `mingdao-state.json`；网页只读遇 401 调现有登录脚本
-（`scripts/check_mingdao_login.py`）重登一次，重登失败或重登后仍 401 即停，直到用新会话读成功前不再重登。测试 / 正式档启动时
-与每封同意回复占用申请前各查一次登录（每轮至多一次）：失效则不占用、下一轮重试，同一次失效只在群里报一次「明道云登录失效」并 @。
+（`scripts/check_mingdao_login.py`）重登一次，重登失败或重登后仍 401 即停；0.6.4 起每轮查登录时复位重登标志，每轮至多重登一次，
+前一轮失败不妨碍下一轮再试。重登失败写一行 `mingdao_relogin ok=0 reason=<missing_dependency|returncode|timeout|state_path_mismatch|error>`；
+登录脚本依赖 playwright，**部署须执行 `uv sync --frozen --extra mingdao-check`**，否则记 missing_dependency、不跑脚本。测试 / 正式档启动时
+与每封同意回复占用申请前各查一次登录（每轮至多一次）：失效则不占用、下一轮重试，同一次失效只在群里报一次「明道云登录失效」并 @；
+0.6.4 起每封因此跳过的申请另发一次「明道云登录失效，下一轮重试」（键 `login-wait:<档位>:<回复>`，只发一次）。
+登录失效告警（G682）另在台账记 `login-down:<UTC 日期>`（同日至多报一次，重启后不重报；同日恢复后再失效不再告警，靠逐封提示兜底），并写日志 `approval_login_down reported=1|0`（群消息发出 / 未发出）。
 逃出一轮的非邮箱类异常连续 3 轮时在群里报一次并 @，恢复后再报一次「已恢复」（不 @）。
 
 头部索引（0.6.2，G640 / G659）：按 UID 区间取完整头部 `BODY.PEEK[HEADER]`（163 对 `HEADER.FIELDS` 不返回 Date、

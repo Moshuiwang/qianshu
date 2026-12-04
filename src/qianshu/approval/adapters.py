@@ -798,13 +798,15 @@ class ReportAdapter:
             return True
         return any(name == WHOLE or "存档" in reason for name, reason in event.reasons)
 
-    def report(self, event: Any) -> None:
+    def report(self, event: Any) -> bool:
+        """返回群消息是否已发出（不发群的事件视为已处理，返回 True）。"""
         group = self.convert(event)
         if group is None:
-            return
+            return True
         result = self.reporter.report(group)
         if result != "sent":
             _LOG.warning("approval_group_report result=%s kind=%s", result, type(group).__name__)
+        return result == "sent"
 
 
 def _authored(text: str | None) -> str:

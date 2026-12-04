@@ -248,6 +248,8 @@ class Flow:
         无网页只读客户端或其他读取异常不算登录失效（交给 plan 照常判不建）。"""
         if self.web is None:
             return True
+        # 0.6.4：每轮（每次 ready）复位重登标志，保证每轮至多重登一次，前一轮失败不影响下一轮再试。
+        self.web.relogged = False
         try:
             self.web.schema(next(iter(self.web.tables)))
         except W.LoginExpired:

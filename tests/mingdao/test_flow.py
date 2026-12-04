@@ -1412,3 +1412,13 @@ def test_064_history_values_from_latest_same_type_done(env):
     assert history == {"cancel_on_downgrade": "历史", "user_scope": "历史用户范围"}
     assert defaults == {"cancel_on_downgrade": {"default": "否"}}
     assert env.server.counts["write"] == 0
+
+
+def test_064_two_rounds_of_401_each_round_relogins_once(env, web):
+    """0.6.4：每轮 ready 复位重登标志；连续两轮 401（重登失败），每轮各尝试一次，不因前一轮失败永久不再重登。"""
+    web.valid = set()
+    flow = env.make(web=web.reader())
+    assert flow.ready() is False and web.relogins == 1
+    assert flow.ready() is False and web.relogins == 2
+    web.valid = {"tok-new-bbbbbbbbbbbb"}
+    assert flow.ready() is True          # 会话恢复后照常可用

@@ -43,6 +43,7 @@ NOT_UNIQUE = "申请邮件不唯一，交人工"
 ORPHAN = "申请已占用但未完成：需人工核对"
 PARTIAL = "重启前本批未处理完，未发出的条目需人工核对"
 NO_SEPARATION = "新写部分与原文之间没有分隔，切不准，交人工"
+LOGIN_WAIT = "明道云登录失效，下一轮重试"
 PENDING_GUARDIAN = "pending_guardian"  # 测试单回读不一致：保留不删，待守望者核对
 # 静默失败检测（0.6.2，G659）：本轮新入索引至少这么多封、且解析不出发件人的超过一半，本轮不算读成功。
 SENDER_CHECK_MIN = 10
@@ -188,18 +189,24 @@ class Engine:
         except Exception:
             ok = False
         if not ok and not self._login_down:
-            self.report(LoginDown())
+            # G682：台账记一条（按 UTC 日期，同日至多报一次，重启后也不重报），日志留发送结果。
+            if self.ledger.notice_once(f"login-down:{self.now().date().isoformat()}", self.now()):
+                sent = self.report(LoginDown())
+                _LOG.warning("approval_login_down reported=%d", int(sent))
         self._login_down = not ok
         self._login_checked = ok
         return ok
 
-    def report(self, event: Any) -> None:
+    def report(self, event: Any) -> bool:
+        """返回是否已交出（汇报端口返回 False 或抛异常即 False；返回 None 的端口视为已交出）。"""
         if isinstance(event, NotBuilt):
             self.tally("not_built", len(event.reasons))
         try:
-            self.reporter.report(event)
+            result = self.reporter.report(event)
         except Exception:
             _LOG.warning("approval_report_failed kind=%s", type(event).__name__)
+            return False
+        return result is not False
 
     def _read_failed(self) -> None:
         now = self.now()
@@ -336,7 +343,9 @@ class Engine:
             self.ledger.mark_reply(scope, reply, "no_separation", self.now())
             return
         if not self.login_ready():
-            # 登录失效：不占用申请、不记已处理，下一轮重试（审核 #5b）。
+            # 登录失效：不占用申请、不记已处理，下一轮重试（审核 #5b）。0.6.4：每封申请留一次群提示。
+            if self.ledger.notice_once(f"login-wait:{scope}:{reply}", self.now()):
+                self.report(NotBuilt(reply, app_id, ((WHOLE, LOGIN_WAIT),), authored))
             return
         text = redact(raw)
         # 之后不再读邮箱：占用申请、计数解析在同一事务里先落盘。
