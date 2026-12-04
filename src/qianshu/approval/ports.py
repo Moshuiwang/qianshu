@@ -341,6 +341,14 @@ class MailboxRebuilt:
 
 
 @dataclass(frozen=True)
+class SenderParseFailing:
+    """本轮新入索引的头部多数解析不出发件人（0.6.2，G659）：本轮不判同意、不回放，下轮重读。只带计数。"""
+
+    parsed: int
+    total: int
+
+
+@dataclass(frozen=True)
 class DailyParseLimit:
     day: str
     limit: int
@@ -372,7 +380,7 @@ class RoundsRecovered:
 
 Event = Union[Built, NotBuilt, ResultUnknown, StopWrite, TestDeleteResult, ArchiveOutcome,
               NotApproved, ReadFailing, ReadRecovered, MailboxRebuilt, DailyParseLimit, DrillSummary,
-              LoginDown, RoundsFailing, RoundsRecovered]
+              LoginDown, RoundsFailing, RoundsRecovered, SenderParseFailing]
 
 
 class ReportPort(Protocol):

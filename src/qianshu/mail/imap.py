@@ -9,9 +9,13 @@ from contextlib import contextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
 
 SUMMARY = "HEADER.FIELDS (FROM SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES)"
-# 060 头部索引（#221）：按 UID 区间只取这几项头部，不用服务器 SEARCH。
-INDEX_FIELDS = "HEADER.FIELDS (MESSAGE-ID IN-REPLY-TO REFERENCES FROM DATE)"
-INDEX_BATCH = 500
+# 060 头部索引（#221）：按 UID 区间只读完整头部，不用服务器 SEARCH。
+# 0.6.2 热修（G640）：163 对 HEADER.FIELDS 不返回 Date、并把 From 改写成 ENVELOPE 地址结构，
+# 发件人与时刻全部解析为空；改取完整头部 BODY.PEEK[HEADER]（实测 20/20 可解析，平均约 1.6KB/封）。
+INDEX_SECTION = "HEADER"
+INDEX_QUERY = f"(UID BODY.PEEK[{INDEX_SECTION}])"
+INDEX_BATCH = 500  # 每批约 0.8MB（按平均头部 1.6KB 计）
+_UID_RANGE = re.compile(r"([1-9][0-9]{0,9}):([1-9][0-9]{0,9})", re.ASCII)
 _BODY_QUERY = re.compile(
     r"\(BODY\.PEEK\[(?:HEADER|TEXT|[1-9]\d*(?:\.[1-9]\d*)*(?:\.MIME)?)\]\)",
     re.ASCII,
@@ -162,7 +166,12 @@ class ReadOnlyMailbox:
             raise MailError("拒绝含控制字符的 IMAP 指令。")
         if command == "FETCH":
             uid, query = args
-            if (
+            span = _UID_RANGE.fullmatch(uid)
+            if span is not None:
+                # UID 区间只用于索引头部，且只能是 BODY.PEEK[HEADER]（不改已读位）。
+                if query != INDEX_QUERY or int(span[2]) > 0xffffffff or int(span[1]) > int(span[2]):
+                    raise MailError("拒绝可能修改已读状态的 IMAP 取信指令。")
+            elif (
                 not re.fullmatch(r"[1-9][0-9]{0,9}", uid) or int(uid) > 0xffffffff
                 or query not in {f"(BODY.PEEK[{SUMMARY}])", "(BODYSTRUCTURE)"}
                 and not _BODY_QUERY.fullmatch(query)
@@ -187,16 +196,14 @@ class ReadOnlyMailbox:
         return self._snapshot(self._examine(encoded_folder))
 
     def header_range(self, first: int, last: int) -> list[tuple[int, bytes]]:
-        """按 UID 闭区间只读取索引头部（BODY.PEEK），不改已读位、不用 SEARCH。
+        """按 UID 闭区间只读取完整头部（BODY.PEEK[HEADER]），不改已读位、不用 SEARCH。
 
         区间内不存在的 UID 服务器不返回；返回值按 UID 升序。
         """
         if not 1 <= first <= last <= 0xffffffff:
             raise MailError("IMAP 头部区间无效。")
-        query = f"(UID BODY.PEEK[{INDEX_FIELDS}])"
-        data = self._checked(self._connection.uid, "FETCH", f"{first}:{last}", query)
-        head = re.compile(
-            rb"([0-9]+) \((?:UID ([0-9]+) )?BODY\[HEADER\.FIELDS \([^\]]*\)\] ", re.I)
+        data = self._read_uid("FETCH", f"{first}:{last}", INDEX_QUERY)
+        head = re.compile(rb"([0-9]+) \((?:UID ([0-9]+) )?BODY\[HEADER\] ", re.I)
         tail = re.compile(rb"(?: UID ([0-9]+))?\)", re.I)
         rows: dict[int, bytes] = {}
         index = 0

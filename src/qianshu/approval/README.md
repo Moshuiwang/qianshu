@@ -16,6 +16,7 @@
 | `QIANSHU_APPROVAL_REPLAY_DAYS` | 演练回放窗口天数，默认 365 |
 | `QIANSHU_APPROVAL_REPLAY_LIMIT` | 演练一次性回放解析上限，默认 100（不计入每日上限） |
 | `QIANSHU_APPROVAL_DRILL_DIR` | 演练产出目录（dryrun 必填），部署指向 `.private/history-pairs/drill/` |
+| `QIANSHU_APPROVAL_DRILL_PREFACE` | 可选；有值时原文放在演练汇总（群消息与 `summary.json` 的 `preface`）第一行，不 @。用于部署时说明上一条汇总作废等，代码里不写死 |
 
 ## 装配与启动（S-1-4）
 
@@ -44,6 +45,12 @@
 （`scripts/check_mingdao_login.py`）重登一次，重登失败或重登后仍 401 即停，直到用新会话读成功前不再重登。测试 / 正式档启动时
 与每封同意回复占用申请前各查一次登录（每轮至多一次）：失效则不占用、下一轮重试，同一次失效只在群里报一次「明道云登录失效」并 @。
 逃出一轮的非邮箱类异常连续 3 轮时在群里报一次并 @，恢复后再报一次「已恢复」（不 @）。
+
+头部索引（0.6.2，G640 / G659）：按 UID 区间取完整头部 `BODY.PEEK[HEADER]`（163 对 `HEADER.FIELDS` 不返回 Date、
+并把 From 改写成 ENVELOPE 地址结构，发件人与时刻会全部解析为空）。静默失败检测：本轮新入索引至少 10 封且解析不出发件人的
+超过一半时，本轮记 `read_ok=0`、不判同意、不回放、不写演练汇总，清空本轮有新入的文件夹索引、下一轮从头重读，
+群里发一次运行提示（只写计数，不 @；某轮检测通过后才会再次提示）。旧台账里某文件夹发件人全空时，每个编号有效期内自动重建一次。
+每轮 info 日志按文件夹记 `sent_sender_parsed` / `inbox_sender_parsed`（本轮新入索引中解析出发件人的封数）。
 
 ## 守望者命令（只动本地台账）
 
@@ -104,6 +111,7 @@
 | `totals` | 全部条目合计（S-1-4）：`{items, buildable（可建数）, blocked, reasons{原因码: 计数}}` |
 | `same_tag` | G626：`{blocked, renewal, overlap, undetermined}`，正式档会被同标签门禁拦下的条数（演练档 plan 不拦，按 existing_same_tag 计），其中续期 / 重叠 / 无法判定 |
 | `limit_reached` / `remaining` | 是否达到回放上限、剩余未跑封数；达到时另有 `note`：「已达回放上限，余 N 封未跑」 |
+| `preface` | 仅配置了 `QIANSHU_APPROVAL_DRILL_PREFACE` 时出现，原文；群里演练汇总的第一行 |
 | `by_country` / `by_combo` / `by_company` | 键为国家（缺省「国家不明」）/「政策类型 × 优惠类型」/ 公司（缺省「公司不明」）；值为 `{items, buildable, blocked, rate, compared, compared_with_diff, names_compared, names_matched, name_match_rate, reasons{原因码: 计数}, categories{needs_applicant, needs_configurer, other}, tags_total, tags_available, tags_unknown, tag_rate}`；`rate` = buildable / items，对照（duplicate）条目不计入 blocked；`tag_rate` = tags_available / (tags_total − tags_unknown)，即「同意时刻标签可查率」；`name_match_rate` = names_matched / names_compared（G624，按公司看 `by_company`） |
 
 ## 台账（sqlite，approval 独占）
