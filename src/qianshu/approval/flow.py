@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
@@ -25,7 +26,7 @@ from .judge import contains_original, judge_reply
 from .ledger import HeaderRow, Ledger
 from .mailbox import sync_index
 from .ports import (
-    TEST_PREFIX, ArchiveBatch, ArchiveOutcome, ArchivePort, Built, Created, DailyParseLimit, Failed, Link,
+    TEST_PREFIX, ArchiveBatch, FillRequest, ArchiveOutcome, ArchivePort, Built, Created, DailyParseLimit, Failed, Link,
     LoginDown, MailReader, Match, MingdaoPort, Mode, NotApproved, NotBuilt, NotFound, Parsed, ParserPort, Plan,
     PlanItem,
     Mismatch, ReadFailing, ReadRecovered, ReportPort, ResultUnknown, SenderParseFailing, StopWrite, TestDeleteResult,
@@ -43,10 +44,19 @@ NOT_UNIQUE = "申请邮件不唯一，交人工"
 ORPHAN = "申请已占用但未完成：需人工核对"
 PARTIAL = "重启前本批未处理完，未发出的条目需人工核对"
 NO_SEPARATION = "新写部分与原文之间没有分隔，切不准，交人工"
+LOGIN_WAIT = "明道云登录失效，下一轮重试"
 PENDING_GUARDIAN = "pending_guardian"  # 测试单回读不一致：保留不删，待守望者核对
 # 静默失败检测（0.6.2，G659）：本轮新入索引至少这么多封、且解析不出发件人的超过一半，本轮不算读成功。
 SENDER_CHECK_MIN = 10
 SENDER_PARSE_NOTICE = "sender-parse-failing"
+
+
+def with_hints(plan: Plan | None, parsed: Parsed) -> Plan | None:
+    """0.6.4（G684）：整封解析提示（如结构存疑）写进每条的「自动调整」，群汇报随条目附上，不额外 @。"""
+    if plan is None or not parsed.hints:
+        return plan
+    return replace(plan, items=tuple(replace(item, adjustments=tuple(dict.fromkeys((*item.adjustments, *parsed.hints))))
+                                     for item in plan.items))
 
 
 def utcnow() -> datetime:
@@ -82,6 +92,7 @@ class Engine:
         parser: ParserPort, mingdao: MingdaoPort, archive: ArchivePort, reporter: ReportPort,
         markdown: Callable[[Mapping[str, Any]], str] | None = None,
         now: Callable[[], datetime] = utcnow,
+        filler: Any = None,
     ) -> None:
         self.settings = settings
         self.mode = Mode(settings.mode)
@@ -93,6 +104,7 @@ class Engine:
         self.reporter = reporter
         self.markdown = markdown
         self.now = now
+        self.filler = filler          # FillPort（0.6.4 模型补全）；None 时不补全
         self.owner = settings.owner_address.casefold()
         self._login_down = False      # 同一次登录失效只报一次（审核 #5b）
         self._login_checked: bool | None = None
@@ -186,18 +198,37 @@ class Engine:
         except Exception:
             ok = False
         if not ok and not self._login_down:
-            self.report(LoginDown())
+            # G682：台账记一条（按 UTC 日期，同日至多报一次，重启后也不重报），日志留发送结果。
+            if self.ledger.notice_once(f"login-down:{self.now().date().isoformat()}", self.now()):
+                sent = self.report(LoginDown())
+                _LOG.warning("approval_login_down reported=%d", int(sent))
         self._login_down = not ok
         self._login_checked = ok
         return ok
 
-    def report(self, event: Any) -> None:
+    def report(self, event: Any) -> bool:
+        """返回是否已交出（汇报端口返回 False 或抛异常即 False；返回 None 的端口视为已交出）。"""
         if isinstance(event, NotBuilt):
             self.tally("not_built", len(event.reasons))
+            self._log_not_built(event)
         try:
-            self.reporter.report(event)
+            result = self.reporter.report(event)
         except Exception:
             _LOG.warning("approval_report_failed kind=%s", type(event).__name__)
+            return False
+        return result is not False
+
+    def _log_not_built(self, event: NotBuilt) -> None:
+        """0.6.4（G684）：每条不建原因写一行 warning（只写码：归类 + 原因指纹，不写原文），原因文字写台账。"""
+        rows = []
+        for (item, reason), category in zip(event.reasons, event.categories, strict=False):
+            code = f"{category}:{hashlib.sha256(reason.encode('utf-8')).hexdigest()[:8]}"
+            _LOG.warning("approval_not_built code=%s", code)
+            rows.append((item, code, reason))
+        try:
+            self.ledger.log_not_built(event.reply_id, event.application_id, rows, self.now())
+        except Exception:
+            _LOG.warning("approval_not_built_log_failed count=1")
 
     def _read_failed(self) -> None:
         now = self.now()
@@ -334,7 +365,9 @@ class Engine:
             self.ledger.mark_reply(scope, reply, "no_separation", self.now())
             return
         if not self.login_ready():
-            # 登录失效：不占用申请、不记已处理，下一轮重试（审核 #5b）。
+            # 登录失效：不占用申请、不记已处理，下一轮重试（审核 #5b）。0.6.4：每封申请留一次群提示。
+            if self.ledger.notice_once(f"login-wait:{scope}:{reply}", self.now()):
+                self.report(NotBuilt(reply, app_id, ((WHOLE, LOGIN_WAIT),), authored))
             return
         text = redact(raw)
         # 之后不再读邮箱：占用申请、计数解析在同一事务里先落盘。
@@ -345,6 +378,8 @@ class Engine:
             self.report(NotBuilt(reply, app_id, ((WHOLE, parsed.failure or "没有解析出政策"),), authored))
         else:
             plan = self.plan(parsed, today)
+            parsed, plan = self.fill(text, parsed, plan, today)
+            plan = with_hints(plan, parsed)
             if plan is None:
                 self.report(NotBuilt(reply, app_id, ((WHOLE, "建单前置核对异常"),), authored))
             else:
@@ -368,6 +403,93 @@ class Engine:
         except Exception:
             _LOG.warning("approval_plan_failed count=1")
             return None
+
+    def fill(self, text: str, parsed: Parsed, plan: Plan | None, today: date) -> tuple[Parsed, Plan | None]:
+        """模型补全（0.6.4，G673）：对字段不全 / 不确定 / 待确认 / 保守项的条目补字段，补全后重走解析校验与
+        明道云侧全部门禁（重新 plan）。补不出、调用失败或超出每日解析上限的条目保持不建（交人工）。
+        测试 / 正式档每次模型调用计入每日解析上限；演练档与回放解析同口径，不计入。"""
+        refill = getattr(self.parser, "refill", None)
+        if self.filler is None or plan is None or refill is None:
+            return parsed, plan
+        from ..pipeline import _FIELD_LABELS
+        from .fill import DOWNGRADE, F6_BASIS, accept, adjustment_lines, fill_fields
+
+        fills: dict[int, dict[str, tuple[Any, str]]] = {}
+        failures: dict[int, str] = {}
+        for item in plan.items:
+            fields = fill_fields(item)
+            index = item.draft_index
+            if not fields or index is None or index in fills:
+                continue
+            snapshot = self._snapshot(parsed, index)
+            history, defaults = self._history(item, parsed, fields)
+            chosen: dict[str, tuple[Any, str]] = {}
+            # F6：赠送时长的「降包用户取消优惠」原文未写时，取同公司历史政策的取值，不问模型。
+            if DOWNGRADE in fields and history.get(DOWNGRADE) in ("是", "否") and (
+                    item.benefit_type or snapshot["values"].get("benefit_type")) == "赠送时长":
+                chosen[DOWNGRADE] = (history[DOWNGRADE], F6_BASIS)
+            missing = tuple(f for f in fields if f not in chosen)
+            if missing:
+                if self.mode is not Mode.DRYRUN:
+                    day = self.now().date().isoformat()
+                    if self.ledger.parses_on(day) >= self.settings.daily_parse_limit:
+                        failures[index] = "已达每日解析上限，模型补全未做"
+                        continue
+                    self.ledger.count_parse(self.now())
+                request = FillRequest(item.key, text, snapshot["values"], missing, history, defaults,
+                                      snapshot["candidates"])
+                try:
+                    result = self.filler.fill(request)
+                except Exception:
+                    result = Unknown("模型补全异常")
+                self.tally("filled_calls")
+                got = accept(result, request)
+                if not got:
+                    failures[index] = "模型补全未补出，交人工"
+                    if not chosen:
+                        continue
+                chosen.update(got)
+            fills[index] = chosen
+        if fills:
+            try:
+                refilled = refill(parsed, fills, today)
+                replanned = self.plan(refilled, today)
+            except Exception:
+                _LOG.warning("approval_refill_failed count=1")
+                replanned = None
+            if replanned is not None:
+                parsed, plan = refilled, replanned
+        items = []
+        for item in plan.items:
+            index = item.draft_index
+            if index in fills and item.buildable:
+                lines = adjustment_lines(fills[index], _FIELD_LABELS)
+                item = replace(item, adjustments=tuple(dict.fromkeys((*item.adjustments, *lines))))
+            elif index in failures and not item.buildable and not item.duplicate:
+                why = f"{item.reason or item.reason_code or '不满足建单条件'}（{failures[index]}）"
+                item = replace(item, reason=why, reason_code=item.reason_code or why)
+            items.append(item)
+        return parsed, replace(plan, items=tuple(items))
+
+    def _snapshot(self, parsed: Parsed, index: int) -> dict[str, Any]:
+        snapshot = getattr(self.parser, "snapshot", None)
+        try:
+            data = snapshot(parsed, index) if snapshot is not None else None
+        except Exception:
+            data = None
+        data = data if isinstance(data, dict) else {}
+        return {"values": data.get("values") or {}, "candidates": data.get("candidates") or {}}
+
+    def _history(self, item: PlanItem, parsed: Parsed, fields) -> tuple[dict, dict]:
+        lookup = getattr(self.mingdao, "history", None)
+        if lookup is None:
+            return {}, {}
+        try:
+            history, defaults = lookup(item, parsed.country, tuple(fields))
+            return dict(history or {}), dict(defaults or {})
+        except Exception:
+            _LOG.warning("approval_history_failed count=1")
+            return {}, {}
 
     def eligible(self, plan: Plan, parsed: Parsed) -> tuple[list[PlanItem], list[tuple[str, str]]]:
         names = Counter(name_key(item.name) for item in plan.items)

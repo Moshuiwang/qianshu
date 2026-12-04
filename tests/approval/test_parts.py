@@ -212,7 +212,10 @@ def test_pipeline_parser_captures_review():
 def test_pipeline_parser_failures():
     today = datetime(2026, 12, 1).date()
     assert PipelineParser(lambda cb, t: (lambda app: None)).parse("x", today).failure == "解析不完整"
-    assert PipelineParser(lambda cb, t: (lambda app: cb([], ("p",), True))).parse("x", today).failure == "需人工核对全文"
+    # 0.6.4（G684）：需人工核对全文不再整封拦下，照常带回政策，提示写进 hints。
+    full = PipelineParser(lambda cb, t: (lambda app: cb([], ("p",), True))).parse("x", today)
+    assert full.failure is None and full.drafts == ("p",) and full.hints[0].startswith("解析提示：结构存疑")
+    assert PipelineParser(lambda cb, t: (lambda app: cb([], (), True))).parse("x", today).failure == "没有解析出政策"
 
     def boom(cb, t):
         def run(app):

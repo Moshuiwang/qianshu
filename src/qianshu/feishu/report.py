@@ -93,8 +93,8 @@ class CreatedItem:
 class Created(BatchNotes):
     items: tuple[CreatedItem, ...]
     archive_url: str = ""
-    reply: str = ""             # 回复新写部分（如「同意，但提交前请核对 X」），与 Unbuilt 同样遮盖；060 主路不传（审核 #7）
-    approved: bool = False      # 060 主路：只写固定文案「邮件审批：已判同意」，不带审批原文
+    reply: str = ""             # 回复新写部分（如「同意，请某某协助」），与 Unbuilt 同样遮盖；0.6.4 起 060 主路附上
+    approved: bool = False      # 060 主路：固定文案「邮件审批：已判同意」，后接回复新写部分
 
 
 @dataclass(frozen=True)
@@ -106,9 +106,9 @@ class UnbuiltItem:
 @dataclass(frozen=True)
 class Unbuilt(BatchNotes):
     items: tuple[UnbuiltItem, ...]
-    reply: str = ""                                   # 回复新写部分（可空）；060 主路不传（审核 #7）
+    reply: str = ""                                   # 回复新写部分（可空）；0.6.4 起 060 主路附上
     fields: tuple[tuple[str, str], ...] = ()          # 需要补充或核对的申请字段（可空）
-    approved: bool = False                            # 已判同意时写固定文案，不带审批原文
+    approved: bool = False                            # 已判同意时写固定文案，后接回复新写部分
     # 6.5：正式档未建条目、同意回复无法处理、存档失败都 @；只有测试档的逐条不建（测试单建单结果）不 @。
     notify: bool = True
 

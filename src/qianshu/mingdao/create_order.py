@@ -1055,6 +1055,8 @@ def order_material(export, target):
         raise Stop(reason) from None
 
 
+MODEL_FILLED = "模型补全"   # 0.6.4：草稿字段来源「模型补全」（approval/fill.py）
+
 _DEFAULTS = {
     "maintain_mutual_exclusion_group": ("是", "互斥组按默认填是"),
     "effective_multiplier": (1, "生效倍数按默认填 1"),
@@ -1167,7 +1169,8 @@ def check_derivation(name, value, result, draft, declared, reason, catalog=None)
         catalog = load_benefit_catalog() if catalog is None else catalog
         require(isinstance(original, str) and catalog_package(catalog, original) == value, reason)
     elif name == "company":
-        require(original is None or original == value, reason)
+        # F7（0.6.4）：公司主体写的是私有对照表登记的别名时（R10.alias），取值是该别名对应公司的显示名。
+        require(original is None or original == value or result.get("rule") == "R10.alias", reason)
 
 
 def _package_name_matches(raw, derived, hints, *, alias):
@@ -1301,6 +1304,10 @@ def order_evidence(values, fields_in, draft, sources, owners, options_data):
                 and result.get("issues") == [] and result.get("program_status") is None
                 and compact(result.get("value")) == compact(value) and statement.get("candidates") == [], reason)
         quotes = result.get("evidence")
+        if result.get("source") == MODEL_FILLED:
+            # 0.6.4（G673）：模型补全的字段没有原文引文；值须与草稿一致、无待确认。补全项与依据由主路写进「自动调整」。
+            require(fields_in[name].get("evidence") == [] and not fields_in[name].get("uncertainty"), reason)
+            continue
         absent = (statement.get("status") == "原文未写" and "value" in statement
                   and statement["value"] is None and statement.get("evidence") == [])
         if result.get("source") == "默认规则":

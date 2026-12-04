@@ -178,19 +178,35 @@ _ROOT = Path(__file__).resolve().parents[3]
 
 def _login_script(state_file: Path) -> bool:
     """跑一次现有登录脚本；它把状态写到仓库 .private/mingdao-state.json，与本进程读取位置不同即不跑。"""
+    import importlib.util
     import subprocess
     import sys
 
-    if state_file.resolve() != (_ROOT / ".private" / "mingdao-state.json").resolve():
-        _LOG.error("mingdao_relogin_unsupported state_path_mismatch=1")
+    def failed(reason: str) -> bool:
+        # 0.6.4：重登失败一律留一行日志（只有原因类别，不带输出与凭据）。
+        _LOG.warning("mingdao_relogin ok=0 reason=%s", reason)
         return False
+
+    if state_file.resolve() != (_ROOT / ".private" / "mingdao-state.json").resolve():
+        return failed("state_path_mismatch")
+    # 登录脚本依赖 playwright（可选依赖组 mingdao-check）；装不上就不跑脚本。
+    try:
+        available = importlib.util.find_spec("playwright") is not None
+    except Exception:
+        available = False
+    if not available:
+        return failed("missing_dependency")
     try:
         done = subprocess.run([sys.executable, str(_ROOT / "scripts" / "check_mingdao_login.py")], cwd=_ROOT,
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=300, check=False)
+    except subprocess.TimeoutExpired:
+        return failed("timeout")
     except Exception:
-        return False
-    return done.returncode == 0
+        return failed("error")
+    if done.returncode != 0:
+        return failed("returncode")
+    return True
 
 
 def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingdao_config: Path, *,
@@ -220,8 +236,10 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     session = MingdaoSession(mingdao_config.parent / "mingdao-state.json", mingdao["create"]["session_cookie"])
     options = (Path(O.__file__).resolve().parents[3] / "rules" / "parse-options.tsv").read_bytes()
     web = W.from_config(mingdao["flow"], session.token, relogin=session.relogin)
+    # 0.6.4：#225 清单（私有，缺失或读不懂时按无清单处理）接入明道云侧，作模型补全的默认值来源。
     flow = F.Flow(mingdao, official_token=token, official_app_id=app, login_token=session.token,
-                  options_data=options, web=web)
+                  options_data=options, web=web, checklist=load_checklist(business),
+                  shadow_tags=load_private_json(business, SHADOW_KEY, DEFAULT_SHADOW))
     secrets = [sensitive_values(business, token, app)]
     model = configured_model(load_model_config(env_file=env_file, config=config))
 
@@ -252,8 +270,57 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     ledger = Ledger(settings.state_path)
     engine = Engine(settings, ledger, open_mail=open_mail, parser=ExportParser(make_pipeline),
                     mingdao=MingdaoAdapter(flow), archive=archive,
-                    reporter=ReportAdapter(reporter, record_url_factory(config), settings.mode))
+                    reporter=ReportAdapter(reporter, record_url_factory(config), settings.mode),
+                    filler=build_filler(config))
     return engine, ledger
+
+
+CHECKLIST_KEY = "QIANSHU_CHECKLIST_PATH"
+DEFAULT_CHECKLIST = Path(".private/country-playbook/checklist.json")
+FILL_PROMPT_KEY = "QIANSHU_FILL_PROMPT_PATH"
+
+
+SHADOW_KEY = "QIANSHU_SHADOW_TAGS_PATH"
+DEFAULT_SHADOW = Path(".private/history-pairs/packages/shadow_tags.json")
+
+
+def load_private_json(business: Mapping[str, str], key: str, default: Path) -> Any:
+    """私有 JSON（如 #225 shadow_tags.json）：路径取业务私有配置 key，缺省为运行目录下 default；读不到返回 None。"""
+    import json
+
+    path = Path(business.get(key) or default)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _LOG.warning("approval_private_json_unavailable key=%s", key)
+        return None
+
+
+def load_checklist(business: Mapping[str, str]) -> Any:
+    """#225 清单（schema qianshu-country-checklist/2）；路径取业务私有配置 QIANSHU_CHECKLIST_PATH，缺省为
+    运行目录下 .private/country-playbook/checklist.json。读不到或不是 JSON 时返回 None（按无清单处理）。"""
+    import json
+
+    path = Path(business.get(CHECKLIST_KEY) or DEFAULT_CHECKLIST)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _LOG.warning("approval_checklist_unavailable count=1")
+        return None
+
+
+def build_filler(config: Mapping[str, str]) -> Any:
+    """0.6.4 模型补全：沿用解析的主用模型配置；提示取私有 QIANSHU_FILL_PROMPT_PATH，缺省用 rules/fill-prompt.md。
+    装配失败时不补全（相关条目照旧交人工），只记一条告警。"""
+    from .fill import ModelFiller, anthropic_call, load_prompt
+
+    try:
+        private = config.get(FILL_PROMPT_KEY)
+        system = load_prompt(_ROOT / "rules", Path(private) if private else None)
+        return ModelFiller(anthropic_call(config), system)
+    except Exception as error:
+        _LOG.warning("approval_filler_unavailable error=%s", type(error).__name__)
+        return None
 
 
 def refresh_outlets(holder: list, values: tuple[str, ...], reporter: Any, archive: Any) -> None:

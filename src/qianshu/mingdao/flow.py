@@ -104,10 +104,6 @@ class Skip:
     reason: str
     # 同标签查重拦下时带回现有同标签政策：((记录 ID, 开始日期, 结束日期), ...)，日期读不到为 None（G626，供判续期）。
     existing: tuple = ()
-    # 0.6.3 F3：演练档在「组合未验证」之后继续照查其余门禁（Flow.explore_unverified）。test_item 为其余门禁
-    # 全部通过时的拟写入条目（测试档口径可建，仍不建）；test_reason 为其余门禁里第一条不通过的原因。
-    test_item: object = None
-    test_reason: str | None = None
 
 
 class SameTag(O.Stop):
@@ -175,7 +171,7 @@ class Flow:
 
     def __init__(self, config, *, official_token, official_app_id, login_token, options_data,
                  transport=None, connect=http.client.HTTPSConnection, clock=time.time, template_rule=None,
-                 tag_lookup=None, web=None, checklist=None):
+                 tag_lookup=None, web=None, checklist=None, shadow_tags=None):
         self.config = config
         self.flow = config["flow"]
         self.official = (official_token, official_app_id)
@@ -195,13 +191,11 @@ class Flow:
         self.web = web
         # #225 清单（结构见 `checklist_items`）；None 时按现查与历史复用规则执行。
         self.checklist = checklist
+        # 0.6.4（G686）：#225 影子标签规律（schema qianshu-shadow-tags/N，按公司行 ID 给 pick=base|image）；None 时跳过。
+        self.shadow_tags = shadow_tags
         # 测试单最终日期（S-1-4 审核 #2）：`shift_dates(index, start, end) -> (start, end)`；在 order_fields 之后、
         # 任何依赖生效日的现查（标签 R8、资费、同标签查重）之前替换起止日期，拟写入值同用新日期。None 表示不平移。
         self.shift_dates = None
-        # 0.6.3 F3：只由演练档临时打开。组合未在已验证清单时不立即停，继续照查其余门禁，结果仍判不建
-        # （原因照旧「该类型尚未经真实回读验证」），另带回「不查组合清单时」的判定供汇总测试档口径可建数。
-        self.explore_unverified = False
-        self._unverified: set = set()
         if web is not None:
             columns = {"company": ("name_cn", "code", "id", "country_id"), "tag": ("name", "end"),
                        "tariff": ("company", "package", "price_plan", "unit", "version", "start", "end")}
@@ -256,6 +250,8 @@ class Flow:
         无网页只读客户端或其他读取异常不算登录失效（交给 plan 照常判不建）。"""
         if self.web is None:
             return True
+        # 0.6.4：每轮（每次 ready）复位重登标志，保证每轮至多重登一次，前一轮失败不影响下一轮再试。
+        self.web.relogged = False
         try:
             self.web.schema(next(iter(self.web.tables)))
         except W.LoginExpired:
@@ -300,12 +296,12 @@ class Flow:
         results = []
         with self._client() as client:
             lookup = Lookup(self._api(client), self.config, self.web)
+            lookup.shadow = self.shadow_tags
             for index, draft in enumerate(rows):
                 policy_id, name = _policy_id(draft), _raw_name(draft, mode)
                 if names[index] and names.count(names[index]) > 1:
                     results.append(Skip(index, policy_id, name, "同一申请内有重名条目，这几条都不建"))
                     continue
-                self._unverified.discard(index)
                 try:
                     item = self._plan_one(lookup, drafts, index, policy_id, mode, company)
                 except O.OutletConflict:
@@ -319,13 +315,6 @@ class Flow:
                     results.append(Skip(index, policy_id, name, "判定时读取或解析未确认，未建单"))
                 else:
                     results.append(Buildable(item, item.existing_same_tag))
-                if index in self._unverified:
-                    # 组合未验证照旧不建；其余门禁的结论只作测试档口径（F3）。
-                    self._unverified.discard(index)
-                    explored = results[-1]
-                    results[-1] = Skip(index, policy_id, name, UNVERIFIED_COMBINATION,
-                                       test_item=explored.item if isinstance(explored, Buildable) else None,
-                                       test_reason=None if isinstance(explored, Buildable) else explored.reason)
         if mode == "测试":
             seen = False
             for position, result in enumerate(results):
@@ -336,8 +325,38 @@ class Flow:
                     seen = True
         return results
 
+    def history_values(self, export, index, company, fields):
+        """0.6.4 模型补全的输入（只读）：同公司 + 同政策类型 + 同优惠类型 + 「配置完成」最近一条历史政策里，
+        待补字段的显示值；另带 #225 清单本公司本组合的条目。取不到的字段不出现；任何读取问题都返回空。"""
+        if self.web is None or not O.receipt(company):
+            return {}, {}
+        rows = export.get("drafts") if isinstance(export, dict) else None
+        draft = rows[index] if isinstance(rows, list) and 0 <= index < len(rows) else {}
+        values = {name: (draft.get(name) or {}).get("value") for name in ("company", "policy_type", "benefit_type")}
+        if not all(isinstance(v, str) and v for v in values.values()):
+            return {}, {}
+        controls, flow = self.draft_controls, self.flow
+        with self._client() as client:
+            lookup = Lookup(self._api(client), self.config, self.web)
+            context = lookup.company(company, flow.get("company_names", {}).get(company, company), values["company"],
+                                     controls["company"], flow["history"])
+            defaults = checklist_items(self.checklist, context.company_id, values["policy_type"],
+                                       values["benefit_type"])
+            template_id = self.template_rule(lookup, context, values, controls)
+        row = next((r for r in context.rows if r.get("rowId") == template_id), None) if template_id else None
+        found = {}
+        for name in fields:
+            control = controls.get(name)
+            if row is None or control is None or control not in row:
+                continue
+            value = _text(row.get(control))
+            if isinstance(value, str) and value:
+                found[name] = value
+        return found, defaults
+
     def _plan_one(self, lookup, export, index, policy_id, mode, company):
         config, fields, controls, flow = self.config, self.config["fields"], self.draft_controls, self.flow
+        lookup.notes = []   # 0.6.4（G686）：本条放宽门槛时的选定与依据，并入「自动调整」
         draft, sources, owners = O.order_material(export, policy_id)
         country_result = draft.get("field_results", {}).get("country", {})
         O.require(country_result.get("value") in (None, company), "本条公司（国家）与整封不一致")
@@ -350,10 +369,7 @@ class Flow:
             values["start_date"], values["end_date"] = self.shift_dates(index, values["start_date"], values["end_date"])
         if mode == "测试" and not values["policy_name"].startswith(TEST_PREFIX):
             values["policy_name"] = TEST_PREFIX + values["policy_name"]
-        if mode != "测试" and [values["policy_type"], values["benefit_type"]] not in flow.get("verified_combinations", []):
-            if not (mode == "演练" and self.explore_unverified):
-                raise O.Stop(UNVERIFIED_COMBINATION)
-            self._unverified.add(index)
+        # 0.6.4（G673）：已验证组合清单取消，正式档与测试档都不查；私有配置里的 verified_combinations 仍可保留，不再读取。
         O.x5_projection(values, config, inactive)  # 未登记控件的优惠字段在此停下
 
         # 本公司 / 本条前置：公司、标签、资费经网页只读现查（S-0-6）；照抄来源、节目包、同标签查重取政策表同公司历史。
@@ -368,6 +384,9 @@ class Flow:
         template = lookup.template_cells(template_id)
         found = self.tag_lookup(lookup, context, values["user_tags"], values["end_date"])
         tag_cell, tag_created = found[0], found[1]
+        chosen = [str(n) for n, _ in tag_created]
+        if len(chosen) == len(values["user_tags"]) and chosen != list(values["user_tags"]):
+            values["user_tags"] = chosen   # 0.6.4（G686）：选用影子标签时写入与回读都用实际选中的全名
         # 现查到的标签结束日期（审核 #1：主路据此重判 R8）；替换的 tag_lookup 只回两项时为空，主路照旧按 R8 拦。
         tag_ends = tuple(found[2]) if len(found) > 2 else ()
         # 同标签查重：政策名取自标签名（G624 Q2），同公司已有政策关联同一标签基本就是重复申请；不依赖名称写法。
@@ -442,7 +461,7 @@ class Flow:
                     controls=tuple(written), preview=tuple(preview), values=values, approval_control=approval_control,
                     tag_created=tag_created, checklist=merged, tags=tags, existing_same_tag=tuple(same_tag),
                     tag_ends=tag_ends,
-                    adjustments=tuple(dict.fromkeys(str(a) for a in adjustments)))
+                    adjustments=tuple(dict.fromkeys([*(str(a) for a in adjustments), *lookup.notes])))
 
     def _draft_cell(self, lookup, control, spec, value):
         if spec["type"] in O._SELECT:
@@ -676,8 +695,17 @@ def latest_same_type_done(lookup, context, values, controls):
     if not rows:
         return None
     if len(rows) > 1 and lookup.created(rows[0]) == lookup.created(rows[1]):
-        raise Missing("本公司该类型历史政策不唯一（创建时间并列）")
+        # 0.6.4（G686）：创建时间并列时取最新一条（创建时间相同再按 rowid 倒序），写进自动调整。
+        tied = [row for row in rows if lookup.created(row) == lookup.created(rows[0])]
+        rows = sorted(tied, key=lambda row: str(row.get("rowId")), reverse=True)
+        _note(lookup, "历史政策多条并列，取最新一条为照抄来源")
     return rows[0]["rowId"]
+
+
+def _note(lookup, text):
+    notes = getattr(lookup, "notes", None)
+    if isinstance(notes, list) and text not in notes:
+        notes.append(text)
 
 
 def default_tags(lookup, context, names, end_date):
@@ -695,20 +723,34 @@ def web_tags(lookup, context, names, end_date):
         found = lookup.web_rows("tag", "", lookup.equals("tag", "name", name))
         shadow = [] if name.endswith(IMAGE_SUFFIX) else lookup.web_rows(
             "tag", "", lookup.equals("tag", "name", name + IMAGE_SUFFIX))
-        O.require(not image_shadow_conflict(name, [*found, *shadow], columns, context),
-                  "标签存在 _image 影子版本：需人工选择", Missing)
-        rows = [row for row in found if row.get(columns["name"]) == name]
+        if image_shadow_conflict(name, [*found, *shadow], columns, context):
+            # 0.6.4（G686）：同时有 X 与 X_image 时先按 #225 规律选，规律覆盖不到取与申请写法一致的 X，仍选不出交人工。
+            pick = shadow_pick(getattr(lookup, "shadow", None), context.company)
+            base = [row for row in found if row.get(columns["name"]) == name]
+            if pick == "image":
+                found = [row for row in shadow if row.get(columns["name"]) == name + IMAGE_SUFFIX]
+                _note(lookup, f"标签选用 {name}{IMAGE_SUFFIX}（依据：#225 影子标签规律）")
+            elif pick == "base" and base:
+                _note(lookup, f"标签选用 {name}（依据：#225 影子标签规律）")
+            elif base:
+                _note(lookup, f"标签选用 {name}（依据：申请原文写法；另有 {name}{IMAGE_SUFFIX}）")
+            else:
+                raise Missing("标签存在 _image 影子版本：需人工选择")
+        rows = [row for row in found if row.get(columns["name"]) in (name, name + IMAGE_SUFFIX)]
         if not rows:
             raise Missing("缺标签：需配置人先建")
         if len(rows) > 1:
-            raise Missing("本条标签不唯一")
+            # 0.6.4（G686）：同名标签多条时取创建时间最新的一条。
+            rows = sorted(rows, key=lambda row: str(row.get("ctime") or ""), reverse=True)[:1]
+            _note(lookup, f"标签 {name} 有多条同名记录，取创建时间最新一条")
         row, = rows
         tag_end = row.get(columns["end"])
         O.require(isinstance(tag_end, str) and len(tag_end) >= 10, R8_TAG_END_UNKNOWN, Missing)
         O.require(latest <= O.calendar_date(tag_end[:10], R8_TAG_END_INVALID), R8_TAG_END_EARLIER)
         selected.append(row["rowid"])
-        created.append((name, row.get("ctime")))
-        ends.append((name, tag_end[:10]))
+        chosen = row.get(columns["name"]) or name   # 选用影子标签时为 X_image
+        created.append((chosen, row.get("ctime")))
+        ends.append((chosen, tag_end[:10]))
     O.require(len({s.lower() for s in selected}) == len(selected), "不同用户标签对应同一条记录")
     return O.compact([{"sid": s} for s in selected]), tuple(created), tuple(ends)
 
@@ -719,6 +761,19 @@ R8_TAG_END_UNKNOWN = "R8 标签结束日期查不到"
 R8_TAG_END_EARLIER = "R8 标签结束日期早于政策结束"
 R8_TAG_END_INVALID = "R8 标签结束日期无效"
 UNVERIFIED_COMBINATION = "该类型尚未经真实回读验证"
+
+
+def shadow_pick(rules, company_sid):
+    """#225 shadow_tags.json：`{"schema": "qianshu-shadow-tags/N", "companies": {公司行 ID: {"pick": "base"|"image", ...}}}`。
+    读不懂或本公司没有结论时返回 None。"""
+    if not isinstance(rules, dict) or not str(rules.get("schema", "")).startswith("qianshu-shadow-tags/"):
+        return None
+    companies = rules.get("companies")
+    if not isinstance(companies, dict):
+        return None
+    entry = next((v for k, v in companies.items() if str(k).lower() == str(company_sid).lower()), None)
+    pick = entry.get("pick") if isinstance(entry, dict) else None
+    return pick if pick in ("base", "image") else None
 
 
 def image_shadow_conflict(name, rows, columns, context):
@@ -965,8 +1020,14 @@ class Lookup:
         if code is not None:
             # 登记了公司代码时，只命中一行也要求代码相等。
             rows = [row for row in rows if row.get(columns["code"]) == code]
+        if len(rows) > 1 and code is None:
+            # 0.6.4（G686）：中文名与公司代码各命中一家时，取中文名逐字相等的一家（解析侧已按 F7 / 发件人 / 默认公司选定）。
+            named = [row for row in rows if row.get(columns["name_cn"]) == lookup_value]
+            if len(named) == 1:
+                rows = named
+                _note(self, f"公司按解析所得公司「{company_name}」的中文名定位（另有代码同名的公司）")
         if len(rows) != 1:
-            raise Missing(UNCERTAIN_COMPANY)  # G620：不猜、不默认取其中一家
+            raise Missing(UNCERTAIN_COMPANY)  # 仍定位不了：交人工
         row, = rows
         # 命中行须有 Code；同一 COUNTRY_ID 下有多家公司时，须在 company_codes 登记且代码一致（第二轮第 5 项）。
         country_id = row.get(columns["country_id"])
@@ -976,7 +1037,8 @@ class Lookup:
                     if str(r.get(columns["country_id"])) == str(country_id)]
         O.require(any(r.get("rowid") == row["rowid"] for r in siblings), UNCERTAIN_COMPANY, Missing)
         if len(siblings) > 1 and code is None:
-            raise Missing(UNCERTAIN_COMPANY)
+            # 0.6.4（G686）：同国多家公司、未登记公司代码时，按公司表精确命中的这一家取值（解析侧已按 F7 / 默认公司选定）。
+            _note(self, f"同国多家公司，按解析所得公司「{company_name}」取值（未登记公司代码）")
         O.require(row.get(columns["id"]) not in (None, ""), "本条公司ID缺失", Missing)
         return row["rowid"], row[columns["id"]]
 
@@ -987,10 +1049,18 @@ class Lookup:
         start = O.calendar_date(start_date, "开始日期无效")
         version = tariff.get("version") or None
         rows = []
+        unlinked = False
         for row in self.web_rows("tariff", "", self.equals("tariff", "package", tariff["base_package"])):
-            O.require(all(columns[key] in row for key in ("company", "package", "price_plan", "unit", "version", "start", "end")),
+            O.require(all(columns[key] in row for key in ("package", "price_plan", "unit", "version", "start", "end")),
                       "资费表缺列，无法核对", Missing)
-            if [sid.lower() for sid in _relation_sids(row[columns["company"]])] != [context.company.lower()]:
+            # 0.6.4（G686）：资费表没有可读的公司关联列时，不再整条拦下，改按包名、计划、单位、版本与生效区间匹配。
+            try:
+                sids = _relation_sids(row[columns["company"]]) if columns["company"] in row else None
+            except Missing:
+                sids = None
+            if sids is None or not sids:
+                unlinked = True
+            elif [sid.lower() for sid in sids] != [context.company.lower()]:
                 continue
             if (row[columns["package"]], row[columns["price_plan"]], row[columns["unit"]], row[columns["version"]] or None) \
                     != (tariff["base_package"], tariff["price_plan"], tariff["unit"], version):
@@ -1003,6 +1073,8 @@ class Lookup:
                 rows.append(row)
         if len(rows) != 1:
             raise Missing("本条资费行查不到或不唯一")
+        if unlinked:
+            _note(self, "资费按包名与国家匹配（资费表无公司关联列）")
         return O.compact([{"sid": rows[0]["rowid"]}])
 
     def company(self, name, lookup_value, company_name, company_control, history):
@@ -1030,8 +1102,14 @@ class Lookup:
         status, status_map = official["status_control"], official.get("status_map") or {}
         configured = set(history.get("configured_statuses") or CONFIGURED_STATUSES)
         ordered = [row for row in everything if history_status(row.get(status), status_map) in configured]
-        written = self._company_id(ordered, history["company_id_control"])
-        O.require(str(written) == str(company_id), "公司ID与公司表不一致", Missing)
+        try:
+            written = self._company_id(ordered, history["company_id_control"])
+        except Missing:
+            written = None
+        if written is None or str(written) != str(company_id):
+            # 0.6.4（G686）：历史政策的公司ID缺失、不唯一或与公司表不一致时，以公司表为准。
+            _note(self, "公司ID取公司表值（历史政策公司ID缺失、不唯一或不一致）")
+            written = company_id
         return CompanyContext(name, sid, written, tuple(ordered), tuple(everything))
     @staticmethod
     def _company_id(ordered, control):

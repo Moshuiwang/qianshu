@@ -168,80 +168,19 @@ def test_f2_old_ledger_version_refused(tmp_path):
 
 # ---------------------------------------------------------------- F3：测试档口径可建数
 
-def _unverified(e2e):
-    """替身 Flow 模拟「组合未在已验证清单」：照旧不建，演练档另带回其余门禁的判定（与 Flow.explore_unverified 同口径）。"""
-    plan = e2e.flow.plan
-    e2e.flow.explore_unverified = False
-
-    def wrapped(export, mode, company):
-        out = []
-        for result in plan(export, mode, company):
-            if mode == "测试":
-                out.append(result)
-            elif not e2e.flow.explore_unverified:
-                out.append(F.Skip(result.item.index if isinstance(result, F.Buildable) else result.index,
-                                  None, None, F.UNVERIFIED_COMBINATION))
-            elif isinstance(result, F.Buildable):
-                out.append(F.Skip(result.item.index, None, result.item.name, F.UNVERIFIED_COMBINATION,
-                                  test_item=result.item))
-            else:
-                out.append(F.Skip(result.index, None, result.name, F.UNVERIFIED_COMBINATION,
-                                  test_reason=result.reason))
-        return out
-
-    e2e.flow.plan = wrapped
-
-
-def test_f3_unverified_combo_other_gates_pass_counts_as_buildable_test(e2e):
-    _unverified(e2e)
+def test_064_buildable_test_equals_buildable(e2e):
+    """0.6.4（G673）：已验证组合清单取消，测试档口径可建数与可建数同值（字段保留，不改汇总结构）。"""
     record, summary = _drill(e2e, Spec("XA_gold", **FUTURE))
     [item] = record["items"]
-    assert item["buildable"] is False and item["buildable_test"] is True
-    assert item["reason_code"] == "该类型尚未经真实回读验证"
-    totals = summary["totals"]
-    assert (totals["buildable"], totals["buildable_test"]) == (0, 1)
-    for table in ("by_combo", "by_country", "by_company"):
-        [bucket] = summary[table].values()
-        assert (bucket["buildable"], bucket["buildable_test"]) == (0, 1)
-    [row] = e2e.ledger.replay_items()
-    assert row["buildable"] == 0 and row["buildable_test"] == 1
-    [message] = e2e.sent
-    assert "测试档口径可建 1 条" in message and "组合未验证：1 条" in message
+    assert item["buildable"] is True and item["buildable_test"] is True
+    assert summary["totals"]["buildable"] == summary["totals"]["buildable_test"] == 1
 
 
-def test_f3_unverified_combo_with_other_gate_failing_not_buildable_test(e2e):
-    _unverified(e2e)
-    _no_tag_dates(e2e)
-    record, summary = _drill(e2e, Spec("XA_gold", **FUTURE))
-    [item] = record["items"]
-    assert item["buildable"] is False and item["buildable_test"] is False     # R8 查不到，测试档口径同样拦
-    assert summary["totals"]["buildable_test"] == 0
-
-
-def test_f3_parse_side_failure_not_buildable_test(e2e):
-    _unverified(e2e)
+def test_064_parse_side_failure_not_buildable_test(e2e):
     record, summary = _drill(e2e, Spec("XA_gold", start="2026-12-20", end="2027-02-30"))
     [item] = record["items"]
-    assert item["buildable_test"] is False and summary["totals"]["buildable_test"] == 0
-
-
-def test_f3_explore_only_in_drill(e2e):
-    seen = []
-    plan = e2e.flow.plan
-
-    def spy(export, mode, company):
-        seen.append((mode, e2e.flow.explore_unverified))
-        return plan(export, mode, company)
-
-    e2e.flow.explore_unverified = False
-    e2e.flow.plan = spy
-    adapter = AD.MingdaoAdapter(e2e.flow)
-    for mode in (Mode.DRYRUN, Mode.LIVE):
-        adapter.plan([], mode, "甲国", date(2026, 12, 1))   # 空草稿不调 Flow
-    e2e.application("<a1@example.org>", [Spec("XA_gold", **FUTURE)])
-    e2e.mail.reply("<r1@example.com>", "<a1@example.org>")
-    e2e.run()
-    assert seen == [("正式", False)] and e2e.flow.explore_unverified is False
+    assert item["buildable"] is False and item["buildable_test"] is False
+    assert summary["totals"]["buildable_test"] == 0
 
 
 def test_f3_group_summary_line():

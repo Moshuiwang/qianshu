@@ -45,6 +45,9 @@ class Spec:
     start: str = "2026-06-01"
     end: str = "2026-06-30"
     mutex: str | None = None   # 申请正文写明的互斥组；None 表示没写（建单侧按默认填「是」并记自动调整）
+    # 0.6.4：解析侧判为不确定的字段（真实校验下 _precheck 拦）及其候选值。
+    uncertain: tuple[str, ...] = ()
+    candidates: dict = field(default_factory=dict)
 
 
 class _Field:
@@ -94,22 +97,42 @@ class FakePipeline:
         self.calls = 0
         # True：policies 用真实 pipeline._Policy + 真实校验器（validate_batch，tag_dates={} 与真实装配一致）。
         self.real_validate = False
+        # 0.6.4（G684）：替身模型报结构问题（需人工核对全文）时的问题码。
+        self.structure_codes: tuple[str, ...] = ()
 
     def make(self, on_review, today):
         def run(application):
             self.calls += 1
             [specs] = [v for k, v in self.specs.items() if k.strip() == application.text.strip()]
-            drafts = [_Draft(i, spec, application.text) for i, spec in enumerate(specs)]
+            drafts = _Drafts(_Draft(i, spec, application.text) for i, spec in enumerate(specs))
+            drafts.structure_issues = tuple(SimpleNamespace(code=code, policy_ids=["p0"], span=None)
+                                            for code in self.structure_codes)
             policies = (_validated(drafts, today) if self.real_validate else tuple(_Policy(d) for d in drafts))
-            on_review(drafts, policies, False)
+            if self.structure_codes:
+                # 与真实 pipeline 同：需人工核对全文时不跑校验。
+                policies = tuple(_unvalidated(p) for p in policies)
+            on_review(drafts, policies, bool(self.structure_codes))
         return run
+
+
+class _Drafts(list):
+    structure_issues: tuple = ()
+
+
+def _unvalidated(policy):
+    from dataclasses import is_dataclass, replace
+    if is_dataclass(policy):
+        return replace(policy, validation=None)
+    return policy
 
 
 def _validated(drafts, today):
     """真实校验：与 service.build_engine 的 Pipeline(tag_dates={}, tag_end_checked_downstream=True) 同口径。"""
     from qianshu import pipeline as P
     from qianshu import validate as V
-    from qianshu.draft import DraftField, PackageRow, PolicyDraft
+    from dataclasses import replace
+
+    from qianshu.draft import Candidate, DraftField, PackageRow, PolicyDraft, Uncertainty
 
     policies = []
     for d in drafts:
@@ -124,6 +147,9 @@ def _validated(drafts, today):
             effective_multiplier=DraftField(value=1), user_tags=DraftField(value=[s.name]),
             packages=DraftField(value=[PackageRow(current_package="合成节目包")]),
             user_scope=DraftField(value="合成用户范围"), approval_url=DraftField(), approval_attachments=DraftField())
+        for name in s.uncertain:
+            options = [Candidate(value=v) for v in s.candidates.get(name, ())]
+            draft = replace(draft, **{name: DraftField(uncertainty=Uncertainty(reason="原文未写", candidates=options))})
         policies.append(P._Policy(draft, (), {}))
     # 0.6.3 F1：与真实装配同口径，R8 标签结束日期交给明道云侧（tag_end_checked_downstream=True）。
     results = V.validate_batch([(p.draft, P._facts(p.draft, {}, True)) for p in policies], today=today)
@@ -172,6 +198,8 @@ class FakeFlow:
         self.tariff_dates: list[str] = []
         self.shift_dates = None
         self.login_ok = True
+        self.history: dict = {}               # 0.6.4：同公司历史政策的字段取值
+        self.defaults: dict = {}              # 0.6.4：#225 清单默认值
         self._next = 0
 
     def __getattr__(self, name):
@@ -231,6 +259,12 @@ class FakeFlow:
             except F.Missing as error:
                 results.append(F.Skip(index, draft["policy_id"], name, str(error)))
                 continue
+            mutex = draft.get("maintain_mutual_exclusion_group")
+            mutex = mutex.get("value") if isinstance(mutex, dict) else mutex
+            if mutex not in (None, "是"):
+                # 与 create_order.order_fields 同口径（R7）：互斥组不是「是」即转人工。
+                results.append(F.Skip(index, draft["policy_id"], name, "互斥组须为是，交人工确认"))
+                continue
             if self._api(None).find(name):
                 results.append(F.Skip(index, draft["policy_id"], name, "平台已有同名记录，未建单"))
                 continue
@@ -249,6 +283,11 @@ class FakeFlow:
             seen = True
             results.append(F.Buildable(item))
         return results
+
+    def history_values(self, export, index, company, fields):
+        """0.6.4：同公司历史政策取值与 #225 清单默认值（合成）。"""
+        self.calls.append(("history", company, tuple(fields)))
+        return ({k: v for k, v in self.history.items() if k in fields}, dict(self.defaults))
 
     bind_approval = F.Flow.bind_approval
 
@@ -301,6 +340,7 @@ class E2E:
     mode: str = "live"
     targets: tuple = ()
     live_since: datetime | None = T0 - timedelta(days=1)
+    filler: object = None       # 0.6.4 FillPort 替身
 
     def __post_init__(self):
         self.mail = FakeMail()
@@ -327,7 +367,7 @@ class E2E:
                       mingdao=MingdaoAdapter(self.flow), archive=archive,
                       reporter=ReportAdapter(self.reporter, lambda rid: f"https://md.example.invalid/row/{rid}",
                                              self.settings.mode),
-                      now=self.clock)
+                      now=self.clock, filler=self.filler)
 
     def run(self, times=1):
         engine = self.engine()

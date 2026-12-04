@@ -287,7 +287,9 @@ def _resolve_fields(
                 results[name] = replace(result, value=value)
 
     results["user_tags"] = names.verify_tags(results["user_tags"], review.sources)
-    country_company.resolve_country_company(results, rules)
+    # F7（0.6.4）：签名档里的公司名不作明示主体或公司线索。
+    signature = country_company.signature_check({key: block.text for key, block in review.sources.blocks.items()})
+    country_company.resolve_country_company(results, rules, signature)
     dates.verify_dates(results)
     benefit_hints = benefits.apply_benefit_rules(results, benefit_catalog, reference_date,
                                                  policy.fields.model_fields_set)

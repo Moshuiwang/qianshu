@@ -15,15 +15,17 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from datetime import date, datetime, timezone
 from typing import Any
 
+from ..draft import DraftField, PackageRow
 from ..feishu import report as R
 from .flow import WHOLE
 from .parsing import PipelineParser
@@ -64,13 +66,19 @@ class DraftRef:
 
 def build_export(text: str, drafts: Sequence[Any], full_review: bool) -> dict[str, Any]:
     """与 050 快照同一结构（mail/trial_cards）：单一正文来源块 + 草稿 to_dict + 复核标志 + 结构问题。"""
+    # 0.6.4（G684）：060 主路不因模型报的结构问题整封拦下（Flow 的 order_material 照旧要求两项为空，规则本身不放宽），
+    # 交给 Flow 的 export 两项置空，原值另存 `structure_review` 供核对；提示由主路写进每条「自动调整」。
     return {
         "sources": [{"id": "body", "source_id": "body", "start": 0, "text": text}],
         "drafts": [draft.to_dict() for draft in drafts],
-        "requires_full_review": bool(full_review),
-        "structure_issues": [{"code": i.code, "policy_ids": i.policy_ids,
-                              "span": i.span.model_dump(mode="json") if i.span else None}
-                             for i in getattr(drafts, "structure_issues", ())],
+        "requires_full_review": False,
+        "structure_issues": [],
+        "structure_review": {
+            "requires_full_review": bool(full_review),
+            "issues": [{"code": i.code, "policy_ids": i.policy_ids,
+                        "span": i.span.model_dump(mode="json") if i.span else None}
+                       for i in getattr(drafts, "structure_issues", ())],
+        },
     }
 
 
@@ -103,6 +111,63 @@ class ExportParser:
         refs = tuple(DraftRef(export, index, policy, draft)
                      for index, (policy, draft) in enumerate(zip(parsed.drafts, drafts_list, strict=True)))
         return replace(parsed, drafts=refs)
+
+
+    # ---- 0.6.4 模型补全 ----
+    def snapshot(self, parsed: Parsed, index: int) -> dict[str, Any]:
+        """本条现有字段值与待确认字段的候选（JSON 可序列化），交模型补全作输入。"""
+        ref = parsed.drafts[index]
+        draft = ref.policy.draft
+        values, candidates = {}, {}
+        for item in fields(draft):
+            field = getattr(draft, item.name)
+            if not isinstance(field, DraftField):
+                continue
+            if field.value is not None:
+                values[item.name] = _jsonable(field.value)
+            if field.uncertainty is not None and field.uncertainty.candidates:
+                candidates[item.name] = [_jsonable(c.value) for c in field.uncertainty.candidates]
+        return {"values": values, "candidates": candidates}
+
+    def refill(self, parsed: Parsed, fills: Mapping[int, Mapping[str, tuple[Any, str]]], today: date) -> Parsed:
+        """把补全值写回草稿（来源记为「模型补全」，无原文引文），对补过的条目重跑 pipeline 校验。
+        明道云侧凭新 export 重新 plan，必填、格式与全部门禁照查。"""
+        from .. import validate
+        from .fill import model_fill_row
+
+        refs = list(parsed.drafts)
+        export = copy.deepcopy(refs[0].export)
+        out = []
+        for ref in refs:
+            values = fills.get(ref.index) or {}
+            policy = ref.policy
+            if values:
+                draft = policy.draft
+                row = export["drafts"][ref.index]
+                for name, (value, basis) in values.items():
+                    draft = replace(draft, **{name: DraftField(value=_draft_value(name, value))})
+                    model_fill_row(row, name, value, basis)
+                facts = validate.ValidationFacts(tag_end_checked_downstream=True)
+                (checked, result), = validate.validate_batch([(draft, facts)], today=today)
+                policy = replace(policy, draft=checked, validation=result)
+            out.append((ref, policy))
+        refs2 = tuple(DraftRef(export, ref.index, policy, ref.parsed) for ref, policy in out)
+        return replace(parsed, drafts=refs2)
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_jsonable(v) for v in value]
+    if is_dataclass(value):
+        return asdict(value)
+    return value
+
+
+def _draft_value(name: str, value: Any) -> Any:
+    if name == "packages" and isinstance(value, list):
+        return [PackageRow(current_package=row["current_package"], gift_package=row.get("gift_package"))
+                if isinstance(row, dict) else row for row in value]
+    return value
 
 
 # ---------------------------------------------------------------- 明道云
@@ -238,8 +303,7 @@ class MingdaoAdapter:
             basis = min(date.fromisoformat(start) for start, _ in originals)
         else:
             basis = today
-        with (self._clock(basis), self._shift_hook(mode, originals, today), self._drill_dedupe(mode),
-              self._explore_unverified(mode)):
+        with self._clock(basis), self._shift_hook(mode, originals, today), self._drill_dedupe(mode):
             results = list(self.flow.plan(export, MODE_NAMES[mode], country))
         if len(results) != len(refs):
             return Plan(tuple(self._blocked(i, r, "建单判定条数与草稿不一致，未建单", layers=_Layers(
@@ -253,9 +317,9 @@ class MingdaoAdapter:
                 flow_reason = _recheck_r8(result.item)
                 test_ok = flow_reason is None
             else:
+                # 0.6.4：已验证组合清单取消，测试档口径与正式档口径一致（buildable_test 与 buildable 同值）。
                 flow_reason = getattr(result, "reason", None) or "建单判定结果无法识别"
-                explored = getattr(result, "test_item", None)
-                test_ok = explored is not None and _recheck_r8(explored) is None
+                test_ok = False
             layers = _Layers(parse_reason, parse_codes, MINGDAO_BLOCKED if flow_reason else MINGDAO_BUILDABLE,
                              flow_reason, buildable_test=parse_reason is None and test_ok)
             if isinstance(result, F.Buildable) and flow_reason is None and parse_reason is None:
@@ -343,19 +407,6 @@ class MingdaoAdapter:
             self.flow.shift_dates = original
 
     @contextmanager
-    def _explore_unverified(self, mode: Mode):
-        """演练档（0.6.3 F3）：组合未验证的条目仍判不建，但 Flow 继续照查其余门禁，带回测试档口径的判定。"""
-        if mode is not Mode.DRYRUN:
-            yield
-            return
-        original = getattr(self.flow, "explore_unverified", False)
-        self.flow.explore_unverified = True
-        try:
-            yield
-        finally:
-            self.flow.explore_unverified = original
-
-    @contextmanager
     def _drill_dedupe(self, mode: Mode):
         """演练档：平台同名命中不算拦截，是人工配置的对照目标（G602）。查重仍照常发只读查询，命中记下供对照，
         对 Flow 返回空以拿到拟写入值。"""
@@ -382,6 +433,15 @@ class MingdaoAdapter:
             yield
         finally:
             del self.flow._api
+
+    # ---- 0.6.4 模型补全的输入：同公司历史政策与 #225 清单 ----
+    def history(self, item: PlanItem, country: str | None, fields: Sequence[str]):
+        """只读：返回 (同公司同类型最近一条已配置完成政策的对应字段值, #225 清单本公司本组合条目)。拿不到给空。"""
+        ref = getattr(item.payload, "ref", None)
+        lookup = getattr(self.flow, "history_values", None)
+        if ref is None or lookup is None or not country:
+            return {}, {}
+        return lookup(ref.export, ref.index, country, tuple(fields))
 
     # ---- 写入 ----
     def create(self, item: PlanItem, approval_url: str | None):
@@ -693,12 +753,14 @@ class ReportAdapter:
                 if event.test:
                     return R.TestOrder(name=event.name, created=True, url=url, deleted=None,
                                        record_id=event.record_id, **notes)
-                # 审核 #7：群消息不带审批原文（可能含称呼、人名），只写固定文案「已判同意」。
+                # 0.6.4：固定文案「已判同意」后附新写部分（遮盖邮箱地址，再过出口比对），由人工在提交前核对。
                 return R.Created(items=(R.CreatedItem(event.name, url, event.record_id),),
-                                 archive_url=self._archives.get(event.application_id, ""), approved=True, **notes)
+                                 archive_url=self._archives.get(event.application_id, ""), approved=True,
+                                 reply=_authored(event.authored), **notes)
             case NotBuilt():
                 return R.Unbuilt(items=tuple(R.UnbuiltItem(name, reason) for name, reason in event.reasons),
-                                 approved=event.authored is not None, notify=self._notify(event))
+                                 approved=event.authored is not None, reply=_authored(event.authored),
+                                 notify=self._notify(event))
             case ResultUnknown():
                 lookup = event.lookup or "unknown"
                 if lookup.startswith("found:"):
@@ -742,13 +804,22 @@ class ReportAdapter:
             return True
         return any(name == WHOLE or "存档" in reason for name, reason in event.reasons)
 
-    def report(self, event: Any) -> None:
+    def report(self, event: Any) -> bool:
+        """返回群消息是否已发出（不发群的事件视为已处理，返回 True）。"""
         group = self.convert(event)
         if group is None:
-            return
+            return True
         result = self.reporter.report(group)
         if result != "sent":
             _LOG.warning("approval_group_report result=%s kind=%s", result, type(group).__name__)
+        return result == "sent"
+
+
+def _authored(text: str | None) -> str:
+    """0.6.4：判为同意的汇报在「邮件审批：已判同意」后附新写部分，先遮盖邮箱地址；Reporter 另做遮盖与出口比对。"""
+    from .redact import redact
+
+    return redact(text).strip() if text else ""
 
 
 def record_url_factory(config: Mapping[str, str]) -> Callable[[str], str]:
