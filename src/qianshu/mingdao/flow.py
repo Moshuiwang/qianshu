@@ -176,7 +176,7 @@ class Flow:
 
     def __init__(self, config, *, official_token, official_app_id, login_token, options_data,
                  transport=None, connect=http.client.HTTPSConnection, clock=time.time, template_rule=None,
-                 tag_lookup=None, web=None, checklist=None, shadow_tags=None):
+                 tag_lookup=None, web=None, checklist=None, shadow_tags=None, cache=None):
         self.config = config
         self.flow = config["flow"]
         self.official = (official_token, official_app_id)
@@ -194,6 +194,8 @@ class Flow:
         self.tag_lookup = tag_lookup or default_tags
         # 网页只读客户端（web_read.WebReader，只放行公司、标签、资费三张表的两个读接口）；None 时整批不建（「网页只读客户端不可用」）。
         self.web = web
+        # 0.6.5（G680）：公司、资费、标签三张表的本地缓存（table_cache.TableCache）；None 时每次现查网页（原行为）。
+        self.cache = cache
         # #225 清单（结构见 `checklist_items`）；None 时按现查与历史复用规则执行。
         self.checklist = checklist
         # 0.6.4（G686）：#225 影子标签规律（schema qianshu-shadow-tags/N，按公司行 ID 给 pick=base|image）；None 时跳过。
@@ -300,7 +302,7 @@ class Flow:
         names = [name_key(_raw_name(d, mode)) for d in rows]
         results = []
         with self._client() as client:
-            lookup = Lookup(self._api(client), self.config, self.web)
+            lookup = Lookup(self._api(client), self.config, self.web, self.cache)
             lookup.shadow = self.shadow_tags
             for index, draft in enumerate(rows):
                 policy_id, name = _policy_id(draft), _raw_name(draft, mode)
@@ -342,7 +344,7 @@ class Flow:
             return {}, {}
         controls, flow = self.draft_controls, self.flow
         with self._client() as client:
-            lookup = Lookup(self._api(client), self.config, self.web)
+            lookup = Lookup(self._api(client), self.config, self.web, self.cache)
             context = lookup.company(company, flow.get("company_names", {}).get(company, company), values["company"],
                                      controls["company"], flow["history"])
             defaults = checklist_items(self.checklist, context.company_id, values["policy_type"],
@@ -812,6 +814,7 @@ def web_tags(lookup, context, names, end_date):
 
 
 IMAGE_SUFFIX = "_image"
+CACHE_TABLE_NAMES = {"company": "公司表", "tariff": "资费表", "tag": "标签表"}
 # R8 由明道云侧现查判定（0.6.3 F1、G669）：原因码带「R8」，演练产出与台账可直接看出。
 R8_TAG_END_UNKNOWN = "R8 标签结束日期查不到"
 R8_TAG_END_EARLIER = "R8 标签结束日期早于政策结束"
@@ -951,8 +954,8 @@ def _text(cell):
 class Lookup:
     """一次 plan 内的只读现查，按公司与记录缓存。"""
 
-    def __init__(self, api, config, web=None):
-        self.api, self.config, self.web = api, config, web
+    def __init__(self, api, config, web=None, cache=None):
+        self.api, self.config, self.web, self.cache = api, config, web, cache
         self._web_rows = {}
         self._history = {}
         self._schema = None
@@ -1051,8 +1054,40 @@ class Lookup:
     def web_rows(self, table, keyword, equals=None):
         key = (table, keyword, equals)
         if key not in self._web_rows:
-            self._web_rows[key] = self.web.rows(table, keyword, equals=equals)
-        return self._web_rows[key]
+            self._web_rows[key] = self._cached_rows(table, keyword, equals)
+        rows, note = self._web_rows[key]
+        if note:
+            _note(self, note)   # 同一次 plan 内后续条目复用时也注明来源
+        return rows
+
+    def _cached_rows(self, table, keyword, equals):
+        """0.6.5（G680）：先查本地缓存，命中且未过期直接用；未命中或过期查网页一次并回写（空结果从不当命中）。
+        网页查询抛异常时有缓存（含过期）即用缓存并注明，没有缓存照旧抛出。返回 (rows, 自动调整注记或 None)。"""
+        cache = self.cache
+        if cache is None:
+            return self.web.rows(table, keyword, equals=equals), None
+        try:
+            entry = cache.get(table, keyword, equals)
+        except Exception:
+            entry = None
+        if entry is not None and entry[2]:
+            _LOG.info("mingdao_cache table=%s result=hit", table)
+            # 审核 P0：三张表命中缓存都写进自动调整，便于人工核对（资费、公司中途换行时看得出按缓存判定）。
+            return entry[0], f"{CACHE_TABLE_NAMES[table]}按本地缓存（{entry[1]:%Y-%m-%d} 抓取）"
+        try:
+            rows = self.web.rows(table, keyword, equals=equals)
+        except Exception:
+            if entry is None:
+                _LOG.info("mingdao_cache table=%s result=miss", table)
+                raise
+            _LOG.warning("mingdao_cache table=%s result=stale_fallback", table)
+            return entry[0], f"{CACHE_TABLE_NAMES[table]}按本地缓存（{entry[1]:%Y-%m-%d} 抓取，网页现查失败）"
+        _LOG.info("mingdao_cache table=%s result=miss", table)
+        try:
+            cache.put(table, keyword, equals, rows)
+        except Exception as error:
+            _LOG.warning("mingdao_cache_write_failed table=%s error=%s", table, type(error).__name__)
+        return rows, None
 
     def equals(self, table, column, value):
         """按列精确等于筛选条件：（控件 ID, 值, dataType）。dataType 取 `flow.web.<表>.data_types.<列>`，默认 2（文本）。"""

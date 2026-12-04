@@ -45,6 +45,10 @@
 五列取本条已解析字段（活动周期取起止日期、标签名称取用户标签、政策内容取政策名、使用场景取用户范围，每个标签的用户数及取不到的列填「见原文」），该条在存档里标注「本条列值由解析结果填写，请以原文为准」；降级值照旧过地址遮盖与出口比对。只有本批无条目引用或国家不明时存档失败、本批不建。
 存档失败或结果未知时 Flow 写一行 `approval_archive outcome=failed|unknown stage_reason=<短码>`（短码为 `stage:reason` 或适配层的 `material_refs` / `material_country` / `material_columns`，不是固定短码记 `unspecified`；不写原文与链接），群消息「存档失败，本批不建」后附同一短码。
 
+0.6.5（G680）：`build_engine` 给 Flow 接上公司、资费、标签三张表的本地缓存（`mingdao/table_cache.py`，目录与有效期取明道云私有配置
+`flow.web.cache_dir`、`flow.web.cache_ttl_hours.<表>`，缺省运行目录下 `.private/mingdao-cache`，须在运行目录 `.private/` 之内、否则不启用缓存并记 `mingdao_cache_disabled reason=path`；资费 1 天、公司 7 天、标签 1 天）；
+先查缓存、未命中或过期再查网页并回写，网页失败时用过期缓存并写自动调整，口径见 `mingdao/CREATE_ORDER.md`「本地缓存」。
+
 明道云会话（`service.MingdaoSession`）：网页只读与建单共用，每次取用现读 `mingdao-state.json`；网页只读遇 401 调现有登录脚本
 （`scripts/check_mingdao_login.py`）重登一次，重登失败或重登后仍 401 即停；0.6.4 起每轮查登录时复位重登标志，每轮至多重登一次，
 前一轮失败不妨碍下一轮再试。重登失败写一行 `mingdao_relogin ok=0 reason=<missing_dependency|returncode|timeout|state_path_mismatch|error>`；
