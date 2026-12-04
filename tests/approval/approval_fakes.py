@@ -43,7 +43,9 @@ class FakeMail:
         self.folders = {"sent": Folder(), "inbox": Folder()}
         self.fail = False
         self.header_calls = 0
+        self.uid_calls = 0
         self.body_calls = 0
+        self.commands = 0  # 合成 IMAP 命令数（每轮由 open() 清零）
         self.attachments_by_mid: dict[str, list] = {}
         self.broken: dict[str, Exception] = {}
 
@@ -69,16 +71,24 @@ class FakeMail:
     def status(self, folder):
         if self.fail:
             raise MailUnavailable("合成读失败")
+        self.commands += 1
         box = self.folders[folder]
         return box.uidvalidity, box.uidnext
 
+    def uids(self, folder, first):
+        self.uid_calls += 1
+        self.commands += 1
+        return [uid for uid in sorted(self.folders[folder].messages) if uid >= first]
+
     def headers(self, folder, first, last):
         self.header_calls += 1
+        self.commands += 1
         box = self.folders[folder]
         return [(uid, box.messages[uid][0]) for uid in sorted(box.messages) if first <= uid <= last]
 
     def body_parts(self, folder, uidvalidity, uid):
         self.body_calls += 1
+        self.commands += 1
         box = self.folders[folder]
         if box.uidvalidity != uidvalidity:
             raise MailUnavailable("编号有效期变化")
@@ -95,6 +105,7 @@ class FakeMail:
     def open(self):
         if self.fail:
             raise MailUnavailable("合成连接失败")
+        self.commands = 0
         yield self
 
 

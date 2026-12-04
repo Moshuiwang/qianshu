@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
@@ -91,26 +92,55 @@ class Engine:
         self.owner = settings.owner_address.casefold()
         self._login_down = False      # 同一次登录失效只报一次（审核 #5b）
         self._login_checked: bool | None = None
+        self._round: Counter = Counter()
 
     # ---------- 一轮 ----------
     def run_once(self) -> None:
         if self.mode is Mode.OFF:
             return
-        self._login_checked = None
-        if self.mode is not Mode.DRYRUN:
-            self.recover()
+        started = time.monotonic()
+        self._round = Counter()
+        added: dict[str, int] = {}
+        opened: list[Any] = []
+        ok = False
         try:
-            with self.open_mail() as reader:
-                validity = sync_index(reader, self.ledger, self.report)
-                if self.mode is Mode.DRYRUN:
-                    drill.run(self, reader, validity)
-                else:
-                    self._approvals(reader, validity)
-        except MailError:
-            _LOG.warning("approval_read_failed count=1")
-            self._read_failed()
-            return
-        self._read_ok()
+            self._login_checked = None
+            if self.mode is not Mode.DRYRUN:
+                self.recover()
+            try:
+                with self.open_mail() as reader:
+                    opened.append(reader)
+                    validity = sync_index(reader, self.ledger, self.report, added=added)
+                    if self.mode is Mode.DRYRUN:
+                        drill.run(self, reader, validity)
+                    else:
+                        self._approvals(reader, validity)
+            except MailError:
+                _LOG.warning("approval_read_failed count=1")
+                self._read_failed()
+                return
+            ok = True
+            self._read_ok()
+        finally:
+            self._log_round(started, added, opened, ok)
+
+    def tally(self, key: str, count: int = 1) -> None:
+        """本轮计数（每轮一行 info 日志用，只计数不记内容）。"""
+        self._round[key] += count
+
+    def _log_round(self, started: float, added: Mapping[str, int], opened: list[Any], ok: bool) -> None:
+        """每轮一行 info（0.6.1，G640 / G655）：只写档位与计数，不写邮件内容、地址或编号。"""
+        try:
+            commands = getattr(opened[0], "commands", None) if opened else 0
+            _LOG.info(
+                "approval_round mode=%s sent_total=%d sent_new=%d inbox_total=%d inbox_new=%d approved=%d "
+                "replayed=%d replay_limit=%d not_built=%d imap_commands=%s elapsed_s=%.1f read_ok=%d",
+                self.mode.value, self.ledger.header_count("sent"), added.get("sent", 0),
+                self.ledger.header_count("inbox"), added.get("inbox", 0), self._round["approved"],
+                self.ledger.replay_parsed(), self.settings.replay_limit, self._round["not_built"],
+                "unknown" if commands is None else int(commands), time.monotonic() - started, int(ok))
+        except Exception:
+            _LOG.warning("approval_round_log_failed count=1")
 
     def login_ready(self) -> bool:
         """明道云登录是否可用（审核 #5b）：每轮至多查一次；失效且重登一次未成功时报一次「明道云登录失效」。
@@ -129,6 +159,8 @@ class Engine:
         return ok
 
     def report(self, event: Any) -> None:
+        if isinstance(event, NotBuilt):
+            self.tally("not_built", len(event.reasons))
         try:
             self.reporter.report(event)
         except Exception:
@@ -224,6 +256,8 @@ class Engine:
             self.ledger.mark_reply(scope, reply, "not_owner", self.now())
             return
         verdict = judge_reply(reader.body_parts("sent", validity["sent"], row.uid))
+        if verdict.approved:
+            self.tally("approved")
         if not verdict.approved:
             if explicit or verdict.mentions_agree:
                 # 只带固定原因，不带回复正文（审核 #9）。

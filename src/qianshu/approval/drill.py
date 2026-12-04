@@ -83,6 +83,7 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
             # S-1-4 第 9 项：未判同意再细分「切不准」与「提到同意但白名单未命中」，汇总里另列计数。
             outcome, app_id = _not_approved_outcome(verdict), None
         else:
+            engine.tally("approved")
             authored = verdict.authored_parts
             app_row = ledger.find("inbox", row.in_reply_to) if row.in_reply_to else None
             if app_row is None or not app_row.message_id:
@@ -115,13 +116,16 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
         except MailError:
             ledger.claim_replay(app_id, reply["reply_id"], engine.now())
             ledger.finish_replay(app_id, "unreadable", None, "邮件读不出，交人工", [])
+            engine.tally("not_built")
             continue
         ledger.claim_replay(app_id, reply["reply_id"], engine.now())
         if attachments:
             ledger.finish_replay(app_id, "attachments", None, "申请含附件 / 图片未解析，交人工", [])
+            engine.tally("not_built")
             continue
         if contains_original(tuple(json.loads(reply["authored_json"] or "[]")), raw):
             ledger.finish_replay(app_id, "no_separation", None, "新写部分与原文之间没有分隔", [])
+            engine.tally("not_built")
             continue
         _replay_one(engine, app_id, reply, redact(raw))
     remaining = sum(1 for app_id in pending if ledger.replay_app(app_id) is None)
@@ -191,6 +195,8 @@ def _replay_one(engine: Engine, app_id: str, reply: Mapping[str, Any], text: str
                                  int(bool(entry["name_check"] and entry["name_check"]["match"])),
                                  entry["same_tag"]["verdict"] if entry["same_tag"] else ""))
     status = "done" if record["status"] == "parsed" else record["status"]
+    # 本轮不建数：整封未能出条目计 1，出了条目的按判不建的条目数计。
+    engine.tally("not_built", 1 if status != "done" else sum(1 for item in record["items"] if not item["buildable"]))
     engine.ledger.finish_replay(app_id, status, record["country"], record["failure"], rows)
     directory = engine.settings.drill_dir
     if directory is not None:

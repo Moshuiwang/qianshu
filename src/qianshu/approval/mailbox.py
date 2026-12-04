@@ -1,6 +1,7 @@
 """收信邮箱只读访问与本地头部索引（#221 §6.2 第 1 项）。
 
 - 「已发送」「收件箱」各按 UID 增量只取头部，本地建 Message-ID → (文件夹, UIDVALIDITY, UID) 索引；
+  先用 `UID FETCH n:* (UID)` 列出现有 UID，再按封数分批取头部（0.6.1，G640）；
   不用服务器 SEARCH（#66 实测本服务器搜索恒为空）。
 - UIDVALIDITY 变化：清空该文件夹索引，只读重建，发一次提示；不冻结、不停摆。
 """
@@ -37,6 +38,17 @@ class ImapMailReader:
     def status(self, folder: str) -> tuple[int, int]:
         uidvalidity, uidnext, _ = self._mailbox.examine_snapshot(self._folders[folder])
         return uidvalidity, uidnext
+
+    @property
+    def commands(self) -> int:
+        """本连接已发出的 IMAP 命令数（每轮新建连接，即本轮计数）。"""
+        return self._mailbox.imap_commands
+
+    def uids(self, folder: str, first: int) -> list[int]:
+        _, uidnext, exists = self._mailbox.examine_snapshot(self._folders[folder])
+        if exists == 0 or first >= uidnext:
+            return []
+        return list(self._mailbox.uid_list(first))
 
     def headers(self, folder: str, first: int, last: int) -> list[tuple[int, bytes]]:
         self._mailbox.examine_snapshot(self._folders[folder])
@@ -156,8 +168,13 @@ def header_row(folder: str, uid: int, raw: bytes) -> HeaderRow:
     return HeaderRow(folder, uid, message_id(parsed), in_reply_to(parsed), sender(parsed).casefold(), sent_at(parsed))
 
 
-def sync_index(reader: MailReader, ledger: Ledger, report: Callable, *, batch: int = INDEX_BATCH) -> dict[str, int]:
-    """把两个文件夹的头部索引补到最新，返回各文件夹当前 UIDVALIDITY。"""
+def sync_index(reader: MailReader, ledger: Ledger, report: Callable, *, batch: int = INDEX_BATCH,
+               added: dict[str, int] | None = None) -> dict[str, int]:
+    """把两个文件夹的头部索引补到最新，返回各文件夹当前 UIDVALIDITY；added 非空时写入各文件夹本轮新增封数。
+
+    0.6.1 热修（G640）：先一次只读列出水位以上的现有 UID，再按封数每 batch 封读一次头部，
+    水位推进到本批最大 UID + 1。邮箱 UID 稀疏且量级到 10 位时，不再按 UID 区间空扫。
+    """
     validity = {}
     for folder in ("sent", "inbox"):
         uidvalidity, uidnext = reader.status(folder)
@@ -167,11 +184,18 @@ def sync_index(reader: MailReader, ledger: Ledger, report: Callable, *, batch: i
             if state is not None:
                 report(MailboxRebuilt(FOLDER_LABELS[folder]))
             state = (uidvalidity, 1)
+        elif state[1] > 1 and ledger.header_count(folder) == 0:
+            # 台账自愈：0.6.0 按 UID 区间空扫时水位已推进、索引仍空；从头列 UID，不漏更早的真实邮件。
+            state = (uidvalidity, 1)
         first = state[1]
-        while first < uidnext:
-            last = min(uidnext - 1, first + batch - 1)
+        new = 0
+        if added is not None:
+            added[folder] = 0
+        uids = sorted({uid for uid in reader.uids(folder, first) if uid >= first}) if first < uidnext else []
+        for start in range(0, len(uids), batch):
+            chunk = uids[start:start + batch]
             rows = []
-            for uid, raw in reader.headers(folder, first, last):
+            for uid, raw in reader.headers(folder, chunk[0], chunk[-1]):
                 try:
                     rows.append(header_row(folder, uid, raw))
                 except MailUnavailable:
@@ -180,7 +204,9 @@ def sync_index(reader: MailReader, ledger: Ledger, report: Callable, *, batch: i
                     # 单封头部读不出：登记交人工、提示一次后跳过，水位照常推进（审核 #5）。
                     if ledger.notice_once(f"bad-header:{folder}:{uidvalidity}:{uid}", ledger_now()):
                         report(NotBuilt(f"{FOLDER_LABELS[folder]} UID {uid}", None, (("整封", BAD_HEADER),)))
-            ledger.store_headers(folder, uidvalidity, rows, last + 1)
-            first = last + 1
+            ledger.store_headers(folder, uidvalidity, rows, chunk[-1] + 1)
+            new += len(rows)
+            if added is not None:
+                added[folder] = new  # 逐批更新：本轮中途断开时日志仍反映已入索引的封数
         validity[folder] = uidvalidity
     return validity
