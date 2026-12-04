@@ -68,6 +68,21 @@
 `python -m qianshu.approval status|clear-stop|reset-test|reset-replay --state PATH [--note 依据]`；
 清除 / 重置都记录 UTC 时刻与说明。
 
+### delete-test（0.6.4.3，G696，一次性补删测试单）
+
+```
+python -m qianshu --approval <档位私有文件> --env-file <业务私有配置> --mingdao-config <明道云私有配置> delete-test [--id <send 行号>]
+```
+
+- 只处理台账 send 表中 `test=1`、`status=delete_failed`、名称以「【测试】」开头、失败原因是删除前置失败（删除请求从未发出，
+  如「状态历史无法证明未提交」或以「未删除」结尾的原因）的行；已发过删除请求的（原因含「官方删除被拒」「删除请求未确认」，
+  或状态为 deleting / delete_unknown）一律拒绝。
+- 一次只处理一条：给 `--id` 处理指定行，不给取第一条可处理行。走与主路相同的 `delete_test`（D15 三项回读，历史只作提示）；
+  先登记 `deleting` 再发删除、只发一次，结果写为 `delete_deleted` / `delete_failed` / `delete_unknown`。
+- 只连明道云官方接口，不连邮箱、飞书、网页会话与模型；不在群里发消息，删除后由守望者按 D15 在群里告知（不 @）。
+- 运行目录 `.private/run/approval-060.pgid` 或 `approval-060.pid` 登记的进程仍存活时拒绝执行，先停常驻主路。
+- 输出只有 send 行号、结果、短原因、名称与记录 ID 前 8 位；退出码 0 = 删除成功，1 = 失败或未知，2 = 拒绝或无可处理行。
+
 ## 演练产出 schema（`qianshu.drill.v1`，060 是唯一写入者）
 
 文件名 `<指纹>` = 申请 Message-ID 的 sha256 十六进制前 16 位。文件权限 0600。

@@ -7,7 +7,8 @@
 - `create(item)`：沿用网页会话建单请求，只发一次；返回 `Created` / `Failed` / `Unknown`。台账由调用方先登记。
 - `readback(record_id, item)`：官方接口逐字段回读全部已写字段，工作流回填字段按私有配置排除并计数；
   返回 `Match` / `Mismatch`。拿不准按不一致处理。
-- `delete_test(record_id, ledger_name)`：删前回读名称、记录 ID 与状态「新建」，官方删除只发一次，
+- `delete_test(record_id, ledger_name)`：删前回读名称、记录 ID 与状态「新建」（D15 三项；状态历史只作提示，
+  只有明确进过「新建」以外的状态才不删），发删除前再回读一次，官方删除只发一次，
   再回读到「记录不存在」才算 `Deleted`；被拒返回 `Failed`（不重试），不确定返回 `Unknown`。
 
 不依赖 X8a/X8b、`config_sha256` 正式授权登记、在途槽、人工移交与销清、断线判序和卡片截止（合同 §6.2）。
@@ -17,6 +18,7 @@
 
 import http.client
 import json
+import logging
 import time
 import unicodedata
 from dataclasses import dataclass, field, replace
@@ -30,6 +32,8 @@ from qianshu.mingdao import web_read as W
 from qianshu.mingdao.offer_fields import WEB_TYPES
 from qianshu.parse.benefits import OFFER_FIELD_LABELS
 
+_LOG = logging.getLogger(__name__)
+
 MODES = ("演练", "测试", "正式")
 TEST_PREFIX = O._PREFIX
 # 0.1.0 X5 录制（2026-11-18）的建单回执外形：`{state:1, data:{resultCode:1, data:{rowid,...}}}`。
@@ -42,7 +46,8 @@ NO_WEB = "网页只读客户端不可用"
 SAME_TAG = "平台已有同标签政策：需人工确认是否重复"
 CROSS_COUNTRY = "跨国或国家不明，整封不建"
 PACKAGES_UNCONFIRMED = "节目包读取未确认"
-HISTORY_UNPROVEN = "状态历史无法证明未提交"
+HISTORY_UNPROVEN = "状态历史无法证明未提交"   # 0.6.4.3 起只作提示，不再拦删除；保留常量供台账旧行识别
+HISTORY_OTHER = "状态历史显示进过其他状态"
 LOGIN_EXPIRED = "明道云网页登录失效，重新登录一次后仍失效，本批不建"
 _RELATION = 29
 _SUBTABLE = 34
@@ -605,6 +610,40 @@ class Flow:
         return (len(creations) == 1 and all(status(c["oldValue"], c["oldText"]) in (None, O._NEW) for _, c in changes)
                 and all(creations[0] < at for at in others))
 
+    def _history_hint(self, api, current):
+        """状态历史提示：返回 (是否正面证明一直是「新建」, 短码)。短码 other_status 表示明确进过别的状态，调用方据此不删；
+        其余短码（ok / empty / incomplete / invalid / unreadable / no_creation）都不拦。"""
+        official = self.config["official"]
+        status_map = official["status_map"]
+        try:
+            rows = api.history(current)
+        except O.OutletConflict:
+            raise
+        except O.Stop as error:
+            text = str(error)
+            if "待配置" in text or "后续状态" in text:
+                return False, "other_status"
+            if "不能证明完整" in text:
+                return False, "incomplete"
+            return False, "invalid" if "结构无效" in text else "unreadable"
+        except Exception:
+            return False, "unreadable"
+        if not rows:
+            return False, "empty"
+        try:
+            for row in rows:
+                for change in row["content"]["logData"]:
+                    if change["id"] != official["status_control"]:
+                        continue
+                    for value, label in ((change["oldValue"], change["oldText"]),
+                                         (change["newValue"], change["newText"])):
+                        status = status_map.get(value) if value else (label or None)
+                        if status is not None and status != O._NEW:
+                            return False, "other_status"
+            return (True, "ok") if self._always_new(rows) else (False, "no_creation")
+        except Exception:
+            return False, "invalid"
+
     def delete_test(self, record_id, ledger_name):
         """附录 A3：只删台账登记的测试单；删前三项核对，删除只发一次。"""
         if not (O.uuid_record(record_id) and O.receipt(ledger_name) and ledger_name.startswith(TEST_PREFIX)):
@@ -623,13 +662,12 @@ class Flow:
             failure = _delete_mismatch(current, record_id, ledger_name)
             if failure:
                 return Failed(failure)
-            # 状态历史须完整读取并正面证明从创建到现在一直是「新建」；读不到、不完整、无可识别状态记录或进过别的状态都不删。
-            try:
-                O.require(self._always_new(api.history(current)), HISTORY_UNPROVEN)
-            except O.OutletConflict:
-                raise
-            except Exception:
-                return Failed(HISTORY_UNPROVEN)
+            # 0.6.4.3（G696）：删除前置回到 D15 三项；状态历史只作提示（明道云日志有延迟，刚建的单常读不到创建记录）。
+            # 只有历史明确出现过「新建」以外的状态才不删。
+            proven, code = self._history_hint(api, current)
+            _LOG.warning("approval_delete_history proven=%d reason=%s", int(proven), code)
+            if code == "other_status":
+                return Failed(HISTORY_OTHER)
             # 发删除前再回读一次名称、ID 与状态。
             try:
                 raw = api.read(record_id)
