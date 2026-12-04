@@ -282,3 +282,38 @@ def test_report_authored_masks_address_and_passes_outlet_guard(e2e):
     # 新写部分夹带登记的敏感值时，经 Reporter 遮盖与出口比对，不会原样外发。
     adapter.report(NotBuilt("<r1@example.com>", "<a1@example.org>", (("XA_gold", "合成原因"),), "同意 " + COOKIE))
     assert all(COOKIE not in text for text in e2e.sent)
+
+
+# ---------------------------------------------------------------- G684：模型报结构问题不再整封拦下
+
+def test_g684_structure_issues_do_not_block_test_mode(e2e):
+    e2e.pipeline.structure_codes = ("main_overlap", "main_overlap", "unanchored")
+    e2e.mode, e2e.targets, e2e.live_since = "test", ("<r1@example.com>",), None
+    _live(e2e, Spec("XA_gold"))
+    assert e2e.flow.count("create") == 1 and not e2e.messages("需人工核对全文")
+    [built] = [m for m in e2e.sent if "测试单" in m and "尚未删除" in m]
+    assert not built.startswith("<at")      # 提示附在条目上，不额外 @
+    assert "解析提示：结构存疑（码 main_overlap×2、unanchored×1），请人工提交前核对" in built
+
+
+def test_g684_structure_issues_live_still_validated_and_hinted(e2e):
+    e2e.pipeline.structure_codes = ("unanchored",)
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    assert e2e.flow.count("create") == 1
+    [built] = e2e.messages("已建单")
+    assert "解析提示：结构存疑（码 unanchored×1）" in built
+
+
+def test_g684_no_policies_still_reports_none_parsed(e2e):
+    e2e.pipeline.structure_codes = ("unanchored",)
+    _live(e2e)  # 替身模型报结构问题，但一条政策都没解析出
+    assert e2e.flow.count("create") == 0 and e2e.messages("没有解析出政策")
+
+
+def test_g684_not_built_logged_with_code_and_recorded(e2e, caplog):
+    with caplog.at_level("WARNING"):
+        _live(e2e, Spec("XA_gold", uncertain=("gift_days",), **FUTURE))
+    assert "approval_not_built code=other:" in caplog.text
+    assert "gift_days" not in "".join(r.getMessage() for r in caplog.records if "approval_not_built" in r.getMessage())
+    [row] = e2e.ledger.not_built_log()
+    assert row["item"] == "XA_gold" and "gift_days" in row["reason"] and row["code"].startswith("other:")

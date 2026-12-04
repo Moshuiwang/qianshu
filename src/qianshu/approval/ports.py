@@ -35,6 +35,8 @@ class Parsed:
     failure: str | None = None
     # 与 drafts 一一对应的原始 (开始, 结束) 日期，取自未经 R1 改写的解析草稿（审核 P1-5）。
     original_dates: tuple[tuple[str | None, str | None], ...] = ()
+    # 0.6.4（G684）：整封解析提示（如「解析提示：结构存疑……」），主路写进每条的「自动调整」。
+    hints: tuple[str, ...] = ()
 
 
 class ParserPort(Protocol):

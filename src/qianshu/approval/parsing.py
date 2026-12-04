@@ -33,11 +33,42 @@ class PipelineParser:
         if not captured:
             return Parsed((), failure="解析不完整")
         drafts, policies, full_review = captured[0]
-        if full_review:
-            return Parsed(tuple(policies), failure="需人工核对全文")
         if not policies:
             return Parsed((), failure="没有解析出政策")
-        return Parsed(tuple(policies), country=_country(drafts), original_dates=_original_dates(drafts, policies))
+        hints: tuple[str, ...] = ()
+        if full_review:
+            # 0.6.4（G684）：模型报结构问题不再整封拦下（结果不稳定）。照常进入可建判定，提示写进每条「自动调整」。
+            hints = (structure_hint(drafts),)
+            policies = _validated(policies, today)
+        return Parsed(tuple(policies), country=_country(drafts), original_dates=_original_dates(drafts, policies),
+                      hints=hints)
+
+
+def structure_hint(drafts: Any) -> str:
+    """只写结构问题码与计数，不写原文。"""
+    codes = [str(getattr(issue, "code", "")) for issue in getattr(drafts, "structure_issues", ()) or ()]
+    codes = [code for code in codes if code]
+    if not codes:
+        return "解析提示：结构存疑，请人工提交前核对"
+    shown = "、".join(f"{code}×{codes.count(code)}" for code in dict.fromkeys(codes))
+    return f"解析提示：结构存疑（码 {shown}），请人工提交前核对"
+
+
+def _validated(policies: Any, today: date) -> list[Any]:
+    """pipeline 在需人工核对全文时不跑校验；060 主路补跑一次（与装配同口径：R8 交明道云侧）。"""
+    from dataclasses import replace
+
+    from .. import validate
+
+    pending = [p for p in policies if getattr(p, "validation", None) is None and hasattr(p, "draft")]
+    if not pending:
+        return list(policies)
+    try:
+        facts = validate.ValidationFacts(tag_end_checked_downstream=True)
+        results = validate.validate_batch([(p.draft, facts) for p in policies], today=today)
+        return [replace(p, draft=d, validation=r) for p, (d, r) in zip(policies, results, strict=True)]
+    except Exception:
+        return list(policies)
 
 
 def _country(drafts: Any) -> str | None:

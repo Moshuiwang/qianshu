@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
@@ -48,6 +49,14 @@ PENDING_GUARDIAN = "pending_guardian"  # 测试单回读不一致：保留不删
 # 静默失败检测（0.6.2，G659）：本轮新入索引至少这么多封、且解析不出发件人的超过一半，本轮不算读成功。
 SENDER_CHECK_MIN = 10
 SENDER_PARSE_NOTICE = "sender-parse-failing"
+
+
+def with_hints(plan: Plan | None, parsed: Parsed) -> Plan | None:
+    """0.6.4（G684）：整封解析提示（如结构存疑）写进每条的「自动调整」，群汇报随条目附上，不额外 @。"""
+    if plan is None or not parsed.hints:
+        return plan
+    return replace(plan, items=tuple(replace(item, adjustments=tuple(dict.fromkeys((*item.adjustments, *parsed.hints))))
+                                     for item in plan.items))
 
 
 def utcnow() -> datetime:
@@ -201,12 +210,25 @@ class Engine:
         """返回是否已交出（汇报端口返回 False 或抛异常即 False；返回 None 的端口视为已交出）。"""
         if isinstance(event, NotBuilt):
             self.tally("not_built", len(event.reasons))
+            self._log_not_built(event)
         try:
             result = self.reporter.report(event)
         except Exception:
             _LOG.warning("approval_report_failed kind=%s", type(event).__name__)
             return False
         return result is not False
+
+    def _log_not_built(self, event: NotBuilt) -> None:
+        """0.6.4（G684）：每条不建原因写一行 warning（只写码：归类 + 原因指纹，不写原文），原因文字写台账。"""
+        rows = []
+        for (item, reason), category in zip(event.reasons, event.categories, strict=False):
+            code = f"{category}:{hashlib.sha256(reason.encode('utf-8')).hexdigest()[:8]}"
+            _LOG.warning("approval_not_built code=%s", code)
+            rows.append((item, code, reason))
+        try:
+            self.ledger.log_not_built(event.reply_id, event.application_id, rows, self.now())
+        except Exception:
+            _LOG.warning("approval_not_built_log_failed count=1")
 
     def _read_failed(self) -> None:
         now = self.now()
@@ -357,6 +379,7 @@ class Engine:
         else:
             plan = self.plan(parsed, today)
             parsed, plan = self.fill(text, parsed, plan, today)
+            plan = with_hints(plan, parsed)
             if plan is None:
                 self.report(NotBuilt(reply, app_id, ((WHOLE, "建单前置核对异常"),), authored))
             else:

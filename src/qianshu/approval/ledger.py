@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS replay_item (
     parse_reasons TEXT NOT NULL DEFAULT '[]', mingdao_status TEXT NOT NULL DEFAULT 'not_run',
     mingdao_reason TEXT, reason_side TEXT, buildable_test INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (application_id, item_key));
+CREATE TABLE IF NOT EXISTS not_built_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, reply_id TEXT, application_id TEXT,
+    item TEXT NOT NULL, code TEXT NOT NULL, reason TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS replay_reset (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, note TEXT NOT NULL);
 """
@@ -242,6 +245,17 @@ class Ledger:
     def count(self, folder: str, message_id: str) -> int:
         return self.db.execute("SELECT COUNT(*) FROM header_index WHERE folder=? AND message_id=?",
                                (folder, message_id)).fetchone()[0]
+
+    def log_not_built(self, reply_id: str | None, application_id: str | None,
+                      reasons: list[tuple[str, str, str]], now: datetime) -> None:
+        """0.6.4（G684）：每条不建原因留台账（条目名, 原因码, 原因文字）。新表幂等建立，旧台账无需迁移。"""
+        with self.tx() as db:
+            db.executemany("INSERT INTO not_built_log (at, reply_id, application_id, item, code, reason) "
+                           "VALUES (?, ?, ?, ?, ?, ?)",
+                           [(_iso(now), reply_id, application_id, item, code, reason) for item, code, reason in reasons])
+
+    def not_built_log(self) -> list[sqlite3.Row]:
+        return list(self.db.execute("SELECT * FROM not_built_log ORDER BY id"))
 
     def count_parse(self, now: datetime) -> None:
         """模型补全调用计入当日解析上限（0.6.4，G673）。"""

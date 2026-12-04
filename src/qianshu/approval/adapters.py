@@ -66,13 +66,19 @@ class DraftRef:
 
 def build_export(text: str, drafts: Sequence[Any], full_review: bool) -> dict[str, Any]:
     """与 050 快照同一结构（mail/trial_cards）：单一正文来源块 + 草稿 to_dict + 复核标志 + 结构问题。"""
+    # 0.6.4（G684）：060 主路不因模型报的结构问题整封拦下（Flow 的 order_material 照旧要求两项为空，规则本身不放宽），
+    # 交给 Flow 的 export 两项置空，原值另存 `structure_review` 供核对；提示由主路写进每条「自动调整」。
     return {
         "sources": [{"id": "body", "source_id": "body", "start": 0, "text": text}],
         "drafts": [draft.to_dict() for draft in drafts],
-        "requires_full_review": bool(full_review),
-        "structure_issues": [{"code": i.code, "policy_ids": i.policy_ids,
-                              "span": i.span.model_dump(mode="json") if i.span else None}
-                             for i in getattr(drafts, "structure_issues", ())],
+        "requires_full_review": False,
+        "structure_issues": [],
+        "structure_review": {
+            "requires_full_review": bool(full_review),
+            "issues": [{"code": i.code, "policy_ids": i.policy_ids,
+                        "span": i.span.model_dump(mode="json") if i.span else None}
+                       for i in getattr(drafts, "structure_issues", ())],
+        },
     }
 
 

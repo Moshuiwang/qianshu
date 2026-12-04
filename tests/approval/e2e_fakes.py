@@ -97,15 +97,33 @@ class FakePipeline:
         self.calls = 0
         # True：policies 用真实 pipeline._Policy + 真实校验器（validate_batch，tag_dates={} 与真实装配一致）。
         self.real_validate = False
+        # 0.6.4（G684）：替身模型报结构问题（需人工核对全文）时的问题码。
+        self.structure_codes: tuple[str, ...] = ()
 
     def make(self, on_review, today):
         def run(application):
             self.calls += 1
             [specs] = [v for k, v in self.specs.items() if k.strip() == application.text.strip()]
-            drafts = [_Draft(i, spec, application.text) for i, spec in enumerate(specs)]
+            drafts = _Drafts(_Draft(i, spec, application.text) for i, spec in enumerate(specs))
+            drafts.structure_issues = tuple(SimpleNamespace(code=code, policy_ids=["p0"], span=None)
+                                            for code in self.structure_codes)
             policies = (_validated(drafts, today) if self.real_validate else tuple(_Policy(d) for d in drafts))
-            on_review(drafts, policies, False)
+            if self.structure_codes:
+                # 与真实 pipeline 同：需人工核对全文时不跑校验。
+                policies = tuple(_unvalidated(p) for p in policies)
+            on_review(drafts, policies, bool(self.structure_codes))
         return run
+
+
+class _Drafts(list):
+    structure_issues: tuple = ()
+
+
+def _unvalidated(policy):
+    from dataclasses import is_dataclass, replace
+    if is_dataclass(policy):
+        return replace(policy, validation=None)
+    return policy
 
 
 def _validated(drafts, today):
