@@ -8,10 +8,13 @@ from datetime import date
 
 from qianshu.validate import effective_start_date
 
+from .benefits import NAME_FROM_TAG_HINT
 from .evidence import Sources, accept, can_use_absence, issue, verified_value
 from .protocol import FieldResult, ValueSource
 
 _POLICY_TYPE_HINT = "政策类型按用户标签判定"
+_IMAGE_SUFFIX = "_image"
+_TITLE_LIKE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\s]")
 _TAG_CHAR = re.compile(r"[A-Za-z0-9_.-]")
 _PUBLIC_NAME_RULE = "6.2.policy_name.public"
 _TARGETED_NAME_RULE = "6.2.policy_name"
@@ -77,6 +80,7 @@ def derive_names(results: dict[str, FieldResult], codes: Mapping[str, str], toda
     tags = results["user_tags"]
     name = results["policy_name"]
     kind = results["policy_type"]
+    hints: list[str] = []
     if not verified_value(tags):
         results["policy_name"] = issue(name, "tag_input_pending")
         results["policy_type"] = issue(kind, "tag_input_pending")
@@ -98,13 +102,32 @@ def derive_names(results: dict[str, FieldResult], codes: Mapping[str, str], toda
         results["policy_name"] = _public_name(results, codes, today)
     elif len(tags.value) != 1:
         results["policy_name"] = issue(name, "unique_tag_required")
-    elif verified_value(name) and name.value != tags.value[0]:
+    elif verified_value(name) and not is_title_like(name.value) and name.value not in (
+            tags.value[0], tag_policy_name(tags.value[0])):
+        # 申请明确写了英文政策名但与标签不一致：仍判冲突待核。
         results["policy_name"] = issue(name, "policy_name_conflict")
-    elif verified_value(name) or can_use_absence(name):
-        results["policy_name"] = accept(name, tags.value[0], ValueSource.LOOKUP,
+    elif verified_value(name) and not is_title_like(name.value):
+        results["policy_name"] = accept(name, name.value, ValueSource.LOOKUP,
                                         rule=_TARGETED_NAME_RULE, inputs=("user_tags",),
                                         evidence=(*name.evidence, *tags.evidence))
-    return [_POLICY_TYPE_HINT] if not results["policy_type"].needs_confirmation else []
+    elif verified_value(name) or can_use_absence(name):
+        # 原文未写，或「名称」含中文、空白（邮件或批次标题）时按原文未写处理：取标签名并去掉 _image 后缀。
+        results["policy_name"] = accept(name, tag_policy_name(tags.value[0]), ValueSource.LOOKUP,
+                                        rule=_TARGETED_NAME_RULE, inputs=("user_tags",),
+                                        evidence=(*name.evidence, *tags.evidence))
+        if not results["policy_name"].needs_confirmation:
+            hints.append(NAME_FROM_TAG_HINT)
+    return [*([_POLICY_TYPE_HINT] if not results["policy_type"].needs_confirmation else []), *hints]
+
+
+def is_title_like(name: object) -> bool:
+    """原文「名称」含中文或空白时，是邮件或批次标题，不是政策名。"""
+    return isinstance(name, str) and bool(_TITLE_LIKE.search(name))
+
+
+def tag_policy_name(tag: str) -> str:
+    """标签名去掉 _image 后缀即政策名（明道云近 12 个月定向政策的主流取法）。"""
+    return tag.removesuffix(_IMAGE_SUFFIX) or tag
 
 
 def _public_name(results: dict[str, FieldResult], codes: Mapping[str, str], today: date | None) -> FieldResult:

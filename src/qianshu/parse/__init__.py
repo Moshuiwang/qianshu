@@ -1,7 +1,7 @@
 """把结构化的模型声明核对成待校验的政策草稿。"""
 
 import json
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, fields, replace
 from datetime import UTC, date, datetime
 from functools import cache
@@ -11,11 +11,12 @@ from pydantic import ValidationError
 
 from qianshu.draft import Candidate, DraftField, OfferPolicyDraft, SourceExcerpt, Uncertainty
 
-from . import benefits, country_company, dates, names, other_fields, packages
+from . import benefits, conditions, country_company, dates, names, other_fields, packages
 from .companies import DEFAULT_COMPANIES_FILE, CompanyRules, load_company_rules
 from .evidence import EvidenceReview, PolicyStructureIssue, Sources, can_use_absence, issue
 from .model import ModelError, ModelReplyError, ParseModel, configured_model, validate_reply_json
 from .model import load_model_config as load_config
+from .package_aliases import PackageAliases, load_package_aliases
 from .package_levels import PackageLevels, load_package_levels
 from .protocol import (
     ApplicationReply, Evidence, FieldResult, Finding, Policy, SourceBlock, Span, UnusedPassage,
@@ -41,12 +42,17 @@ _CONFIRM = {
     "package_name_missing_evidence": "节目包引文缺少应取自原文的包名，请核对节目包行。",
     "package_lookup_pending": "销售品级别表无法唯一核实当前包、主体或有效期，请核对所有行。",
     "package_copy_pending": "受赠基本包或其有效同步附属包未能唯一查实（R6）。",
+    "package_tier_wording": "节目包档位写法需申请人确认。",
     "gift_package_conflict": "赠送时长的受赠目标与当前包冲突。",
+    "gift_platform_mismatch": "受赠包与当前包不在同一平台，请核对节目包行。",
+    "package_tiers_unresolved": "节目包含档位写法，整项待核；已查实的行仅供查阅。",
+    "package_multi_platform": "本条原文出现两个及以上平台，节目包须人工逐行核对（并列平台展开已按收敛线关闭）。",
     "gift_package_required": "请补充活动期间的受赠基本包。",
     "policy_name_conflict": "原文政策名称与唯一的用户标签冲突。",
     "unique_tag_required": "需要一个确定的用户标签才能取优惠政策名称。",
     "company_lookup_unresolved": "公司对照表无法唯一确定公司。",
     "company_subject_conflict": "明示的公司主体与公司对照表不一致。",
+    "applicable_conditions": conditions.CONDITION_REASON,
 }
 _STRUCTURAL_ISSUES = {"invalid_evidence", "invalid_certain_evidence", "tag_evidence_mismatch",
                       "package_name_missing_evidence"}
@@ -132,6 +138,7 @@ def parse_application(
     additional_blocks: Iterable[SourceBlock] = (),
     benefit_catalog: benefits.BenefitCatalog | None = None,
     package_levels: PackageLevels | None = None,
+    package_aliases: PackageAliases | None = None,
     package_run_day: date | None = None,
     today: date | None = None,
     country_codes: Mapping[str, str] | None = None,
@@ -194,8 +201,17 @@ def parse_application(
         # 冻结录制没有提供销售品快照时，不能混入当前目录的私有表。
         return PackageLevels() if companies_text is not None else load_package_levels()
 
+    @cache
+    def aliases_snapshot() -> PackageAliases:
+        if package_aliases is not None:
+            return package_aliases
+        # 同上：冻结录制不混入当前目录的私有别名表。
+        return PackageAliases() if companies_text is not None else load_package_aliases()
+
+    batch_hits = conditions.shared_hits(parsed.policies, review)
     resolved = [_resolve_fields(policy, review, company_rules, options, country_codes, reference_date,
-                                benefit_catalog, levels_snapshot, package_run_day or reference_date)
+                                benefit_catalog, levels_snapshot, package_run_day or reference_date,
+                                aliases_snapshot, batch_hits)
                 for policy in parsed.policies]
     names.check_names([results for results, _, _ in resolved], known_policy_names)
     drafts = [_draft(policy, review, options, results, hints, candidates)
@@ -257,6 +273,7 @@ def _resolve_fields(
     policy: Policy, review: EvidenceReview, rules: CompanyRules, options: dict[str, dict[str, str]],
     codes: Mapping[str, str], reference_date: date | None, benefit_catalog: benefits.BenefitCatalog,
     levels_snapshot: Callable[[], PackageLevels], package_run_day: date | None,
+    aliases_snapshot: Callable[[], PackageAliases] = PackageAliases, batch_hits: Sequence[str] = (),
 ) -> tuple[dict[str, FieldResult], list[str], tuple[str, ...]]:
     results = {name: review.field(policy, name) for name in policy.fields.__class__.model_fields
                if name != "package_tiers" or name in policy.fields.model_fields_set}
@@ -272,16 +289,20 @@ def _resolve_fields(
     results["user_tags"] = names.verify_tags(results["user_tags"], review.sources)
     country_company.resolve_country_company(results, rules)
     dates.verify_dates(results)
-    benefit_hints = benefits.apply_benefit_rules(results, benefit_catalog, reference_date, policy.fields.model_fields_set)
+    benefit_hints = benefits.apply_benefit_rules(results, benefit_catalog, reference_date,
+                                                 policy.fields.model_fields_set)
     hints = [
         *names.derive_names(results, codes, reference_date),
         *benefit_hints,
         *other_fields.apply_defaults(results),
     ]
     tier_candidates = packages.resolve_packages(results, levels_snapshot=levels_snapshot,
-                                                rules=rules, today=package_run_day)
+                                                rules=rules, today=package_run_day,
+                                                aliases=aliases_snapshot(), hints=hints,
+                                                policy_text=conditions.policy_body(policy, review))
     if rules.table is None:
         hints.append(_COMPANY_TABLE_HINT)
+    hints.extend(conditions.check_conditions(results, policy, review, batch_hits))
 
     return results, hints, tier_candidates
 
@@ -347,10 +368,14 @@ def _project(results: dict[str, FieldResult], name: str, review: EvidenceReview,
         value = _normalized_value(name, statement.value, options)
         if value is not None:
             candidates.append(Candidate(value=value, evidence=evidence))
+    if "package_tiers_unresolved" in result.issues and result.has_value:
+        candidates.append(Candidate(value=result.value, evidence=evidence))
     if "policy_type_conflict" in result.issues:
         tag_evidence = [_excerpt(quote, review.sources) for quote in results["user_tags"].evidence]
         candidates.append(Candidate(value=result.value, evidence=tag_evidence))
     reason = next((_CONFIRM[code] for code in result.issues if code in _CONFIRM), None)
+    if "applicable_conditions" in result.issues and result.detail:
+        reason = result.detail
     if reason is None:
         if _STRUCTURAL_ISSUES.intersection(result.issues):
             reason = "缺证据：逐字引文核对未通过。"

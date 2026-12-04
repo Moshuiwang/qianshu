@@ -117,8 +117,9 @@ def capture_sonnet(monkeypatch, trial, text="合成材料", *, adapter=None):
 def test_first_and_correction_match_ccd7420(monkeypatch):
     base = capture_sonnet(monkeypatch, False)
     assert [hashlib.sha256(raw).hexdigest() for raw in base] == [
-        "88dbfcff74a247effd245d62771115fcf39c10026539f5c9cf2d76727fb80d0f",
-        "8eb262f5c3aedc5ee6cddd38e6b5baa2cd97ec5a9a537faa6b496caed60b6563",
+        # S-1-6（#221）有意改了解析提示词与工具 schema（新增 applicable_conditions），请求指纹随之更新。
+        "ca911b9942c9c86dce15326f12e7abcc8ed11e355d3ac28b6aecb065f8d34f58",
+        "244539228cc2014f006d41d16689033ef3c9f97349e8b8caa7ab6b2e1685655d",
     ]
     assert capture_sonnet(monkeypatch, True) == base
 
