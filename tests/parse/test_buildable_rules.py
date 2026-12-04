@@ -7,7 +7,7 @@ import logging
 import pytest
 
 from qianshu import parse
-from qianshu.parse.benefits import UPGRADE_GIFT_HINT, BenefitCatalog
+from qianshu.parse.benefits import BenefitCatalog
 from qianshu.parse.conditions import CONDITION_REASON
 from qianshu.parse.package_aliases import PINS_KEY, PackageAliases, load_package_aliases, pin_status, read_pins
 from qianshu.parse.package_levels import decode_package_levels
@@ -284,9 +284,9 @@ def test_upgrade_gift_days_unwritten_stays_pending():
     assert draft.gift_days.value is None and draft.gift_days.uncertainty
 
 
-@pytest.mark.parametrize(("kind", "gift", "ok"), [("升级权益", 30, True), ("升级权益", 7, False),
-                                                  ("赠送时长", 30, False)])
-def test_upgrade_covering_whole_recharge_period(kind, gift, ok):
+@pytest.mark.parametrize(("kind", "gift"), [("升级权益", 30), ("升级权益", 7), ("赠送时长", 30)])
+def test_upgrade_covering_whole_recharge_period_is_closed(kind, gift):
+    # Q3 按收敛线关闭（第四轮）：「升级覆盖整个充值期」一律待核，不取充值天数。
     body, reply = scenario(kind)
     if kind == "升级权益":
         # 原条款写明「送七天」时覆盖写法冲突（审核修复 6），换成未写赠送时长的合成条款。
@@ -301,10 +301,7 @@ def test_upgrade_covering_whole_recharge_period(kind, gift, ok):
     finding.update(reason_code="upgrade_covers_recharge", value={"quantity": gift, "unit": "天"},
                    evidence=[*finding["evidence"], quote(body, sentence)])
     draft = run(body, reply, offers=levels())
-    if ok:
-        assert draft.gift_days.value == 30 and UPGRADE_GIFT_HINT in draft.hints
-    else:
-        assert draft.gift_days.uncertainty is not None and UPGRADE_GIFT_HINT not in draft.hints
+    assert draft.gift_days.value is None and draft.gift_days.uncertainty is not None
 
 
 # ---------- Q5 适用条件 ----------
@@ -353,21 +350,17 @@ def test_levels_fixture_is_valid():
 # ---------- #225 规则 5、9：并列平台与档位写法 ----------
 
 @pytest.mark.parametrize("written", ["XA/XB Gold", "XB & XA gold", "XA、XB Gold", "XA 和 XB Gold"])
-def test_parallel_platforms_expand_and_each_must_resolve(written):
+def test_parallel_platforms_are_pending(written):
+    # 并列平台展开按收敛线关闭（第四轮）：多平台写法整项待核，申请所列行保留供人工查看。
     body, reply = package_case("赠送时长", [(written, None)], [f"{written} 包用户"])
     draft = run(body, reply, offers=levels("XA_Gold", "XB_Gold"))
-    assert sorted(r.current_package for r in draft.packages.value) == ["XA_Gold", "XB_Gold"]
-    assert ROWS_HINT.format(2) in draft.hints
-    assert any(hint.startswith(f"包名 {written} 按并列平台展开为") for hint in draft.hints)
-    missing = run(body, reply, offers=levels("XA_Gold", "XB_Silver"))
-    assert missing.packages.value is None and missing.packages.uncertainty
+    assert draft.packages.value is None and draft.packages.uncertainty
 
 
-def test_parallel_upgrade_pairs_per_platform():
+def test_parallel_upgrade_is_pending():
     body, reply = package_case("升级权益", [("XA/XB Gold", "XA/XB Silver")], ["XA/XB Gold 升 XA/XB Silver"])
     draft = run(body, reply, offers=levels("XA_Gold", "XB_Gold", "XA_Silver", "XB_Silver"))
-    assert [(r.current_package, r.gift_package) for r in draft.packages.value] == [
-        ("XA_Gold", "XA_Silver_copy"), ("XB_Gold", "XB_Silver_copy")]
+    assert draft.packages.value is None and draft.packages.uncertainty
 
 
 def test_unknown_parallel_prefix_is_not_expanded():

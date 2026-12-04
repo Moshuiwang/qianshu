@@ -1,6 +1,5 @@
 """优惠类型、时长格式与业务默认值。"""
 
-import re
 from dataclasses import dataclass, replace
 from datetime import date
 from fractions import Fraction
@@ -51,20 +50,10 @@ DEFAULT_HINTS = {
 NAME_FROM_TAG_HINT = "政策名取自标签"
 UPGRADE_COVERS_RECHARGE = "upgrade_covers_recharge"
 PENALTY_OMITTED_HINT = "罚停天数原文未写，按留空处理"
-UPGRADE_GIFT_HINT = "赠送天数按原文「升级覆盖整个充值期」取充值天数"
-# Q3 只认这几类明示写法；时长写法用于识别充值时长引文与明示赠送时长。
-_COVER_WORDING = re.compile(r"(?:整个|全部|整段)充值(?:期|周期)|覆盖充值(?:期|周期|时长)"
-                            r"|与充值(?:期|周期|时长|天数)(?:相同|一致)|充多[久长]升多[久长]")
-_DURATION = r"[0-9０-９一二两三四五六七八九十百半]+\s*(?:个)?\s*(?:天|日|周|星期|月|年)"
-_HAS_DURATION = re.compile(_DURATION)
-# 本条原文里的时长表达；日期（年月日连写、2099-01-10）不算。
-_ANY_DURATION = re.compile(r"(?<![年月0-9０-９\-/.])" + _DURATION + r"(?!\s*[0-9０-９一二三四五六七八九十])")
-_COVER_LIMITERS = ("不", "非", "仅", "只", "前", "部分")
-_GIFT_DURATION = re.compile(r"(?:送|赠|免费看|多看|加看|额外看)\s*" + _DURATION)
 ADJUSTMENT_HINTS = {
     _MONTH_HINT, _DOWNGRADE_HINT, *DEFAULT_HINTS.values(),
     "可看天数按 1 月 = 30 天换算", "罚停天数按 1 月 = 30 天换算",
-    NAME_FROM_TAG_HINT, UPGRADE_GIFT_HINT, PENALTY_OMITTED_HINT,
+    NAME_FROM_TAG_HINT, PENALTY_OMITTED_HINT,
 }
 CONFIRMATION_REASONS = {
     "downgrade_confirmation": _DOWNGRADE_HINT,
@@ -72,7 +61,7 @@ CONFIRMATION_REASONS = {
     "tariff_amount_pending": "须核对关联资费及资费倍数后才能确认充值金额。",
     "tariff_amount_mismatch": "正文金额与资费乘倍数向下取整的结果不一致。",
     "after_offer_package_lookup_unresolved": "到期目标包无法在受信表中唯一确认。",
-    "upgrade_gift_unconfirmed": "赠送天数按「升级覆盖整个充值期」取值，但与充值天数或优惠类型对不上，请人工核对。",
+    "upgrade_gift_unconfirmed": "升级权益的赠送天数原文没有明示，不按「升级覆盖整个充值期」取充值天数，请人工核对。",
 }
 
 
@@ -264,7 +253,6 @@ def _resolve_amount(results: dict[str, FieldResult], rate: TariffRate | None) ->
 
 def apply_benefit_rules(
     results: dict[str, FieldResult], catalog: BenefitCatalog, today: date | None, reported: set[str],
-    policy_text: str | None = None,
 ) -> list[str]:
     hints = []
     benefit = results["benefit_type"]
@@ -288,27 +276,9 @@ def apply_benefit_rules(
 
     gift = results["gift_days"]
     if verified_value(gift) and gift.statement.reason_code == UPGRADE_COVERS_RECHARGE:
-        # Q3（保守）：原文明确「升级覆盖整个充值期」时，模型按充值天数报赠送天数；程序核对一致才放行。
-        # 赠送天数须同时引到充值时长原文与明示覆盖原文；相关引文里另有明示赠送时长的，视为冲突待核。
-        recharge = results["recharge_days"]
-        recharge_texts = {quote.text for quote in recharge.evidence}
-        gift_texts = [quote.text for quote in gift.evidence]
-        related = [*gift_texts, *recharge_texts, *(quote.text for quote in results["benefit_type"].evidence)]
-        covers = [text for text in gift_texts if _COVER_WORDING.search(text)]
-        quoted = (any(text in recharge_texts and _HAS_DURATION.search(text) for text in gift_texts)
-                  and bool(covers) and not any(word in text for text in covers for word in _COVER_LIMITERS))
-        if quoted and policy_text is not None:
-            # 白名单（收敛轮 5）：充值时长引文各只含一个时长，本条原文除这些引文外不得再有任何天数或时长。
-            rest = policy_text
-            for text in recharge_texts:
-                rest = rest.replace(text, "\n")
-            quoted = (all(len(_ANY_DURATION.findall(text)) == 1 for text in recharge_texts)
-                      and not _ANY_DURATION.search(rest))
-        if (kind == "升级权益" and verified_value(recharge) and recharge.value == gift.value and quoted
-                and not any(_GIFT_DURATION.search(text) for text in related)):
-            hints.append(UPGRADE_GIFT_HINT)
-        else:
-            results["gift_days"] = issue(gift, "upgrade_gift_unconfirmed")
+        # Q3 按收敛线关闭（#221 S-1-6 第四轮）：「升级覆盖整个充值期」不再取充值天数，
+        # 升级权益赠送天数没有明示时一律待核。
+        results["gift_days"] = issue(gift, "upgrade_gift_unconfirmed")
 
     amount_mode = _checked_value(results, "amount_mode")
     after_offer = _checked_value(results, "after_offer")

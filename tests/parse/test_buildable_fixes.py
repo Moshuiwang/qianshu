@@ -28,10 +28,10 @@ def pending(draft):
 
 # ---------- 1. 按平台配对，受赠包与当前包同平台 ----------
 
-def test_parallel_pairs_by_platform_name_not_position():
+def test_parallel_pairs_are_pending_after_closure():
+    # 第四轮按收敛线关闭并列平台展开，不再按平台名配对放行。
     body, reply = package_case("升级权益", [("XA/XB Gold", "XB/XA Silver")], ["XA/XB Gold 升 XB/XA Silver"])
-    draft = run(body, reply, offers=levels("XA_Gold", "XB_Gold", "XA_Silver", "XB_Silver"))
-    assert sorted(pairs_of(draft)) == [("XA_Gold", "XA_Silver_copy"), ("XB_Gold", "XB_Silver_copy")]
+    assert pending(run(body, reply, offers=levels("XA_Gold", "XB_Gold", "XA_Silver", "XB_Silver")))
 
 
 def test_parallel_current_with_single_gift_is_pending():
@@ -106,8 +106,9 @@ UPGRADE_TERMS = "充一个月占位甲包，升级看占位乙包"
 
 
 @pytest.mark.parametrize("sentence", ["充多久升多久", "整个充值期都升级", "升级覆盖整个充值期"])
-def test_cover_wordings_from_prompt_are_accepted(sentence):
-    assert _cover(cover_text=sentence).gift_days.value == 30
+def test_cover_wordings_are_pending_after_closure(sentence):
+    # 第四轮按收敛线关闭 Q3。
+    assert _cover(cover_text=sentence).gift_days.uncertainty is not None
 
 
 def _cover(terms=UPGRADE_TERMS, *, recharge_quote=True, cover=True, gift=30, cover_text=COVER):
@@ -121,9 +122,9 @@ def _cover(terms=UPGRADE_TERMS, *, recharge_quote=True, cover=True, gift=30, cov
     return run(body, reply, offers=levels())
 
 
-def test_cover_with_both_quotes_is_accepted():
+def test_cover_with_both_quotes_is_pending_after_closure():
     draft = _cover()
-    assert draft.gift_days.value == 30 and draft.gift_days.uncertainty is None
+    assert draft.gift_days.value is None and draft.gift_days.uncertainty is not None
 
 
 def test_cover_without_recharge_quote_is_pending():

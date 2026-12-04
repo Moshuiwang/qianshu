@@ -131,7 +131,12 @@ _PARALLEL = re.compile(r"^\s*([A-Za-z]+(?:\s*(?:/|&|、|和|and|,|，|\+)\s*[A-Z
 _PLATFORM_SPLIT = re.compile(r"\s*(?:/|&|、|和|and|,|，|\+)\s*")
 
 
-_LINE_PARALLEL = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]+(?:\s*(?:/|&|、|和|,|，|\+)\s*[A-Za-z]+)+(?![A-Za-z0-9])")
+_WORD = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]+(?![A-Za-z0-9])")
+
+
+def platforms_mentioned(text: str, prefixes: set[str]) -> set[str]:
+    """原文中作为独立词出现的本公司平台前缀（「XA_Gold」里的 XA 也算），不论用什么连接方式。"""
+    return {word.casefold() for word in _WORD.findall(text) if word.casefold() in prefixes}
 
 
 def tier_wording(name: str | None) -> bool:
@@ -201,8 +206,8 @@ def resolve_offer(rows: tuple[Offer, ...], name: str, kind: str, day: date, *,
 
 def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callable[[], PackageLevels],
                      rules: CompanyRules, today: date | None, aliases: PackageAliases | None = None,
-                     hints: list[str] | None = None, quote_lines: Sequence[str] = ()) -> tuple[str, ...]:
-    """quote_lines：节目包每条引文在原文中所在的整行，用来核对原文写出的并列平台是否全部进了结果。"""
+                     hints: list[str] | None = None, policy_text: str = "") -> tuple[str, ...]:
+    """policy_text：本条主段加续段的全文。出现两个及以上本公司平台时整项待核（并列平台展开按收敛线关闭）。"""
     result = results["packages"]
     candidates = ()
 
@@ -237,6 +242,10 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
     if not verified_value(result):
         return pending("package_tier_pending", unlooked_up=True)
     prefixes = company_prefixes(rows)
+    text = "\n".join([policy_text, *(quote.text for quote in result.evidence)])
+    if len(platforms_mentioned(text, prefixes)) >= 2:
+        # 收敛线（#221 S-1-6 第四轮）：多平台写法不再展开放行，整项待核，申请所列行保留供人工查看。
+        return pending("package_multi_platform", unlooked_up=True)
     for row in result.value:
         if not _quoted_name(row.current_package, result.evidence, prefixes):
             return pending("package_name_missing_evidence", unlooked_up=True)
@@ -299,13 +308,6 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
             selected.append(PackageRow(current_package=current.name, gift_package=gift.name))
         if len(pairs) > 1:
             adjusted.append(EXPANDED_HINT.format(raw=row.current_package, names="、".join(resolved)))
-    covered = {row.current_package.split("_", 1)[0].casefold() for row in selected}
-    for line in quote_lines:
-        for match in _LINE_PARALLEL.finditer(line):
-            tokens = [token.casefold() for token in _PLATFORM_SPLIT.split(match.group(0)) if token]
-            # 引文所在整行写了并列平台（含本公司平台）时，每个平台都须进结果（收敛轮 2）。
-            if any(token in prefixes for token in tokens) and not set(tokens) <= covered:
-                return pending("package_platform_incomplete")
     results["packages"] = accept(result, selected, ValueSource.LOOKUP, rule="6.2.R6",
                                  inputs=("benefit_type", "company", "start_date", "packages"))
     if tiers is not None and not can_use_absence(tiers):

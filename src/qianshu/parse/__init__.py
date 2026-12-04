@@ -46,7 +46,7 @@ _CONFIRM = {
     "gift_package_conflict": "赠送时长的受赠目标与当前包冲突。",
     "gift_platform_mismatch": "受赠包与当前包不在同一平台，请核对节目包行。",
     "package_tiers_unresolved": "节目包含档位写法，整项待核；已查实的行仅供查阅。",
-    "package_platform_incomplete": "原文写出的并列平台未全部查实，请核对节目包行。",
+    "package_multi_platform": "本条原文出现两个及以上平台，节目包须人工逐行核对（并列平台展开已按收敛线关闭）。",
     "gift_package_required": "请补充活动期间的受赠基本包。",
     "policy_name_conflict": "原文政策名称与唯一的用户标签冲突。",
     "unique_tag_required": "需要一个确定的用户标签才能取优惠政策名称。",
@@ -269,19 +269,6 @@ def _normalized_value(name: str, value: object, options: dict[str, dict[str, str
     return value.strip() if isinstance(value, str) else value
 
 
-def _quote_lines(review: EvidenceReview, result: FieldResult) -> tuple[str, ...]:
-    """每条引文在原文块中所在的整行。"""
-    lines = []
-    for quote in result.evidence:
-        block = review.sources.blocks.get(quote.span.source_id)
-        if block is None:
-            continue
-        start = block.text.rfind("\n", 0, quote.span.start) + 1
-        end = block.text.find("\n", quote.span.end)
-        lines.append(block.text[start:end if end >= 0 else len(block.text)])
-    return tuple(lines)
-
-
 def _resolve_fields(
     policy: Policy, review: EvidenceReview, rules: CompanyRules, options: dict[str, dict[str, str]],
     codes: Mapping[str, str], reference_date: date | None, benefit_catalog: benefits.BenefitCatalog,
@@ -303,8 +290,7 @@ def _resolve_fields(
     country_company.resolve_country_company(results, rules)
     dates.verify_dates(results)
     benefit_hints = benefits.apply_benefit_rules(results, benefit_catalog, reference_date,
-                                                 policy.fields.model_fields_set,
-                                                 policy_text=conditions.policy_body(policy, review))
+                                                 policy.fields.model_fields_set)
     hints = [
         *names.derive_names(results, codes, reference_date),
         *benefit_hints,
@@ -313,7 +299,7 @@ def _resolve_fields(
     tier_candidates = packages.resolve_packages(results, levels_snapshot=levels_snapshot,
                                                 rules=rules, today=package_run_day,
                                                 aliases=aliases_snapshot(), hints=hints,
-                                                quote_lines=_quote_lines(review, results["packages"]))
+                                                policy_text=conditions.policy_body(policy, review))
     if rules.table is None:
         hints.append(_COMPANY_TABLE_HINT)
     hints.extend(conditions.check_conditions(results, policy, review, batch_hits))

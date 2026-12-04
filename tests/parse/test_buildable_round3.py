@@ -6,7 +6,7 @@ import pytest
 
 from qianshu.parse.package_aliases import load_package_aliases
 from tests.parse.test_benefits import field, scenario
-from tests.parse.test_buildable_fixes import _shift, pairs_of, pending
+from tests.parse.test_buildable_fixes import _shift, pending
 from tests.parse.test_buildable_rules import (
     NUMBER, alias_document, alias_entry, levels, package_case, run, write_aliases,
 )
@@ -30,10 +30,10 @@ def test_parallel_platforms_in_quote_line_must_all_be_covered():
     assert pending(run(body, reply, offers=levels("XA_Gold", "XB_Gold", "XA_Silver", "XB_Silver")))
 
 
-def test_full_parallel_rows_still_resolve():
+def test_full_parallel_rows_are_pending_after_closure():
+    # 第四轮按收敛线关闭并列平台展开。
     body, reply = package_case("升级权益", [("XA/XB Gold", "XA/XB Silver")], ["XA/XB Gold 升 XA/XB Silver"])
-    draft = run(body, reply, offers=levels("XA_Gold", "XB_Gold", "XA_Silver", "XB_Silver"))
-    assert sorted(pairs_of(draft)) == [("XA_Gold", "XA_Silver_copy"), ("XB_Gold", "XB_Silver_copy")]
+    assert pending(run(body, reply, offers=levels("XA_Gold", "XB_Gold", "XA_Silver", "XB_Silver")))
 
 
 # ---------- 3. 别名目标不在售按冲突 ----------
@@ -77,9 +77,9 @@ def test_other_duration_anywhere_in_policy_is_pending():
     assert _upgrade("升级覆盖整个充值期", extra="本期升级权益仅赠送前七天").gift_days.uncertainty is not None
 
 
-def test_dates_do_not_count_as_durations():
-    draft = _upgrade("升级覆盖整个充值期", extra="2099年1月10日起")
-    assert draft.gift_days.value == 30 and draft.gift_days.uncertainty is None
+def test_cover_with_only_dates_is_still_pending_after_closure():
+    # 第四轮按收敛线关闭 Q3 取充值天数。
+    assert _upgrade("升级覆盖整个充值期", extra="2099年1月10日起").gift_days.uncertainty is not None
 
 
 # ---------- 6. 换行不打断短语 ----------
