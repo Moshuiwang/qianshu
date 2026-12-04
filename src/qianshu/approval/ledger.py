@@ -164,6 +164,11 @@ class Ledger:
             (folder, message_id)).fetchone()
         return self._row(row) if row else None
 
+    def has_sender(self, folder: str) -> bool:
+        """该文件夹索引里是否至少有一行解析出了发件人。"""
+        return self.db.execute("SELECT 1 FROM header_index WHERE folder=? AND sender<>'' LIMIT 1",
+                               (folder,)).fetchone() is not None
+
     def header_count(self, folder: str) -> int:
         return self.db.execute("SELECT COUNT(*) FROM header_index WHERE folder=?", (folder,)).fetchone()[0]
 
@@ -291,6 +296,10 @@ class Ledger:
     def notice_once(self, key: str, now: datetime) -> bool:
         with self.tx() as db:
             return db.execute("INSERT OR IGNORE INTO notice VALUES (?, ?)", (key, _iso(now))).rowcount == 1
+
+    def clear_notice(self, key: str) -> None:
+        with self.tx() as db:
+            db.execute("DELETE FROM notice WHERE key=?", (key,))
 
     def has_notice(self, key: str) -> bool:
         return self.db.execute("SELECT 1 FROM notice WHERE key=?", (key,)).fetchone() is not None

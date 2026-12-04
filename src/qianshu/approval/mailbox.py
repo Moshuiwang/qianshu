@@ -169,8 +169,9 @@ def header_row(folder: str, uid: int, raw: bytes) -> HeaderRow:
 
 
 def sync_index(reader: MailReader, ledger: Ledger, report: Callable, *, batch: int = INDEX_BATCH,
-               added: dict[str, int] | None = None) -> dict[str, int]:
-    """把两个文件夹的头部索引补到最新，返回各文件夹当前 UIDVALIDITY；added 非空时写入各文件夹本轮新增封数。
+               added: dict[str, int] | None = None, parsed: dict[str, int] | None = None) -> dict[str, int]:
+    """把两个文件夹的头部索引补到最新，返回各文件夹当前 UIDVALIDITY；added 非空时写入各文件夹本轮新增封数，
+    parsed 非空时写入其中解析出发件人的封数（0.6.2，G659）。
 
     0.6.1 热修（G640）：先一次只读列出水位以上的现有 UID，再按封数每 batch 封读一次头部，
     水位推进到本批最大 UID + 1。邮箱 UID 稀疏且量级到 10 位时，不再按 UID 区间空扫。
@@ -187,10 +188,17 @@ def sync_index(reader: MailReader, ledger: Ledger, report: Callable, *, batch: i
         elif state[1] > 1 and ledger.header_count(folder) == 0:
             # 台账自愈：0.6.0 按 UID 区间空扫时水位已推进、索引仍空；从头列 UID，不漏更早的真实邮件。
             state = (uidvalidity, 1)
+        elif (ledger.header_count(folder) > 0 and not ledger.has_sender(folder)
+              and ledger.notice_once(f"sender-heal:{folder}:{uidvalidity}", ledger_now())):
+            # 台账自愈（0.6.2，G640）：0.6.1 按 HEADER.FIELDS 建的索引发件人全空；每个编号有效期至多重建一次。
+            ledger.reset_folder(folder, uidvalidity)
+            state = (uidvalidity, 1)
         first = state[1]
-        new = 0
+        new = senders = 0
         if added is not None:
             added[folder] = 0
+        if parsed is not None:
+            parsed[folder] = 0
         uids = sorted({uid for uid in reader.uids(folder, first) if uid >= first}) if first < uidnext else []
         for start in range(0, len(uids), batch):
             chunk = uids[start:start + batch]
@@ -206,7 +214,10 @@ def sync_index(reader: MailReader, ledger: Ledger, report: Callable, *, batch: i
                         report(NotBuilt(f"{FOLDER_LABELS[folder]} UID {uid}", None, (("整封", BAD_HEADER),)))
             ledger.store_headers(folder, uidvalidity, rows, chunk[-1] + 1)
             new += len(rows)
+            senders += sum(1 for row in rows if row.sender)
             if added is not None:
                 added[folder] = new  # 逐批更新：本轮中途断开时日志仍反映已入索引的封数
+            if parsed is not None:
+                parsed[folder] = senders
         validity[folder] = uidvalidity
     return validity

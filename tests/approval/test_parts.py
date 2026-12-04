@@ -9,7 +9,7 @@ import pytest
 from qianshu.approval.judge import judge_reply, judge_text
 from qianshu.approval.parsing import PipelineParser
 from qianshu.config import ApprovalSettings, ConfigError, approval_config
-from qianshu.mail.imap import INDEX_FIELDS, MailError, ReadOnlyMailbox
+from qianshu.mail.imap import INDEX_QUERY, INDEX_SECTION, MailError, ReadOnlyMailbox
 from qianshu.mail.message import headers, in_reply_to, sent_at
 
 
@@ -149,7 +149,7 @@ class _Conn:
 
 
 def _lit(seq, uid, raw, uid_after=False):
-    head = f"{seq} (" + ("" if uid_after else f"UID {uid} ") + f"BODY[{INDEX_FIELDS}] {{{len(raw)}}}"
+    head = f"{seq} (" + ("" if uid_after else f"UID {uid} ") + f"BODY[{INDEX_SECTION}] {{{len(raw)}}}"
     return [(head.encode(), raw), (f" UID {uid})" if uid_after else ")").encode()]
 
 
@@ -158,13 +158,15 @@ def test_header_range_reads_peek_without_search():
     conn = _Conn([*_lit(1, 5, raw), *_lit(2, 9, raw, uid_after=True)])
     rows = ReadOnlyMailbox(conn).header_range(5, 10)
     assert rows == [(5, raw), (9, raw)]
-    assert conn.calls == [("FETCH", "5:10", f"(UID BODY.PEEK[{INDEX_FIELDS}])")]
+    assert conn.calls == [("FETCH", "5:10", INDEX_QUERY)] == [("FETCH", "5:10", "(UID BODY.PEEK[HEADER])")]
 
 
 @pytest.mark.parametrize("data", [
-    [(b"1 (UID 50 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}", b"ab"), b")"],   # 区间外
-    [(b"1 (BODY[HEADER.FIELDS (MESSAGE-ID)] {2}", b"ab"), b")"],          # 缺 UID
-    [(b"1 (UID 5 BODY[HEADER.FIELDS (MESSAGE-ID)] {3}", b"ab"), b")"],    # 长度不符
+    [(b"1 (UID 50 BODY[HEADER] {2}", b"ab"), b")"],   # 区间外
+    [(b"1 (BODY[HEADER] {2}", b"ab"), b")"],          # 缺 UID
+    [(b"1 (UID 5 BODY[HEADER] {3}", b"ab"), b")"],    # 长度不符
+    [(b"1 (UID 5 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}", b"ab"), b")"],   # 不是完整头部
+    [(b"1 (UID 5 BODY[TEXT] {2}", b"ab"), b")"],      # 不是头部
     [b"garbage"],
 ])
 def test_header_range_rejects_bad_shapes(data):

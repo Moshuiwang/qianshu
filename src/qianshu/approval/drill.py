@@ -406,6 +406,8 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
         "by_combo": {key: dict(value) for key, value in sorted(by_combo.items())},
         "by_company": {key: dict(value) for key, value in sorted(by_company.items())},
     }
+    if settings.drill_preface:
+        stats["preface"] = settings.drill_preface
     if limit_reached:
         stats["note"] = f"已达回放上限，余 {remaining} 封未跑"
     return stats

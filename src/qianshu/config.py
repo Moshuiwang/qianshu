@@ -208,6 +208,7 @@ _APPROVAL_KEYS = frozenset({
     "QIANSHU_APPROVAL_REPLAY_DAYS",
     "QIANSHU_APPROVAL_REPLAY_LIMIT",
     "QIANSHU_APPROVAL_DRILL_DIR",
+    "QIANSHU_APPROVAL_DRILL_PREFACE",
 })
 _MESSAGE_ID_SHAPE = re.compile(r"<[!-;=?-~]+>")
 _ADDRESS_SHAPE = re.compile(r"[^\s@<>\"]+@[^\s@<>\"]+\.[^\s@<>\"]+")
@@ -226,6 +227,7 @@ class ApprovalSettings:
     replay_days: int = 365
     replay_limit: int = 100
     drill_dir: Path | None = None
+    drill_preface: str = ""  # 演练汇总第一行（部署时的作废说明等），由档位私有文件给出，不写死
 
     def __repr__(self) -> str:
         return (f"ApprovalSettings(mode={self.mode}, targets={len(self.targets)}, "
@@ -325,4 +327,5 @@ def approval_config(path: Path, *, trial_path: Path | None = None) -> ApprovalSe
         replay_days=_positive(values, "QIANSHU_APPROVAL_REPLAY_DAYS", 365, upper=3660),
         replay_limit=_positive(values, "QIANSHU_APPROVAL_REPLAY_LIMIT", 100, upper=100000),
         drill_dir=Path(drill) if drill else None,
+        drill_preface=(values.get("QIANSHU_APPROVAL_DRILL_PREFACE") or "").strip(),
     )

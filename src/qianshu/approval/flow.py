@@ -28,7 +28,8 @@ from .ports import (
     TEST_PREFIX, ArchiveBatch, ArchiveOutcome, ArchivePort, Built, Created, DailyParseLimit, Failed, Link,
     LoginDown, MailReader, Match, MingdaoPort, Mode, NotApproved, NotBuilt, NotFound, Parsed, ParserPort, Plan,
     PlanItem,
-    Mismatch, ReadFailing, ReadRecovered, ReportPort, ResultUnknown, StopWrite, TestDeleteResult, Unknown, name_key,
+    Mismatch, ReadFailing, ReadRecovered, ReportPort, ResultUnknown, SenderParseFailing, StopWrite, TestDeleteResult,
+    Unknown, name_key,
     reason_category,
 )
 from .redact import redact
@@ -43,6 +44,9 @@ ORPHAN = "申请已占用但未完成：需人工核对"
 PARTIAL = "重启前本批未处理完，未发出的条目需人工核对"
 NO_SEPARATION = "新写部分与原文之间没有分隔，切不准，交人工"
 PENDING_GUARDIAN = "pending_guardian"  # 测试单回读不一致：保留不删，待守望者核对
+# 静默失败检测（0.6.2，G659）：本轮新入索引至少这么多封、且解析不出发件人的超过一半，本轮不算读成功。
+SENDER_CHECK_MIN = 10
+SENDER_PARSE_NOTICE = "sender-parse-failing"
 
 
 def utcnow() -> datetime:
@@ -101,6 +105,7 @@ class Engine:
         started = time.monotonic()
         self._round = Counter()
         added: dict[str, int] = {}
+        parsed: dict[str, int] = {}
         opened: list[Any] = []
         ok = False
         try:
@@ -110,7 +115,9 @@ class Engine:
             try:
                 with self.open_mail() as reader:
                     opened.append(reader)
-                    validity = sync_index(reader, self.ledger, self.report, added=added)
+                    validity = sync_index(reader, self.ledger, self.report, added=added, parsed=parsed)
+                    if not self._senders_sane(validity, added, parsed):
+                        return
                     if self.mode is Mode.DRYRUN:
                         drill.run(self, reader, validity)
                     else:
@@ -122,21 +129,47 @@ class Engine:
             ok = True
             self._read_ok()
         finally:
-            self._log_round(started, added, opened, ok)
+            self._log_round(started, added, parsed, opened, ok)
+
+    def _senders_sane(self, validity: Mapping[str, int], added: Mapping[str, int],
+                      parsed: Mapping[str, int]) -> bool:
+        """本轮新入索引的头部多数解析不出发件人时，不能当成「没有同意」（0.6.2，G659）。
+
+        本轮不判同意、不回放、不写演练汇总；把本轮有新入的文件夹清空，下一轮从头重读。
+        告警只发一次，直到某轮检测通过才清除，避免每轮刷屏。
+        """
+        total = sum(added.values())
+        blank = total - sum(parsed.values())
+        if total < SENDER_CHECK_MIN:
+            return True
+        if blank * 2 <= total:
+            self.ledger.clear_notice(SENDER_PARSE_NOTICE)
+            return True
+        _LOG.warning("approval_sender_parse_failing parsed=%d total=%d", total - blank, total)
+        for folder, count in added.items():
+            if count:
+                self.ledger.reset_folder(folder, validity[folder])
+        if self.ledger.notice_once(SENDER_PARSE_NOTICE, self.now()):
+            self.report(SenderParseFailing(total - blank, total))
+        return False
 
     def tally(self, key: str, count: int = 1) -> None:
         """本轮计数（每轮一行 info 日志用，只计数不记内容）。"""
         self._round[key] += count
 
-    def _log_round(self, started: float, added: Mapping[str, int], opened: list[Any], ok: bool) -> None:
-        """每轮一行 info（0.6.1，G640 / G655）：只写档位与计数，不写邮件内容、地址或编号。"""
+    def _log_round(self, started: float, added: Mapping[str, int], parsed: Mapping[str, int], opened: list[Any],
+                   ok: bool) -> None:
+        """每轮一行 info（0.6.1，G640 / G655）：只写档位与计数，不写邮件内容、地址或编号。
+        0.6.2（G659）：按文件夹加记本轮新入索引中解析出发件人的封数（sent_sender_parsed / inbox_sender_parsed）。"""
         try:
             commands = getattr(opened[0], "commands", None) if opened else 0
             _LOG.info(
-                "approval_round mode=%s sent_total=%d sent_new=%d inbox_total=%d inbox_new=%d approved=%d "
+                "approval_round mode=%s sent_total=%d sent_new=%d sent_sender_parsed=%d inbox_total=%d inbox_new=%d "
+                "inbox_sender_parsed=%d approved=%d "
                 "replayed=%d replay_limit=%d not_built=%d imap_commands=%s elapsed_s=%.1f read_ok=%d",
-                self.mode.value, self.ledger.header_count("sent"), added.get("sent", 0),
-                self.ledger.header_count("inbox"), added.get("inbox", 0), self._round["approved"],
+                self.mode.value, self.ledger.header_count("sent"), added.get("sent", 0), parsed.get("sent", 0),
+                self.ledger.header_count("inbox"), added.get("inbox", 0), parsed.get("inbox", 0),
+                self._round["approved"],
                 self.ledger.replay_parsed(), self.settings.replay_limit, self._round["not_built"],
                 "unknown" if commands is None else int(commands), time.monotonic() - started, int(ok))
         except Exception:

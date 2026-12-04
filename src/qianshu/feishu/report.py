@@ -68,7 +68,8 @@ class DrillReport(BatchNotes):
 
 @dataclass(frozen=True)
 class DrillSummary:
-    """演练汇总（群里只发这一条）。只放国家与类型名称、计数，不放人名、原文、记录 ID。"""
+    """演练汇总（群里只发这一条）。只放国家与类型名称、计数，不放人名、原文、记录 ID。
+    preface 为档位私有文件 QIANSHU_APPROVAL_DRILL_PREFACE 的原文（部署时的作废说明等），有值时放第一行。"""
     replayed: int
     unmatched: int
     by_country: tuple[tuple[str, int, int], ...]              # (国家, 可建条数, 总条数)
@@ -76,6 +77,7 @@ class DrillSummary:
     block_reasons: tuple[tuple[str, int], ...]                # (拦截原因, 条数)
     cap_reached: bool
     remaining: int
+    preface: str = ""
 
 
 @dataclass(frozen=True)
@@ -177,9 +179,15 @@ class RoundsRecovered:
     count: int
 
 
+@dataclass(frozen=True)
+class SenderParseFailing:
+    parsed: int
+    total: int
+
+
 GroupEvent = (DrillSummary | Created | Unbuilt | ResultUnknown | WrongWriteHalt | TestOrder | NotApproved
               | ReadFailing | ReadRecovered | UidValidityChanged | ParseLimitExceeded | LoginDown | RoundsFailing
-              | RoundsRecovered)
+              | RoundsRecovered | SenderParseFailing)
 # 6.5「@」列：本批建单结果（Created / 正式档 Unbuilt）、同意回复无法处理（NotApproved / 整封 Unbuilt）、
 # 存档失败或结果未知（Unbuilt / ResultUnknown(存档)）、建单结果未知、写错停写。
 _NEEDS_PERSON = (ResultUnknown, WrongWriteHalt, Created, NotApproved, LoginDown, RoundsFailing)
@@ -243,7 +251,8 @@ def format_message(event, clean: Callable[[str], str]) -> str:
 def _body(event, clean):
     match event:
         case DrillSummary():
-            parts = [f"演练汇总（演练，未写入）：回放 {event.replayed} 封，对应不上 {event.unmatched} 封。"]
+            parts = [event.preface] if event.preface else []
+            parts += [f"演练汇总（演练，未写入）：回放 {event.replayed} 封，对应不上 {event.unmatched} 封。"]
             parts.append("按国家可建率：\n" + (_bullet(
                 f"{clean(c)}：{_rate(ok, n)}" for c, ok, n in event.by_country) or "- 无"))
             parts.append("按政策类型 × 优惠类型可建率：\n" + (_bullet(
@@ -304,6 +313,9 @@ def _body(event, clean):
             return f"060 主路已连续 {event.count} 轮运行异常（非邮箱读取），请核对运行日志。"
         case RoundsRecovered():
             return f"060 主路运行已恢复（此前连续 {event.count} 轮异常）。"
+        case SenderParseFailing():
+            return (f"收信邮箱本轮新读入的头部只有 {event.parsed}/{event.total} 封解析出发件人，疑似头部读取失效："
+                    "本轮不判同意、不回放，下一轮重读；持续出现请核对运行日志。")
         case ParseLimitExceeded():
             return f"{clean(event.day)}（UTC）解析次数已达当日上限 {event.limit} 次，今日其余申请暂不解析。"
     raise TypeError("未登记的群汇报事件")

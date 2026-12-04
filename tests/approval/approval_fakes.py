@@ -247,6 +247,7 @@ class World:
     daily_parse_limit: int = 30
     replay_days: int = 365
     replay_limit: int = 100
+    drill_preface: str = ""
 
     def __post_init__(self):
         self.mail = FakeMail()
@@ -262,7 +263,8 @@ class World:
         return ApprovalSettings(
             mode=self.mode, owner_address=OWNER, targets=tuple(self.targets), live_since=self.live_since,
             daily_parse_limit=self.daily_parse_limit, state_path=self.tmp / "state.sqlite3",
-            replay_days=self.replay_days, replay_limit=self.replay_limit, drill_dir=self.tmp / "drill")
+            replay_days=self.replay_days, replay_limit=self.replay_limit, drill_dir=self.tmp / "drill",
+            **({"drill_preface": self.drill_preface} if self.drill_preface else {}))
 
     def engine(self, **kw) -> Engine:
         return Engine(self.settings, self.ledger, open_mail=self.mail.open, parser=self.parser,
@@ -278,3 +280,86 @@ class World:
     def restart(self):
         self.ledger.close()
         self.ledger = Ledger(self.tmp / "state.sqlite3")
+
+
+# ---------- 0.6.2（G640）：163 怪癖替身，IMAP 连接层 ----------
+
+def quirk_fields(raw: bytes) -> bytes:
+    """163 对 HEADER.FIELDS 的实测响应形状：不返回 Date；From 改写成 ENVELOPE 地址结构；其余字段原样。"""
+    out = []
+    for line in raw.decode().split("\r\n"):
+        name, _, value = line.partition(": ")
+        if name.lower() == "date" or not line:
+            continue
+        if name.lower() == "from":
+            address = value[value.index("<") + 1:value.index(">")]
+            user, _, domain = address.partition("@")
+            line = f'From: (("=?utf-8?B?5ZCI5oiQ?=" NIL "{user}" "{domain}"))'
+        elif name.lower() == "message-id":
+            line = "MESSAGE-ID: " + value
+        out.append(line)
+    return ("\r\n".join(out) + "\r\n\r\n").encode()
+
+
+class QuirkImap:
+    """模拟 163 的只读 IMAP 连接（合成数据）：对 HEADER.FIELDS 返回改写过的 From 且不带 Date，
+    对 HEADER 返回正常头部。full_header_broken=True 时连 HEADER 也按怪癖返回（模拟日后再变，用于静默失败检测）。"""
+
+    FOLDERS = {"Sent": "sent", "INBOX": "inbox"}
+
+    def __init__(self, mail: FakeMail, *, full_header_broken: bool = False) -> None:
+        self.mail = mail
+        self.full_header_broken = full_header_broken
+        self.selected = None
+        self.queries: list[str] = []
+
+    def _box(self):
+        return self.mail.folders[self.selected]
+
+    def list(self):
+        return "OK", [b'(\\HasNoChildren \\Sent) "/" "Sent"', b'(\\HasNoChildren) "/" "INBOX"']
+
+    def select(self, name, readonly=False):
+        assert readonly is True
+        self.selected = self.FOLDERS[name.strip('"')]
+        return "OK", [str(len(self._box().messages)).encode()]
+
+    def response(self, key):
+        box = self._box()
+        return key, [str(box.uidvalidity if key == "UIDVALIDITY" else box.uidnext).encode()]
+
+    def uid(self, command, span, query):
+        assert command == "FETCH" and "PEEK" in query or query == "(UID)"
+        self.queries.append(query)
+        box = self._box()
+        first, _, last = span.partition(":")
+        uids = [u for u in sorted(box.messages) if u >= int(first) and (last == "*" or u <= int(last))]
+        if query == "(UID)":
+            return "OK", [f"{n} (UID {u})".encode() for n, u in enumerate(uids, 1)]
+        section = query[query.index("[") + 1:query.rindex("]")]
+        data = []
+        for n, u in enumerate(uids, 1):
+            raw = box.messages[u][0]
+            if section != "HEADER" or self.full_header_broken:
+                raw = quirk_fields(raw)
+            data += [(f"{n} (UID {u} BODY[{section}] {{{len(raw)}}}".encode(), raw), b")"]
+        return "OK", data
+
+
+def quirk_reader(mail: FakeMail, conn: QuirkImap):
+    """头部走真实 ImapMailReader + ReadOnlyMailbox + 怪癖连接；正文与附件仍由 FakeMail 合成。"""
+    from qianshu.approval.mailbox import ImapMailReader
+    from qianshu.mail.imap import ReadOnlyMailbox
+
+    class _Reader(ImapMailReader):
+        def body_parts(self, folder, uidvalidity, uid):
+            return mail.body_parts(folder, uidvalidity, uid)
+
+        def attachments(self, folder, uidvalidity, uid):
+            return mail.attachments(folder, uidvalidity, uid)
+
+    @contextmanager
+    def open_mail():
+        yield _Reader(ReadOnlyMailbox(conn), {})
+
+    return open_mail

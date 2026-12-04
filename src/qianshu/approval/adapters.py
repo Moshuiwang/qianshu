@@ -30,7 +30,7 @@ from .parsing import PipelineParser
 from .ports import (
     ArchiveBatch, ArchiveOutcome, Built, Comparison, Created, DailyParseLimit, Deleted, DrillSummary, Failed,
     FieldComparison, Link, LoginDown, MailboxRebuilt, Match, Mismatch, Mode, NotApproved, NotBuilt, NotFound, Parsed,
-    Plan, RoundsFailing, RoundsRecovered,
+    Plan, RoundsFailing, RoundsRecovered, SenderParseFailing,
     PlanItem, ReadFailing, ReadRecovered, ResultUnknown, StopWrite, TagInfo, TestDeleteResult, Unknown, name_key,
     shift_to_today,
 )
@@ -596,7 +596,8 @@ def drill_summary(stats: Mapping[str, Any]) -> R.DrillSummary:
         replayed=int(replies.get("logical", 0)), unmatched=int(replies.get("unmatched", 0)),
         by_country=tuple((country, b["buildable"], b["items"]) for country, b in stats.get("by_country", {}).items()),
         by_combo=tuple(combos), block_reasons=tuple(reasons.items()),
-        cap_reached=bool(stats.get("limit_reached")), remaining=int(stats.get("remaining", 0)))
+        cap_reached=bool(stats.get("limit_reached")), remaining=int(stats.get("remaining", 0)),
+        preface=str(stats.get("preface") or ""))
 
 
 def _iso(moment: datetime) -> str:
@@ -667,6 +668,8 @@ class ReportAdapter:
                 return R.RoundsFailing(event.count)
             case RoundsRecovered():
                 return R.RoundsRecovered(event.count)
+            case SenderParseFailing():
+                return R.SenderParseFailing(event.parsed, event.total)
         raise TypeError("未登记的主路事件")
 
     def _notify(self, event: NotBuilt) -> bool:
