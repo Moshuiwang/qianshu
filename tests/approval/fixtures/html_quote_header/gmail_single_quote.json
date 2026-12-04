@@ -1,0 +1,13 @@
+{
+ "note": "0.6.3 G668②：真实「已发送」回复的格式骨架，已脱敏（占位人名、example.com 地址、占位引文；去掉图片、链接与追踪内容）。",
+ "parts": [
+  [
+   "text/plain",
+   "同意\n\n吴九 <wujiu@example.com>于2026年7月2日 周四15:16写道：\n\n> 孙八总，好！\n>\n>       占位引文第一段，无实际含义。\n>\n> 占位条目一\n> 占位条目二\n> 占位条目三\n>\n> 祝好！\n>\n> 吴九\n> email：wujiu@example.com\n>\n"
+  ],
+  [
+   "text/html",
+   "<div dir=\"auto\">同意</div><div><br><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">吴九 &lt;<a href=\"mailto:wujiu@example.com\">wujiu@example.com</a>&gt;于2026年7月2日 周四15:16写道：<br></div><blockquote class=\"gmail_quote\" style=\"margin:0 0 0 .8ex;border-left:1px #ccc solid;padding-left:1ex\"><div><div style=\"font-family:sans-serif\"><div style=\"font-family:sans-serif\"><div>孙八总，好！</div><div><br></div><div>      占位引文第一段，无实际含义。</div><div> </div><div>占位条目一<br> 占位条目二<br> 占位条目三<br></div><div><br></div><div>祝好！</div><div><br></div><div><div style=\"font-size:14px;color:#000000\">\n    \n<div>吴九</div><div>email：<a href=\"mailto:wujiu@example.com\" target=\"_blank\">wujiu@example.com</a></div>\n</div></div></div></div></div></blockquote></div></div>\n"
+  ]
+ ]
+}

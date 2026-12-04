@@ -14,7 +14,7 @@ from qianshu.mail.message import headers, in_reply_to, sent_at
 
 
 @pytest.mark.parametrize("text, approved", [
-    ("同意", True), ("同意，但请注意开始日期", False), ("同 意", True), ("ＯＫ，同意", False),  # G628 白名单
+    ("同意", True), ("同意，但请注意开始日期", True), ("同 意", True), ("ＯＫ，同意", True),  # G673 撤白名单：含「同意」且无否定即同意
     ("不同意", False), ("未同意", False), ("没同意", False), ("暂不同意", False), ("不能同意", False),
     ("无法同意", False), ("同意吗？", False), ("是否同意", False), ("同不同意", False),
     ("不 同意", False), ("OK", False), ("可以", False), ("没问题", False), ("", False),

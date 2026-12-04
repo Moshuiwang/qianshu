@@ -21,14 +21,19 @@ def world(tmp_path):
 
 # ---------- 1. 只有 HTML、没有纯文本段：一律切不准 ----------
 
+def test_html_only_reply_hidden_content_is_uncut():
+    html = "<div>同意<img alt='但不含续费' src='cid:note'></div><blockquote>合成原文</blockquote>"
+    verdict = judge_reply((("text/html", html),))
+    assert not verdict.approved and "切不准" in verdict.reason  # astra
+
+
 @pytest.mark.parametrize("html", [
-    "<div>同意<img alt='但不含续费' src='cid:note'></div><blockquote>合成原文</blockquote>",  # astra
     "<div>同意</div><blockquote>合成原文</blockquote>",
     f"<div>同意</div>{QUOTE}",
 ])
-def test_html_only_reply_is_uncut(html):
-    verdict = judge_reply((("text/html", html),))
-    assert not verdict.approved and "切不准" in verdict.reason
+def test_html_only_reply_is_cut_by_html(html):
+    # 0.6.3 J1（G673）：没有纯文本段时用 HTML 段切新写部分（原为一律切不准）。
+    assert judge_reply((("text/html", html),)).approved
 
 
 # ---------- 2. HTML 头部 / title / CSS content ----------
@@ -40,7 +45,9 @@ def test_html_only_reply_is_uncut(html):
     f"<style>p {{ CONTENT : '但' }}</style><div>同意</div>{QUOTE}",
 ])
 def test_html_head_text_or_css_content_is_uncut(html):
-    assert not judge_reply((("text/plain", PLAIN), ("text/html", html))).approved
+    # 0.6.3 J1（G673）：隐藏内容检查只在没有纯文本段时生效。
+    assert not judge_reply((("text/html", html),)).approved
+    assert judge_reply((("text/plain", PLAIN), ("text/html", html))).approved
 
 
 def test_html_empty_head_and_plain_style_still_pass():
@@ -52,7 +59,8 @@ def test_html_empty_head_and_plain_style_still_pass():
 
 @pytest.mark.parametrize("text", ["请王总同意", "❌ 同意", "× 同意", "同意 ✅", "同意😀", "请王总，同意", "谢谢同意"])
 def test_whitelist_stricter_rejects(text):
-    assert judge_text(text)[0] is False
+    # 0.6.3 J1（G673）：撤掉白名单后这些都含「同意」且无否定词，判同意（原为不确定）。
+    assert judge_text(text)[0] is True
 
 
 @pytest.mark.parametrize("text", ["张总好，同意，谢谢", "王总：\n同意", "您好，同意！", "同意～", "Hi, 同意。谢谢", "同意、辛苦了"])

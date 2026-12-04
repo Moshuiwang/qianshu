@@ -25,7 +25,6 @@ def world(tmp_path):
 @pytest.mark.parametrize("html", [
     "<p>同意</p><blockquote>合成原文</blockquote><p>更正：不同意</p>",            # astra：引文结束后恢复的正文
     f"<div>同意</div><div>回复的原邮件中，第二项不同意</div>{QUOTE}",          # astra：假标记
-    f"<div>同意</div><div>但需先核实金额</div>{QUOTE}",
     f"<div>{D}</div><div>不同意</div><div>同意</div>{QUOTE}",                  # 假标记在前
     f"<div>同意，关于回复的原邮件第二条不同意</div>{QUOTE}",
     f"<div><span style='display:none'>不</span>同意</div>{QUOTE}",
@@ -40,8 +39,14 @@ def world(tmp_path):
     "<div></div>",
 ])
 def test_html_whitelist_rejects(html):
-    verdict = judge_reply((("text/plain", PLAIN), ("text/html", html)))
+    # 0.6.3 J1（G673）：HTML 段只在没有纯文本段时用来切新写部分，隐藏内容检查也只在此时生效，故改为只给 HTML 段。
+    verdict = judge_reply((("text/html", html),))
     assert not verdict.approved, verdict.reason
+
+
+def test_html_only_agree_with_extra_text_is_approved():
+    # 0.6.3 J1（G673）：撤掉白名单：新写部分含「同意」、无否定即同意，附带文字交人工在提交前核对。
+    assert judge_reply((("text/html", f"<div>同意</div><div>但需先核实金额</div>{QUOTE}"),)).approved
 
 
 @pytest.mark.parametrize("html", [
@@ -150,10 +155,15 @@ def test_unannounced_item_still_reported_after_restart(world):
 from qianshu.approval.judge import judge_text  # noqa: E402
 
 
-@pytest.mark.parametrize("text", ["金额无误的话我就同意", "同意，但价格改为五", "同意 xxx", "同意建单", "可以", "OK",
-                                  "好的，同意"])
+@pytest.mark.parametrize("text", ["可以", "OK", "没问题"])
 def test_whitelist_uncertain(text):
     assert judge_text(text)[0] is False
+
+
+@pytest.mark.parametrize("text", ["金额无误的话我就同意", "同意，但价格改为五", "同意 xxx", "同意建单", "好的，同意"])
+def test_agree_with_extra_text_now_agrees(text):
+    # 0.6.3 J1（G673）：撤掉 G628 白名单后，含「同意」且不含否定 / 疑问 / 条件词即判同意（原为不确定）。
+    assert judge_text(text)[0] is True
 
 
 @pytest.mark.parametrize("text", ["同意", "同意。", "同意，谢谢", "甲总，您好，同意，辛苦了", "Hi, 同意 谢谢"])
@@ -162,7 +172,7 @@ def test_whitelist_agree(text):
 
 
 def test_whitelist_applies_to_reply():
-    assert not judge_reply((("text/plain", f"同意，但价格改为五\n{D}\n合成原文"),)).approved
+    assert judge_reply((("text/plain", f"同意，但价格改为五\n{D}\n合成原文"),)).approved  # 0.6.3 J1（G673）：原为不同意
     assert judge_reply((("text/plain", f"同意，谢谢\n{D}\n合成原文"),)).approved
 
 

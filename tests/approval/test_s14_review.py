@@ -58,7 +58,7 @@ def test_r8_real_validator_without_live_tag_date_stays_blocked(e2e):
     _live(e2e, Spec("XA_gold", **FUTURE))
     e2e.run()
     assert e2e.flow.count("create") == 0
-    assert e2e.messages("字段不全或不确定")
+    assert e2e.messages("R8 标签结束日期查不到")      # 0.6.3 F1：改由明道云侧拦下，原因带 R8
 
 
 # ---------------------------------------------------------------- 2. 测试单：先定最终日期，再查资费与标签

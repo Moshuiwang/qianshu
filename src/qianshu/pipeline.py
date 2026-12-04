@@ -184,11 +184,13 @@ def _review_mutex(draft: PolicyDraft) -> PolicyDraft:
     ))
 
 
-def _facts(draft: PolicyDraft, tag_dates: Mapping[str, date]) -> validate.ValidationFacts:
+def _facts(draft: PolicyDraft, tag_dates: Mapping[str, date],
+           tag_end_checked_downstream: bool = False) -> validate.ValidationFacts:
     tags = draft.user_tags.value or []
     if draft.user_tags.uncertainty is None and tags and all(tag in tag_dates for tag in tags):
-        return validate.ValidationFacts(latest_tag_end_date=max(tag_dates[tag] for tag in tags))
-    return validate.ValidationFacts()
+        return validate.ValidationFacts(latest_tag_end_date=max(tag_dates[tag] for tag in tags),
+                                        tag_end_checked_downstream=tag_end_checked_downstream)
+    return validate.ValidationFacts(tag_end_checked_downstream=tag_end_checked_downstream)
 
 
 def _value(value: object) -> str:
@@ -451,8 +453,11 @@ class Pipeline:
         on_reply: Callable[[Application, str], None] | None = None,
         benefit_catalog: BenefitCatalog | None = None,
         on_review=None,
+        tag_end_checked_downstream: bool = False,
     ) -> None:
         self.on_review = on_review
+        # 060 主路专用（0.6.3 F1）：R8 标签结束日期交给明道云侧现查判定，校验不产出「尚未确认」占位。
+        self.tag_end_checked_downstream = tag_end_checked_downstream
         self.model = model
         self.tag_dates = tag_dates
         self.today = today
@@ -555,7 +560,8 @@ class Pipeline:
         else:
             try:
                 results = validate.validate_batch(
-                    [(policy.draft, _facts(policy.draft, self.tag_dates)) for policy in policies],
+                    [(policy.draft, _facts(policy.draft, self.tag_dates, self.tag_end_checked_downstream))
+                     for policy in policies],
                     today=today,
                 )
                 policies = [

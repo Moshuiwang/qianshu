@@ -1352,3 +1352,38 @@ def test_s14r_create_reads_session_at_send_time(env):
     item = flow.bind_approval(built(env), "https://feishu.cn/docx/Synthetic1")
     current[0] = LOGIN
     assert flow.create(item) == F.Created(CREATED)
+
+
+# ---------------------------------------------------------------- 0.6.3 F1 / F3（Trace #221）
+
+def test_063_unverified_combination_explored_only_in_drill(env):
+    """F3：演练档打开 explore_unverified 时，组合未验证照旧不建（原因不变），另带回其余门禁全部通过的测试档口径条目。"""
+    env.config["flow"]["verified_combinations"] = []
+    flow = env.make()
+    flow.explore_unverified = True
+    result = only(flow.plan(env.export(), "演练", COMPANY_A))
+    assert isinstance(result, F.Skip) and result.reason == F.UNVERIFIED_COMBINATION == "该类型尚未经真实回读验证"
+    assert isinstance(result.test_item, F.Item) and result.test_reason is None
+    # 正式档与未打开时不继续查：立即停在组合门，不带测试档口径。
+    for mode, explore in (("正式", True), ("演练", False)):
+        flow = env.make()
+        flow.explore_unverified = explore
+        result = only(flow.plan(env.export(), mode, COMPANY_A))
+        assert result.reason == F.UNVERIFIED_COMBINATION and result.test_item is None and result.test_reason is None
+
+
+def test_063_unverified_combination_explored_other_gate_fails(env):
+    env.config["flow"]["verified_combinations"] = []
+    env.web.tables["tag"][0]["f_tag_name"] = "合成标签 "      # 逐字不同即查不到
+    flow = env.make()
+    flow.explore_unverified = True
+    result = only(flow.plan(env.export(), "演练", COMPANY_A))
+    assert result.reason == F.UNVERIFIED_COMBINATION and result.test_item is None
+    assert result.test_reason == "缺标签：需配置人先建"
+
+
+def test_063_web_tag_r8_reasons_carry_r8(env, web):
+    web.tables["tag"][0]["f_tag_end"] = ""
+    assert web_plan(env, web).reason == F.R8_TAG_END_UNKNOWN == "R8 标签结束日期查不到"
+    web.tables["tag"][0]["f_tag_end"] = env.today.isoformat()
+    assert web_plan(env, web).reason == F.R8_TAG_END_EARLIER == "R8 标签结束日期早于政策结束"

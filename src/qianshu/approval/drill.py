@@ -193,7 +193,10 @@ def _replay_one(engine: Engine, app_id: str, reply: Mapping[str, Any], text: str
                                  len(statuses), statuses.count("available"), statuses.count("unknown"),
                                  int(entry["name_check"] is not None),
                                  int(bool(entry["name_check"] and entry["name_check"]["match"])),
-                                 entry["same_tag"]["verdict"] if entry["same_tag"] else ""))
+                                 entry["same_tag"]["verdict"] if entry["same_tag"] else "",
+                                 json.dumps(entry["parse_reasons"], ensure_ascii=False),
+                                 entry["mingdao"]["status"], entry["mingdao"]["reason"], entry["reason_side"],
+                                 int(entry["buildable_test"])))
     status = "done" if record["status"] == "parsed" else record["status"]
     # 本轮不建数：整封未能出条目计 1，出了条目的按判不建的条目数计。
     engine.tally("not_built", 1 if status != "done" else sum(1 for item in record["items"] if not item["buildable"]))
@@ -230,6 +233,12 @@ def _item(engine: Engine, item: PlanItem, approved_at: datetime | None = None) -
         "reason_code": item.reason_code,
         "reason": item.reason,
         "category": None if item.buildable else reason_category(item.reason_code, item.reason),
+        # 0.6.3 F2：分层原因（只有原因码与字段名）。
+        "parse_reasons": [{"field": field, "code": code} for field, code in item.parse_reasons],
+        "mingdao": {"status": item.mingdao_status, "reason": item.mingdao_reason},
+        "reason_side": item.reason_side,
+        # 0.6.3 F3：测试档口径可建（不查已验证组合清单，其余门禁照查）。
+        "buildable_test": bool(item.buildable or item.buildable_test),
         "missing": list(item.missing),
         "tags": [{"name": tag.name,
                   "created_at": tag.created_at.isoformat() if tag.created_at else None,
@@ -313,11 +322,29 @@ def _same_tag(item: PlanItem, comparison: Comparison | None) -> dict[str, Any] |
 
 
 def _bucket() -> dict[str, Any]:
-    return {"items": 0, "buildable": 0, "blocked": 0, "rate": None, "compared": 0,
+    return {"items": 0, "buildable": 0, "buildable_test": 0, "blocked": 0, "rate": None, "compared": 0,
             "compared_with_diff": 0, "reasons": defaultdict(int),
             "names_compared": 0, "names_matched": 0, "name_match_rate": None,
             "categories": {NEEDS_APPLICANT: 0, NEEDS_CONFIGURER: 0, OTHER_REASON: 0},
-            "tags_total": 0, "tags_available": 0, "tags_unknown": 0, "tag_rate": None}
+            "tags_total": 0, "tags_available": 0, "tags_unknown": 0, "tag_rate": None,
+            "parse_reasons": defaultdict(int), "mingdao_reasons": defaultdict(int), "reason_sides": defaultdict(int)}
+
+
+def _layers(bucket: dict[str, Any], row: Any) -> None:
+    """0.6.3 F2 / F3：分层原因计数与测试档口径可建数。只计原因码、字段名与次数。"""
+    if row["buildable_test"] or row["buildable"]:
+        bucket["buildable_test"] += 1
+    for reason in json.loads(row["parse_reasons"] or "[]"):
+        bucket["parse_reasons"][f"{reason['field']}:{reason['code']}"] += 1
+    if row["mingdao_status"] == "blocked":
+        bucket["mingdao_reasons"][row["mingdao_reason"] or "未注明"] += 1
+    elif row["mingdao_status"] == "not_run":
+        bucket["mingdao_reasons"][MINGDAO_NOT_RUN_LABEL] += 1
+    if not row["buildable"] and row["reason_side"]:
+        bucket["reason_sides"][row["reason_side"]] += 1
+
+
+MINGDAO_NOT_RUN_LABEL = "明道云侧未运行"
 
 
 def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, Any]:
@@ -355,6 +382,7 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
                     bucket["compared_with_diff"] += 1
             bucket["names_compared"] += row["name_checked"]
             bucket["names_matched"] += row["name_match"]
+            _layers(bucket, row)
     for table in (by_country, by_combo, by_company):
         for bucket in table.values():
             bucket["rate"] = round(bucket["buildable"] / bucket["items"], 4) if bucket["items"] else None
@@ -362,7 +390,8 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
             bucket["tag_rate"] = round(bucket["tags_available"] / judged, 4) if judged else None
             names = bucket["names_compared"]
             bucket["name_match_rate"] = round(bucket["names_matched"] / names, 4) if names else None
-            bucket["reasons"] = dict(bucket["reasons"])
+            for key in ("reasons", "parse_reasons", "mingdao_reasons", "reason_sides"):
+                bucket[key] = dict(bucket[key])
     same_tag = defaultdict(int)
     for row in ledger.replay_items():
         if row["same_tag"]:
@@ -416,6 +445,8 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
 def _totals(ledger: Any) -> dict[str, Any]:
     items = buildable = blocked = 0
     reasons: dict[str, int] = defaultdict(int)
+    layers = {"buildable_test": 0, "parse_reasons": defaultdict(int), "mingdao_reasons": defaultdict(int),
+              "reason_sides": defaultdict(int)}
     for row in ledger.replay_items():
         items += 1
         if row["buildable"]:
@@ -423,7 +454,10 @@ def _totals(ledger: Any) -> dict[str, Any]:
         else:
             blocked += 1
             reasons[row["reason_code"] or row["reason"] or "未注明"] += 1
-    return {"items": items, "buildable": buildable, "blocked": blocked, "reasons": dict(reasons)}
+        _layers(layers, row)
+    return {"items": items, "buildable": buildable, "buildable_test": layers["buildable_test"], "blocked": blocked,
+            "reasons": dict(reasons), "parse_reasons": dict(layers["parse_reasons"]),
+            "mingdao_reasons": dict(layers["mingdao_reasons"]), "reason_sides": dict(layers["reason_sides"])}
 
 
 def default_markdown(record: Mapping[str, Any]) -> str:
@@ -441,6 +475,15 @@ def default_markdown(record: Mapping[str, Any]) -> str:
         if item.get("same_tag"):
             marks = {"renewal": "续期（与现有同标签政策日期不重叠）", "overlap": "日期重叠", "unknown": "无法判定"}
             lines.append(f"- 同标签拦截：{marks[item['same_tag']['verdict']]}")
+        if not item["buildable"]:
+            parse = "、".join(f"{r['field']}（{r['code']}）" for r in item.get("parse_reasons") or []) or "无"
+            mingdao = item.get("mingdao") or {}
+            side = {"parse": "解析侧", "mingdao": "明道云侧"}.get(item.get("reason_side") or "", "未知")
+            shown = (MINGDAO_NOT_RUN_LABEL if mingdao.get("status") == "not_run"
+                     else mingdao.get("reason") or ("可建" if mingdao.get("status") == "buildable" else "未知"))
+            lines.append(f"- 解析侧原因：{parse}；明道云侧：{shown}；采用：{side}")
+        if item.get("buildable_test") and not item["buildable"]:
+            lines.append("- 测试档口径可建（不查已验证组合清单）")
         if item["missing"]:
             lines.append(f"- 缺的前置：{'、'.join(item['missing'])}")
         if item["comparison"]:

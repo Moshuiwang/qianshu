@@ -104,6 +104,10 @@ class Skip:
     reason: str
     # 同标签查重拦下时带回现有同标签政策：((记录 ID, 开始日期, 结束日期), ...)，日期读不到为 None（G626，供判续期）。
     existing: tuple = ()
+    # 0.6.3 F3：演练档在「组合未验证」之后继续照查其余门禁（Flow.explore_unverified）。test_item 为其余门禁
+    # 全部通过时的拟写入条目（测试档口径可建，仍不建）；test_reason 为其余门禁里第一条不通过的原因。
+    test_item: object = None
+    test_reason: str | None = None
 
 
 class SameTag(O.Stop):
@@ -194,6 +198,10 @@ class Flow:
         # 测试单最终日期（S-1-4 审核 #2）：`shift_dates(index, start, end) -> (start, end)`；在 order_fields 之后、
         # 任何依赖生效日的现查（标签 R8、资费、同标签查重）之前替换起止日期，拟写入值同用新日期。None 表示不平移。
         self.shift_dates = None
+        # 0.6.3 F3：只由演练档临时打开。组合未在已验证清单时不立即停，继续照查其余门禁，结果仍判不建
+        # （原因照旧「该类型尚未经真实回读验证」），另带回「不查组合清单时」的判定供汇总测试档口径可建数。
+        self.explore_unverified = False
+        self._unverified: set = set()
         if web is not None:
             columns = {"company": ("name_cn", "code", "id", "country_id"), "tag": ("name", "end"),
                        "tariff": ("company", "package", "price_plan", "unit", "version", "start", "end")}
@@ -297,6 +305,7 @@ class Flow:
                 if names[index] and names.count(names[index]) > 1:
                     results.append(Skip(index, policy_id, name, "同一申请内有重名条目，这几条都不建"))
                     continue
+                self._unverified.discard(index)
                 try:
                     item = self._plan_one(lookup, drafts, index, policy_id, mode, company)
                 except O.OutletConflict:
@@ -310,6 +319,13 @@ class Flow:
                     results.append(Skip(index, policy_id, name, "判定时读取或解析未确认，未建单"))
                 else:
                     results.append(Buildable(item, item.existing_same_tag))
+                if index in self._unverified:
+                    # 组合未验证照旧不建；其余门禁的结论只作测试档口径（F3）。
+                    self._unverified.discard(index)
+                    explored = results[-1]
+                    results[-1] = Skip(index, policy_id, name, UNVERIFIED_COMBINATION,
+                                       test_item=explored.item if isinstance(explored, Buildable) else None,
+                                       test_reason=None if isinstance(explored, Buildable) else explored.reason)
         if mode == "测试":
             seen = False
             for position, result in enumerate(results):
@@ -334,9 +350,10 @@ class Flow:
             values["start_date"], values["end_date"] = self.shift_dates(index, values["start_date"], values["end_date"])
         if mode == "测试" and not values["policy_name"].startswith(TEST_PREFIX):
             values["policy_name"] = TEST_PREFIX + values["policy_name"]
-        if mode != "测试":
-            O.require([values["policy_type"], values["benefit_type"]] in flow.get("verified_combinations", []),
-                      "该类型尚未经真实回读验证")
+        if mode != "测试" and [values["policy_type"], values["benefit_type"]] not in flow.get("verified_combinations", []):
+            if not (mode == "演练" and self.explore_unverified):
+                raise O.Stop(UNVERIFIED_COMBINATION)
+            self._unverified.add(index)
         O.x5_projection(values, config, inactive)  # 未登记控件的优惠字段在此停下
 
         # 本公司 / 本条前置：公司、标签、资费经网页只读现查（S-0-6）；照抄来源、节目包、同标签查重取政策表同公司历史。
@@ -687,8 +704,8 @@ def web_tags(lookup, context, names, end_date):
             raise Missing("本条标签不唯一")
         row, = rows
         tag_end = row.get(columns["end"])
-        O.require(isinstance(tag_end, str) and len(tag_end) >= 10, "本条缺标签结束日期", Missing)
-        O.require(latest <= O.calendar_date(tag_end[:10], "标签结束日期无效"), "政策结束日期晚于标签最晚结束日期（R8）")
+        O.require(isinstance(tag_end, str) and len(tag_end) >= 10, R8_TAG_END_UNKNOWN, Missing)
+        O.require(latest <= O.calendar_date(tag_end[:10], R8_TAG_END_INVALID), R8_TAG_END_EARLIER)
         selected.append(row["rowid"])
         created.append((name, row.get("ctime")))
         ends.append((name, tag_end[:10]))
@@ -697,6 +714,11 @@ def web_tags(lookup, context, names, end_date):
 
 
 IMAGE_SUFFIX = "_image"
+# R8 由明道云侧现查判定（0.6.3 F1、G669）：原因码带「R8」，演练产出与台账可直接看出。
+R8_TAG_END_UNKNOWN = "R8 标签结束日期查不到"
+R8_TAG_END_EARLIER = "R8 标签结束日期早于政策结束"
+R8_TAG_END_INVALID = "R8 标签结束日期无效"
+UNVERIFIED_COMBINATION = "该类型尚未经真实回读验证"
 
 
 def image_shadow_conflict(name, rows, columns, context):

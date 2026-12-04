@@ -106,7 +106,7 @@ class FakePipeline:
 
 
 def _validated(drafts, today):
-    """真实校验：与 service.build_engine 的 Pipeline(tag_dates={}) 同口径。"""
+    """真实校验：与 service.build_engine 的 Pipeline(tag_dates={}, tag_end_checked_downstream=True) 同口径。"""
     from qianshu import pipeline as P
     from qianshu import validate as V
     from qianshu.draft import DraftField, PackageRow, PolicyDraft
@@ -125,7 +125,8 @@ def _validated(drafts, today):
             packages=DraftField(value=[PackageRow(current_package="合成节目包")]),
             user_scope=DraftField(value="合成用户范围"), approval_url=DraftField(), approval_attachments=DraftField())
         policies.append(P._Policy(draft, (), {}))
-    results = V.validate_batch([(p.draft, P._facts(p.draft, {})) for p in policies], today=today)
+    # 0.6.3 F1：与真实装配同口径，R8 标签结束日期交给明道云侧（tag_end_checked_downstream=True）。
+    results = V.validate_batch([(p.draft, P._facts(p.draft, {}, True)) for p in policies], today=today)
     from dataclasses import replace
     return tuple(replace(p, draft=d, validation=r) for p, (d, r) in zip(policies, results, strict=True))
 
@@ -192,7 +193,7 @@ class FakeFlow:
     def _tags(self, lookup, context, names, end_date):
         self.tag_ends.append(end_date)
         if end_date > self.tag_end:
-            raise F.Missing("政策结束日期晚于标签最晚结束日期（R8）")
+            raise F.Missing(F.R8_TAG_END_EARLIER)
         return "[]", ((names[0], "2026-01-01 08:00:00"),), ((names[0], self.tag_end),)
 
     def ready(self):

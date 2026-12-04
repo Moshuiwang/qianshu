@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS replay_item (
     reason TEXT, compared TEXT NOT NULL, company TEXT, category TEXT NOT NULL,
     tags_total INTEGER NOT NULL, tags_available INTEGER NOT NULL, tags_unknown INTEGER NOT NULL,
     name_checked INTEGER NOT NULL, name_match INTEGER NOT NULL, same_tag TEXT NOT NULL,
+    parse_reasons TEXT NOT NULL DEFAULT '[]', mingdao_status TEXT NOT NULL DEFAULT 'not_run',
+    mingdao_reason TEXT, reason_side TEXT, buildable_test INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (application_id, item_key));
 CREATE TABLE IF NOT EXISTS replay_reset (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, note TEXT NOT NULL);
@@ -83,7 +85,9 @@ def _parse(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
 
-SCHEMA_VERSION = 4  # 060 未部署过，表结构变了就升版本、换新路径，不做迁移（审核 #1）
+# 表结构变了就升版本、换新路径，不做迁移（审核 #1）。5：replay_item 增加分层原因与测试档口径可建（0.6.3 F2、F3）；
+# 旧版本台账拒绝启动，部署改用新台账路径，旧台账保留只读备查。
+SCHEMA_VERSION = 5
 
 
 class LedgerVersionError(RuntimeError):
@@ -354,7 +358,8 @@ class Ledger:
         with self.tx() as db:
             db.execute("UPDATE replay_app SET status=?, country=?, failure=? WHERE application_id=?",
                        (status, country, failure, application_id))
-            db.executemany("INSERT OR REPLACE INTO replay_item VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            db.executemany("INSERT OR REPLACE INTO replay_item VALUES "
+                           "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            [(application_id, *item) for item in items])
 
     def replay_apps(self) -> list[sqlite3.Row]:

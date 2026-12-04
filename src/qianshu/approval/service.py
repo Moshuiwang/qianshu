@@ -226,8 +226,9 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     model = configured_model(load_model_config(env_file=env_file, config=config))
 
     def make_pipeline(on_review, day: date):
+        # 0.6.3 F1：R8 标签结束日期只由明道云侧现查判定（MingdaoAdapter 的 R8 核对），解析侧不再加占位。
         return Pipeline(model=model, tag_dates={}, sensitive_values=secrets[0], companies_file=companies_file,
-                        today=lambda: day, on_review=on_review)
+                        today=lambda: day, on_review=on_review, tag_end_checked_downstream=True)
 
     feishu = load_settings(env_file)
     transport = _Transport(feishu, None, time.time)
