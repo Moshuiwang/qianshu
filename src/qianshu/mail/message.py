@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 from email import policy
 from email.errors import MessageError
 from email.message import EmailMessage
@@ -14,12 +15,16 @@ _HEADERS = BytesHeaderParser(policy=policy.default)
 _PARSER = BytesParser(policy=policy.default)
 _MESSAGE_ID = re.compile(r"<[!-;=?-~]+>")
 _QUOTE_PREFIXES = (">", "＞")
-_ATTRIBUTION = re.compile(r"(?:On .+ wrote\s*:|.+写道\s*[:：])", re.IGNORECASE)
+# 任意「… wrote:」「…写道：」行都当作引文头（#221 审核 P2-2，更保守）。
+_ATTRIBUTION = re.compile(r"(?:.*\bwrote\s*[:：]|.+写道\s*[:：])", re.IGNORECASE)
 _DIVIDER = re.compile(
     r"(?:-{4,}|(?:-{2,}\s*)?(?:original message|(?:begin )?forwarded message|原始邮件|转发邮件)"
     r"\s*(?:-{2,}|[:：])?)",
     re.IGNORECASE,
 )
+# 2026-08 起回复客户端的格式（S-0-2 探针）：新写内容后跟一行「---- 回复的原邮件 ----」，
+# 其后整段为被回复的原文，不带「>」前缀。只认这一种写法，其余分隔线仍按引文前缀核对。
+_REPLY_ORIGINAL_DIVIDER = re.compile(r"-{2,}\s*回复的原邮件\s*-{2,}")
 _HEADER_FIELD = re.compile(r"[^\W\d_][\w-]*\s*[:：]")
 _UNKNOWN_DIVIDER = re.compile(r"(?:(?:[^\w\s]|_)\s*){3}")
 
@@ -43,6 +48,29 @@ def message_id(message: EmailMessage) -> str | None:
     # Python 3.12.3 展开冒号后的折行时会保留续行开头的空格或制表符。
     value = str(fields[0]).lstrip(" \t")
     return value if _MESSAGE_ID.fullmatch(value) else None
+
+
+def in_reply_to(message: EmailMessage) -> str | None:
+    """返回唯一的 In-Reply-To 目标；缺失、多值或格式不明时返回 None（#221 A1）。"""
+    fields = message.get_all("In-Reply-To", [])
+    if len(fields) != 1:
+        return None
+    found = _MESSAGE_ID.findall(str(fields[0]))
+    return found[0] if len(found) == 1 else None
+
+
+def sent_at(message: EmailMessage) -> datetime | None:
+    """按 Date 头返回 UTC 时刻；缺失、多值、无时区或不可解析时返回 None。"""
+    fields = message.get_all("Date", [])
+    if len(fields) != 1:
+        return None
+    try:
+        value = fields[0].datetime
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if value is None or value.tzinfo is None:
+        return None
+    return value.astimezone(timezone.utc)
 
 
 def is_reply(message: EmailMessage, request_id: str) -> bool:
@@ -214,6 +242,19 @@ def _plain_text(kind: str, content: str) -> str:
     return parser.get_text()
 
 
+def is_attachment(mime: EmailMessage) -> bool:
+    """该段（含 multipart 容器）标了 attachment 或带文件名（get_filename 能还原 RFC 2231 分段编码）。"""
+    return mime.get_content_disposition() not in {None, "inline"} or mime.get_filename() is not None
+
+
+def is_body_text(mime: EmailMessage) -> bool:
+    """正文用的文本段：text/plain 或 text/html，且不是附件。
+
+    正文读取与 060 附件判定共用这一个判定（#221 第三轮 D 项；第四轮起容器节点用 is_attachment）。
+    """
+    return mime.get_content_type() in {"text/plain", "text/html"} and not is_attachment(mime)
+
+
 def body_parts(mailbox: ReadOnlyMailbox, uid: int, raw_headers: bytes) -> tuple[tuple[str, str], ...]:
     """只读取正文用的文本段，跳过文件附件、转发邮件及内嵌资源。"""
     mime_sections: dict[str, bytes] = {"": raw_headers}
@@ -228,11 +269,7 @@ def body_parts(mailbox: ReadOnlyMailbox, uid: int, raw_headers: bytes) -> tuple[
         for section in _text_sections(mailbox.structure(uid), read_mime):
             mime = read_mime(section)
             kind = mime.get_content_type()
-            if (
-                kind not in {"text/plain", "text/html"}
-                or mime.get_content_disposition() not in {None, "inline"}
-                or mime.get_filename() is not None
-            ):
+            if not is_body_text(mime):
                 continue
             raw_body = mailbox.section(uid, section or "TEXT")
             raw_mime = mime_sections[section]
@@ -255,8 +292,12 @@ def request_text(parts: tuple[tuple[str, str], ...]) -> str:
     return ""
 
 
-def authored_reply(kind: str, content: str) -> str | None:
-    """提取本次回复文字。无法确认引文边界时返回 None。"""
+def authored_reply(kind: str, content: str, *, require_separator: bool = False) -> str | None:
+    """提取本次回复文字。无法确认引文边界时返回 None。
+
+    require_separator=True 时（060 判同意用，审核 #10），全文没有识别到分隔线、引文头或结构化引文，
+    也返回 None。
+    """
     structured_quote = False
     if kind == "text/html":
         parser = _HTMLText(authored_only=True)
@@ -275,6 +316,11 @@ def authored_reply(kind: str, content: str) -> str | None:
         stripped = line.strip()
         if stripped.startswith(_QUOTE_PREFIXES):
             return None
+        if _REPLY_ORIGINAL_DIVIDER.fullmatch(stripped):
+            return "\n".join(lines[:index]).strip()
+        if "回复的原邮件" in stripped or "转发的原邮件" in stripped:
+            # 含这类字样但写法不规范（全角破折号、与正文同行等），边界确定不了。
+            return None
         if _DIVIDER.fullmatch(stripped) or _ATTRIBUTION.fullmatch(stripped):
             # 连续分隔线可来自同一个 HTML 回复头（如 hr 紧接 Outlook 回复头）。
             for offset in range(index + 1, len(lines)):
@@ -292,4 +338,6 @@ def authored_reply(kind: str, content: str) -> str | None:
         # 不靠字段名的语言或拼写推断一个疑似回复头的归属。
         if _HEADER_FIELD.match(stripped) or _UNKNOWN_DIVIDER.match(stripped):
             return None
+    if require_separator and not structured_quote:
+        return None
     return "\n".join(lines)
