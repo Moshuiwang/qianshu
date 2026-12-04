@@ -14,7 +14,10 @@ EMAIL_MASK = "[邮箱已遮盖]"
 # 末轮（astra）：local 与 domain 放宽为「不含空白、<、>、@ 的任意字符」（含重音字母、中文域名），domain 至少一个点。
 # 另排除常见分隔标点（中英文逗号句号分号冒号顿号、括号、引号、竖线），避免吞掉紧跟的正文标点与表格边框。
 _STOP = r"\s<>@,;:，。；：、！？!?()（）\[\]{}\"'“”‘’|"
-_EMAIL = re.compile(rf"[^{_STOP}]+@[^{_STOP}.]+(?:\.[^{_STOP}.]+)+")
+# 中文正文与地址之间常不加空格：local 段另排除 CJK 统一汉字、CJK 标点与全角字符；domain 末段（TLD）只认 ASCII 字母
+# （至少 2 个，取到最长），前面各段可含非 ASCII。代价：中文 TLD（如 .中国）的地址不遮（README 已知残余）。
+_CJK = "\u3400-\u9fff\u3000-\u303f\uff00-\uffef"
+_EMAIL = re.compile(rf"[^{_STOP}{_CJK}]+@(?:[^{_STOP}.]+\.)+[A-Za-z]{{2,}}")
 
 
 def redact(text: str) -> str:
