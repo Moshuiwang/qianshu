@@ -110,6 +110,10 @@ def _required_fields(draft: PolicyDraft, errors: list[Finding]) -> None:
         errors.append(Finding("R5", "packages", "请申请人补充各行的当前节目包。"))
 
 
+# 标签最晚结束日期未提供时的 R8 结论；060 主路在明道云现查到标签结束日期后据此重判（S-1-4 审核 #1）。
+R8_TAG_DATE_UNKNOWN = "标签最晚结束日期尚未确认，请申请人补充。"
+
+
 def _validate_tags(
     draft: PolicyDraft, end: date | None, facts: ValidationFacts, errors: list[Finding],
 ) -> None:
@@ -135,7 +139,7 @@ def _validate_tags(
 
     latest_end = facts.latest_tag_end_date
     if latest_end is None:
-        errors.append(Finding("R8", "end_date", "标签最晚结束日期尚未确认，请申请人补充。"))
+        errors.append(Finding("R8", "end_date", R8_TAG_DATE_UNKNOWN))
     elif end is not None and end > latest_end:
         errors.append(Finding(
             "R8", "end_date", "政策结束日期晚于标签最晚结束日期，请申请人确认。",

@@ -922,7 +922,18 @@ def main(argv: list[str] | None = None) -> int:
                         help="按组销清的组成员：条目号、展示名指纹（恢复清单 members[].display_fp）与去向"
                              "（built 已建 / not_built 不建 / merged 合并）。")
     parser.add_argument("--reason", help="停写位置位 / 清除、销清移交或请求查重的原因（写入登记库）")
+    parser.add_argument("--approval", type=Path,
+                        help="060 主路档位私有文件（QIANSHU_APPROVAL_MODE 等）；与 --env-file、--mingdao-config "
+                             "一起单独启动新主路常驻服务。--trial-switches 只用于核对 050 开关未开。")
     args = parser.parse_args(argv)
+    if args.approval is not None:
+        others = (args.window_start, args.window_end, args.state, args.inject, args.mail, args.handoff_only,
+                  args.list_recovery, args.trial_publish_switches, args.trial_import_spend, args.trial_reconcile,
+                  args.business_env_file, args.raw_output_dir)
+        if any(value not in (None, False) for value in others):
+            parser.error("--approval 只与 --env-file、--mingdao-config、--companies-file、--trial-switches 一起使用。")
+        from .approval.service import main as approval_main
+        return approval_main(args)
     deploy = [name for name in ("trial_init_archive_ledger", "trial_halt", "trial_release_handoff",
                                 "trial_release_group", "trial_dedupe_request", "trial_dedupe_status")
               if getattr(args, name) is not None]
@@ -1015,31 +1026,16 @@ def main(argv: list[str] | None = None) -> int:
         try:
             from .feishu.handoff import HandoffService, MentionLog
 
-            args.mode_probe = None
             if args.trial_switches:
-                try:
-                    from .config import TrialModeProbe
-                    args.mode_probe = TrialModeProbe(args.trial_switches)
-                except Exception:
-                    # 首连后由审批监督线程重新读取，普通转交仍可启动。
-                    pass
+                # Trace #221（0.6.0）：050 试运行路径（收信冻结、分拣、出卡、审批子进程）不再装配，代码删除留到 W5。
+                print("050 试运行路径已停用，忽略 --trial-switches；060 主路用 --approval 单独启动。", file=sys.stderr)
             settings, path = load_handoff_settings(
                 args.env_file, for_listener=True, business_env_file=args.business_env_file,
                 mingdao_config=args.mingdao_config,
             )
             setup_logging({"FEISHU_APP_SECRET": settings.app_secret})
-            # 正常私有文件应在首连前确定档位；慢盘仍交给首连后的监督线程。
-            initial = args.mode_probe.values if args.mode_probe and args.mode_probe.done.wait(0.1) else None
-            if initial and initial["MAIL_TRIAL_RECEIVE_ENABLED"] == "true" and initial["MAIL_TRIAL_CARD_ENABLED"] == "false":
-                from .mail.trial import run_service
-                result = run_service(args, settings, path, lambda: initial) or 0
-            else:
-                with MentionLog.listening(path, settings) as store:
-                    service = HandoffService(store)
-                    if args.trial_switches:
-                        service.trial_runtime = (args, path)
-                        service.initial_trial_mode = "off" if initial and initial["MAIL_TRIAL_CARD_ENABLED"] == "false" else "starting"
-                    result = service.run() or 0
+            with MentionLog.listening(path, settings) as store:
+                result = HandoffService(store).run() or 0
             if result and __name__ == "__main__":
                 os._exit(result)
             return result

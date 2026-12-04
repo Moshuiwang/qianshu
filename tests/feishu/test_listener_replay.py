@@ -244,6 +244,8 @@ def test_invalid_plain_config_matches_v040(tmp_path, versions):
 @pytest.mark.parametrize("switches", [None, ("false", "false"), ("false", "true"),
                                       ("true", "false"), ("true", "true")])
 def test_production_switches_match_main(tmp_path, versions, switches, request):
+    if switches is not None:
+        pytest.skip("050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
     if switches and switches[1] == "true":
         from test_approval_runtime import ready, scenario, send
 

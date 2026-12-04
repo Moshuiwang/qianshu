@@ -34,9 +34,12 @@ from qianshu.draft import DraftField, OfferPolicyDraft, PolicyDraft
 from qianshu.mingdao.offer_fields import WEB_TYPES, web_value
 from qianshu.parse import _normalized_value, _read_options
 from qianshu.parse.benefits import (
-    BenefitCatalog, OFFER_FIELD_LABELS, _CHOICES, benefit_applicability, benefit_field_format,
-    duration_days, tariff_amount,
+    ADJUSTMENT_HINTS, BenefitCatalog, OFFER_FIELD_LABELS, TARGET_NORMALIZED_HINT, _CHOICES, benefit_applicability,
+    benefit_field_format, catalog_package, duration_days, load_benefit_catalog, tariff_amount,
 )
+from qianshu.parse.names import is_title_like, tag_policy_name
+from qianshu.parse.package_aliases import normalize_package_name
+from qianshu.parse.packages import ALIAS_HINT, EXPANDED_HINT, NORMALIZED_HINT, ROWS_HINT, _PARALLEL, _PLATFORM_SPLIT
 from qianshu.parse.evidence import Sources, intersect
 from qianshu.parse.names import _tag_boundary
 from qianshu.parse.package_levels import copy_for, decode_package_levels, unique_offer
@@ -1126,7 +1129,7 @@ def complete_number_in_source(value, quote, sources):
     return False
 
 
-def check_derivation(name, value, result, draft, declared, reason):
+def check_derivation(name, value, result, draft, declared, reason, catalog=None):
     dependencies = {
         "policy_type": ["user_tags"], "policy_name": ["user_tags"],
         "packages": ["benefit_type", "company", "start_date", "packages"],
@@ -1142,29 +1145,108 @@ def check_derivation(name, value, result, draft, declared, reason):
             evidence.extend(results[key]["evidence"])
     require(all(q in evidence for q in result["evidence"]), reason)
     original = result["statement"]["value"]
-    if name in ("policy_name", "policy_type"):
+    if name == "policy_type":
+        require(value == "定向政策" and original in (None, "定向政策"), reason)
+    elif name == "policy_name":
+        # #221 S-1-6：政策名取唯一标签，或去掉 _image 后的标签；原文「名称」是标题（含中文或空白）时按原文未写处理。
         tags = draft["user_tags"]["value"]
-        expected = "定向政策" if name == "policy_type" else (tags[0] if len(tags) == 1 else None)
-        require(value == expected and original in (None, expected), reason)
+        require(len(tags) == 1, reason)
+        allowed = (tags[0], tag_policy_name(tags[0]))
+        require(value in allowed and (original is None or original in allowed
+                                      or (is_title_like(original) and value == tag_policy_name(tags[0]))), reason)
     elif name == "packages":
-        require(isinstance(draft["scope"].get("has_title"), bool)
-                and isinstance(original, list) and len(original) == len(value), reason)
-        for source, row in zip(original, value, strict=True):
-            require(isinstance(source, dict) and source.keys() == row.keys(), reason)
-            current = row["current_package"]
-            gift = row["gift_package"]
-            require(source["current_package"] == current and receipt(gift), reason)
-            if draft["benefit_type"]["value"] == "赠送时长":
-                require(source["gift_package"] in (None, current, current + "_copy"), reason)
-            else:
-                require(receipt(source["gift_package"]) and source["gift_package"] + "_copy" == gift, reason)
+        require(isinstance(draft["scope"].get("has_title"), bool) and isinstance(original, list)
+                and isinstance(value, list), reason)
+        require(derived_packages_match(original, value, draft["benefit_type"]["value"], draft.get("hints") or []),
+                reason)
     elif name == "recharge_amount":
         if draft["amount_mode"]["value"] != "节目包资费" or original is not None:
             require(compact(value) == compact(original) and declared, reason)
     elif name == "after_offer_package":
-        require(original == value, reason)
+        # #221 S-1-6：到期目标包按受信表归一取名（catalog_package），与解析侧同一套查表。
+        catalog = load_benefit_catalog() if catalog is None else catalog
+        require(isinstance(original, str) and catalog_package(catalog, original) == value, reason)
     elif name == "company":
         require(original is None or original == value, reason)
+
+
+def _package_name_matches(raw, derived, hints, *, alias):
+    """解析侧查表的同一套命名规则重算（parse.packages.resolve_offer）：逐字、归一后完整名、剥一段平台前缀；
+    别名只在当前节目包位置，且须有解析侧留下的别名提示。查不实返回 False。"""
+    if not (receipt(raw) and receipt(derived)):
+        return False
+    key = normalize_package_name(raw)
+    if key and normalize_package_name(derived) == key:
+        return True
+    if "_" in derived and normalize_package_name(derived.split("_", 1)[1]) == key:
+        return True
+    return alias and ALIAS_HINT.format(raw=raw, name=derived) in hints
+
+
+def _expanded_names(raw):
+    """并列平台写法（「XA/XB Gold」）按平台展开为各平台名；不是并列写法返回 [raw]。"""
+    match = _PARALLEL.match(raw or "") if isinstance(raw, str) else None
+    if match is None:
+        return [raw]
+    platforms = [token for token in _PLATFORM_SPLIT.split(match.group(1)) if token]
+    if len(platforms) < 2 or len({t.casefold() for t in platforms}) != len(platforms):
+        return [raw]
+    return [f"{token} {match.group(2).strip()}" for token in platforms]
+
+
+def derived_packages_match(original, value, benefit_type, hints):
+    """#221 S-1-6：节目包派生值按解析侧同一套查表规则重算比对，不要求逐字相等。
+
+    申请所列每行按并列平台展开后依次对应派生行（申请行数可少于派生行数）；当前包按 `_package_name_matches`；
+    受赠包按归一后的名称比：赠送时长为「当前包_copy」且申请受赠包只能为空、当前包或其 _copy；其余类型为
+    「申请受赠包查得的基本包_copy」。派生行全部用完才算一致，任何一处对不上即拦。"""
+    if not isinstance(original, list) or not isinstance(value, list) or not original or not value:
+        return False
+    rows = iter(value)
+    for source in original:
+        if not (isinstance(source, dict) and set(source) == {"current_package", "gift_package"}):
+            return False
+        currents = _expanded_names(source["current_package"])
+        gifts = _expanded_names(source["gift_package"]) if source["gift_package"] is not None else [None]
+        # 与 parse.packages.expanded 同口径：当前包并列时受赠包须为空或同样并列且平台一一对应；当前包不并列时受赠包也不得并列。
+        if len(currents) > 1 and gifts == [None]:
+            gifts = [None] * len(currents)
+        if len(gifts) != len(currents):
+            return False
+        for raw_current, raw_gift in zip(currents, gifts, strict=True):
+            row = next(rows, None)
+            if not (isinstance(row, dict) and set(row) == {"current_package", "gift_package"}):
+                return False
+            current, gift = row["current_package"], row["gift_package"]
+            if not (_package_name_matches(raw_current, current, hints, alias=True) and receipt(gift)):
+                return False
+            gift_key = normalize_package_name(gift)
+            if not gift_key.endswith("_copy"):
+                return False
+            if benefit_type == "赠送时长":
+                same = {normalize_package_name(n) for n in (current, raw_current, source["current_package"]) if n}
+                same |= {key + "_copy" for key in set(same)}
+                if raw_gift is not None and normalize_package_name(raw_gift) not in same:
+                    return False
+                if gift_key != normalize_package_name(current) + "_copy":
+                    return False
+            else:
+                base = gift[:len(gift) - len("_copy")] if gift.lower().endswith("_copy") else None
+                if not (raw_gift is not None and base and _package_name_matches(raw_gift, base, hints, alias=False)):
+                    return False
+    return next(rows, None) is None
+
+
+_PARSE_HINT_TEMPLATES = tuple(
+    re.compile("^" + re.escape(template).replace(r"\{raw\}", ".+").replace(r"\{name\}", ".+")
+               .replace(r"\{names\}", ".+").replace(r"\{count\}", "[0-9]+") + "$")
+    for template in (ROWS_HINT, EXPANDED_HINT, ALIAS_HINT, NORMALIZED_HINT, TARGET_NORMALIZED_HINT))
+
+
+def parse_adjustments(hints):
+    """#221 S-1-6：解析侧留下的「自动调整」类提示（固定文案或带包名的模板）。其余提醒不并入。"""
+    return [hint for hint in hints or () if isinstance(hint, str)
+            and (hint in ADJUSTMENT_HINTS or any(p.fullmatch(hint) for p in _PARSE_HINT_TEMPLATES))]
 
 
 def verify_company_inputs(draft, sources, owners, snapshot, country):
@@ -1328,6 +1410,8 @@ def order_fields(draft, sources, owners, today, options_data):
             "触发次数、多买多送或生效倍数须人工确认")
     excerpts, hints = order_evidence(values, fields_in, draft, sources, owners, options_data)
     adjustments.extend(hints)
+    # #221 S-1-6：解析侧新增的提示（政策名取自标签、罚停留空、节目包归一 / 展开 / 别名等）并入「自动调整」。
+    adjustments.extend(hint for hint in parse_adjustments(draft.get("hints")) if hint not in adjustments)
     original = calendar_date(values["start_date"], "草稿开始日期无效")
     effective = effective_start_date(original, today)
     require(effective.isoformat() <= values["end_date"], "开始日期调整后晚于结束日期")

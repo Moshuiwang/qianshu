@@ -111,6 +111,7 @@ def toast(case, n, text):
     return ("toast", [str(n), text]) in [(k, v) for k, v, _ in observations(case)]
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 def test_cli_healthy_click_flood_and_parent_death(tmp_path, baseline_handoffs):
     """健康档：G475 即时核验、G463 异步改写原卡、G470 洪峰后群 @，以及守望者运维四条。"""
     expected, baseline_delay = baseline_handoffs
@@ -155,6 +156,7 @@ FAULT_CLASSES = {
 }
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 @pytest.mark.parametrize("fault", list(FAULT_CLASSES))
 def test_cli_approval_fault_disables_without_touching_handoff(tmp_path, baseline_handoffs, fault):
     case = scenario(tmp_path, "first", fault)
@@ -325,6 +327,7 @@ def test_g475_private_window_cap(tmp_path):
         trial_config(path, approval=True)
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 def test_cli_cards_interrupt_removes_dirty_marker(tmp_path):
     # G588：出卡档 INT 停机，父进程须等审批子进程收尾并回收，收信线程正常关库后删掉 .dirty。
     case = scenario(tmp_path, "first", "slow_stop")
