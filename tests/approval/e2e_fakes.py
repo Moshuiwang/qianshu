@@ -92,14 +92,42 @@ class FakePipeline:
     def __init__(self):
         self.specs: dict[str, list[Spec]] = {}
         self.calls = 0
+        # True：policies 用真实 pipeline._Policy + 真实校验器（validate_batch，tag_dates={} 与真实装配一致）。
+        self.real_validate = False
 
     def make(self, on_review, today):
         def run(application):
             self.calls += 1
             [specs] = [v for k, v in self.specs.items() if k.strip() == application.text.strip()]
             drafts = [_Draft(i, spec, application.text) for i, spec in enumerate(specs)]
-            on_review(drafts, tuple(_Policy(d) for d in drafts), False)
+            policies = (_validated(drafts, today) if self.real_validate else tuple(_Policy(d) for d in drafts))
+            on_review(drafts, policies, False)
         return run
+
+
+def _validated(drafts, today):
+    """真实校验：与 service.build_engine 的 Pipeline(tag_dates={}) 同口径。"""
+    from qianshu import pipeline as P
+    from qianshu import validate as V
+    from qianshu.draft import DraftField, PackageRow, PolicyDraft
+
+    policies = []
+    for d in drafts:
+        s = d.spec
+        draft = PolicyDraft(
+            policy_name=DraftField(value=s.name), maintain_mutual_exclusion_group=DraftField(value="是"),
+            company=DraftField(value="合成公司"), policy_type=DraftField(value="定向政策"),
+            start_date=DraftField(value=s.start), end_date=DraftField(value=s.end),
+            benefit_type=DraftField(value="赠送时长"), trigger_once=DraftField(value="否"),
+            cancel_on_downgrade=DraftField(value="否"), recharge_days=DraftField(value=30),
+            gift_days=DraftField(value=3), repeat_bonus=DraftField(value="否"),
+            effective_multiplier=DraftField(value=1), user_tags=DraftField(value=[s.name]),
+            packages=DraftField(value=[PackageRow(current_package="合成节目包")]),
+            user_scope=DraftField(value="合成用户范围"), approval_url=DraftField(), approval_attachments=DraftField())
+        policies.append(P._Policy(draft, (), {}))
+    results = V.validate_batch([(p.draft, P._facts(p.draft, {})) for p in policies], today=today)
+    from dataclasses import replace
+    return tuple(replace(p, draft=d, validation=r) for p, (d, r) in zip(policies, results, strict=True))
 
 
 class _Api:
@@ -138,6 +166,11 @@ class FakeFlow:
         self.calls: list[tuple] = []
         self.forbidden: list[str] = []
         self.tag_ends: list[str] = []
+        self.tag_end = "2099-12-31"           # 现查标签表的结束日期
+        self.tariff_until: str | None = None  # 资费行生效截止日（None 不查资费）
+        self.tariff_dates: list[str] = []
+        self.shift_dates = None
+        self.login_ok = True
         self._next = 0
 
     def __getattr__(self, name):
@@ -158,9 +191,14 @@ class FakeFlow:
 
     def _tags(self, lookup, context, names, end_date):
         self.tag_ends.append(end_date)
-        if end_date > "2099-12-31":
+        if end_date > self.tag_end:
             raise F.Missing("政策结束日期晚于标签最晚结束日期（R8）")
-        return "[]", ((names[0], "2026-01-01 08:00:00"),)
+        return "[]", ((names[0], "2026-01-01 08:00:00"),), ((names[0], self.tag_end),)
+
+    def ready(self):
+        """登录有效性（审核 #5b）：login_ok 为 False 时模拟会话失效且重登一次未成功。"""
+        self.calls.append(("ready",))
+        return self.login_ok
 
     def _same(self, api, record_id, cell, actual, spec, item):
         return actual == cell["value"]
@@ -176,20 +214,32 @@ class FakeFlow:
                 results.append(F.Skip(index, draft["policy_id"], name, "本公司缺该类型历史政策"))
                 continue
             start = max(date.fromisoformat(draft["start_date"]), today).isoformat()
-            if start > draft["end_date"]:
+            end = draft["end_date"]
+            if start > end:
                 results.append(F.Skip(index, draft["policy_id"], name, "开始日期调整后晚于结束日期"))
                 continue
-            self.tag_lookup(None, None, [name], draft["end_date"])
+            try:
+                # 与 Flow._plan_one 同序：先换成测试单最终日期，再做依赖生效日的现查（标签、资费）。
+                if mode == "测试" and self.shift_dates is not None:
+                    start, end = self.shift_dates(index, start, end)
+                found = self.tag_lookup(None, None, [name], end)
+                if self.tariff_until is not None:
+                    self.tariff_dates.append(start)
+                    if start > self.tariff_until:
+                        raise F.Missing("本条资费行查不到或不唯一")
+            except F.Missing as error:
+                results.append(F.Skip(index, draft["policy_id"], name, str(error)))
+                continue
             if self._api(None).find(name):
                 results.append(F.Skip(index, draft["policy_id"], name, "平台已有同名记录，未建单"))
                 continue
-            cells = (("c_name", name), ("c_start", start), ("c_end", draft["end_date"]), ("c_url", F.APPROVAL_PENDING))
+            cells = (("c_name", name), ("c_start", start), ("c_end", end), ("c_url", F.APPROVAL_PENDING))
             item = F.Item(index=index, policy_id=draft["policy_id"], name=name, company=company, mode=mode,
                           controls=tuple({"controlId": c, "type": 2, "value": v} for c, v in cells), preview=(),
-                          values={"policy_name": name, "start_date": start, "end_date": draft["end_date"],
+                          values={"policy_name": name, "start_date": start, "end_date": end,
                                   "policy_type": "定向政策", "benefit_type": "赠送时长"},
                           approval_control="c_url", tag_created=((name, "2026-01-01 08:00:00"),),
-                          tags=(("tag-row", name),),
+                          tags=(("tag-row", name),), tag_ends=tuple(found[2]) if len(found) > 2 else (),
                           # 与 create_order.order_fields 同口径：正文没写互斥组时按默认填是并记自动调整（R7）。
                           adjustments=() if draft.get("maintain_mutual_exclusion_group") else ("互斥组按默认填是",))
             if mode == "测试" and seen:

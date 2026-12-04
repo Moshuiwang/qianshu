@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -28,7 +29,8 @@ from .flow import WHOLE
 from .parsing import PipelineParser
 from .ports import (
     ArchiveBatch, ArchiveOutcome, Built, Comparison, Created, DailyParseLimit, Deleted, DrillSummary, Failed,
-    FieldComparison, Link, MailboxRebuilt, Match, Mismatch, Mode, NotApproved, NotBuilt, NotFound, Parsed, Plan,
+    FieldComparison, Link, LoginDown, MailboxRebuilt, Match, Mismatch, Mode, NotApproved, NotBuilt, NotFound, Parsed,
+    Plan, RoundsFailing, RoundsRecovered,
     PlanItem, ReadFailing, ReadRecovered, ResultUnknown, StopWrite, TagInfo, TestDeleteResult, Unknown, name_key,
     shift_to_today,
 )
@@ -120,9 +122,40 @@ def _ctime(value: Any) -> datetime | None:
         return None
 
 
-def _precheck(ref: Any, mode: Mode) -> str | None:
+def _tag_end(result: Any) -> date | None:
+    """Flow 现查标签成功时带回的结束日期，取最晚一条（与 pipeline `_facts` 同口径）；拿不到返回 None。"""
+    ends = getattr(getattr(result, "item", None), "tag_ends", ()) or ()
+    try:
+        dates = [date.fromisoformat(str(end)[:10]) for _, end in ends]
+    except (TypeError, ValueError):
+        return None
+    return max(dates) if dates else None
+
+
+def _recheck_r8(policy: Any, result: Any, today: date) -> Any:
+    """审核 #1：真实管线解析时没有标签日期（tag_dates={}），定向政策一律带「标签最晚结束日期尚未确认」。
+    明道云现查标签成功后，用现查到的结束日期重新校验；现查失败或拿不到日期即保留原结论（照旧拦）。"""
+    from .. import validate as V
+
+    try:
+        unknown = any(e.rule == "R8" and e.field == "end_date" and e.reason == V.R8_TAG_DATE_UNKNOWN
+                      for e in policy.parsing_errors())
+    except Exception:
+        return policy
+    latest = _tag_end(result) if unknown else None
+    if latest is None:
+        return policy
+    try:
+        _, rechecked = V.validate_draft(policy.draft, today=today, facts=V.ValidationFacts(latest_tag_end_date=latest))
+        return replace(policy, validation=rechecked)
+    except Exception:
+        return policy
+
+
+def _precheck(ref: Any, mode: Mode, result: Any = None, today: date | None = None) -> str | None:
     """pipeline 校验结果（与 050 出卡同口径）：校验未完成、解析错误或待确认字段即不建。测试档目标是历史申请，
-    校验以真实当天判日期会全部过期，故测试档只用 Flow 的建单门禁（R1 按原始日期、R8 按平移后日期）。"""
+    校验以真实当天判日期会全部过期，故测试档只用 Flow 的建单门禁（R1 按原始日期、R8 按平移后日期）。
+    R8 的标签日期按 Flow 现查结果重判（审核 #1）。"""
     if mode is Mode.TEST:
         return None
     policy = getattr(ref, "policy", None)
@@ -130,6 +163,8 @@ def _precheck(ref: Any, mode: Mode) -> str | None:
         return None
     if policy.validation is None:
         return "校验未完成，字段不全或不确定"
+    if today is not None:
+        policy = _recheck_r8(policy, result, today)
     try:
         errors = [e.field for e in policy.parsing_errors()]
         uncertain = list(policy.draft.uncertain_fields())
@@ -147,6 +182,11 @@ class MingdaoAdapter:
     def __init__(self, flow: Any) -> None:
         self.flow = flow
         self._hits: dict[str, set[str]] = {}
+
+    def ready(self) -> bool:
+        """明道云登录有效性（审核 #5b）：Flow 没有 ready 时视为可用。"""
+        check = getattr(self.flow, "ready", None)
+        return True if check is None else bool(check())
 
     # ---- 判定 ----
     def plan(self, drafts, mode, country, today, original_dates=()) -> Plan:
@@ -167,14 +207,14 @@ class MingdaoAdapter:
             basis = min(date.fromisoformat(start) for start, _ in originals)
         else:
             basis = today
-        with self._clock(basis), self._shifted_tags(mode, originals, today), self._drill_dedupe(mode):
+        with self._clock(basis), self._shift_hook(mode, originals, today), self._drill_dedupe(mode):
             results = list(self.flow.plan(export, MODE_NAMES[mode], country))
         if len(results) != len(refs):
             return Plan(tuple(self._blocked(i, r, "建单判定条数与草稿不一致，未建单") for i, r in enumerate(refs)),
                         country)
         items = []
         for index, (ref, result) in enumerate(zip(refs, results, strict=True)):
-            blocked = _precheck(ref, mode)
+            blocked = _precheck(ref, mode, result, basis)
             if isinstance(result, F.Buildable) and blocked is None:
                 items.append(self._buildable(index, ref, result, mode, country, today, originals))
             else:
@@ -202,10 +242,10 @@ class MingdaoAdapter:
         shift = start = end = None
         if mode is Mode.TEST:
             start, end = originals[index]
-            if item.values.get("start_date") != start or item.values.get("end_date") != end:
-                return self._blocked(index, ref, "测试单平移基准与草稿原始日期不一致，未建单")
             new_start, new_end, shift = shift_to_today(start, end, today)
-            item = self._shift(item, new_start, new_end)
+            # Flow 已在全部现查之前换成平移后的日期（审核 #2）；拟写入值不是平移后日期即不建。
+            if item.values.get("start_date") != new_start or item.values.get("end_date") != new_end:
+                return self._blocked(index, ref, "测试单日期未按平移后日期判定，未建单")
         values = {k: v for k, v in item.values.items()}
         if mode is not Mode.DRYRUN:
             values.update({_WRITTEN: [dict(cell) for cell in item.controls], _TAGS: [list(t) for t in item.tags],
@@ -220,19 +260,6 @@ class MingdaoAdapter:
             existing_same_tag=tuple(tuple(e) for e in result.existing_same_tag), draft_index=index,
             adjustments=tuple(getattr(item, "adjustments", ()) or ()))
 
-    def _shift(self, item, start: str, end: str):
-        from ..mingdao import create_order as O
-
-        controls = self.flow.draft_controls
-        fields = self.flow.config["fields"]
-        cells = []
-        for cell in item.controls:
-            for key, value in (("start_date", start), ("end_date", end)):
-                if cell["controlId"] == controls.get(key):
-                    cell = {**cell, "value": O.draft_cell(value, fields[cell["controlId"]])}
-            cells.append(cell)
-        return replace(item, controls=tuple(cells), values={**item.values, "start_date": start, "end_date": end})
-
     @contextmanager
     def _clock(self, day: date):
         original = self.flow.clock
@@ -244,29 +271,26 @@ class MingdaoAdapter:
             self.flow.clock = original
 
     @contextmanager
-    def _shifted_tags(self, mode: Mode, originals, today: date):
-        """测试档：R8 用平移后的结束日期现查标签；同一原始结束日期对应多个平移结果时不猜，本条不建。"""
+    def _shift_hook(self, mode: Mode, originals, today: date):
+        """测试档（G622、审核 #2）：Flow 在 order_fields 之后、任何依赖生效日的现查（标签 R8、资费）之前，
+        把本条起止日期整体平移到今天起算；本条日期不是登记的原始日期即不建。"""
         if mode is not Mode.TEST:
             yield
             return
         from ..mingdao import flow as F
 
-        ends: dict[str, set[str]] = {}
-        for start, end in originals:
-            ends.setdefault(end, set()).add(shift_to_today(start, end, today)[1])
-        original = self.flow.tag_lookup
+        def shift(index, start, end):
+            if not (0 <= index < len(originals)) or (start, end) != tuple(originals[index]):
+                raise F.Missing("测试单平移基准与草稿原始日期不一致，未建单")
+            new_start, new_end, _ = shift_to_today(start, end, today)
+            return new_start, new_end
 
-        def lookup(lk, context, names, end_date):
-            shifted = ends.get(end_date, set())
-            if len(shifted) != 1:
-                raise F.Missing("测试单平移后结束日期无法唯一确定")
-            return original(lk, context, names, next(iter(shifted)))
-
-        self.flow.tag_lookup = lookup
+        original = getattr(self.flow, "shift_dates", None)
+        self.flow.shift_dates = shift
         try:
             yield
         finally:
-            self.flow.tag_lookup = original
+            self.flow.shift_dates = original
 
     @contextmanager
     def _drill_dedupe(self, mode: Mode):
@@ -434,6 +458,39 @@ def _field(draft: Any, name: str) -> str | None:
 
 # ---------------------------------------------------------------- 存档
 
+_COLUMN_LINE = re.compile(r"([^：:\r\n]+)[：:][ \t]*([^\r\n]*)")
+
+
+def archive_columns(parsed: Any, body: str):
+    """存档五列（活动周期、每个标签的用户数、政策内容、使用场景、标签名称）只取本条原文段内带列名的单行值。
+    审核 #4：某列的值之后、下一个列名之前（含末列之后）还有非空行时，无法确定它属于哪一列，存档失败、整批不建；
+    不做续行拼接。缺列、重复列或空值同样失败。"""
+    from ..draft import SourceExcerpt
+    from ..feishu.archive import _FIELDS, ArchivePolicy
+
+    span = parsed.source_span
+    if not span or not 0 <= span[0] < span[1] <= len(body):
+        raise ValueError
+    groups, group, started = [], {}, False
+    for line in re.finditer(r"[^\r\n]+", body[span[0]:span[1]]):
+        text = line[0]
+        match = _COLUMN_LINE.fullmatch(text)
+        field = match[1].strip() if match else None
+        if field in _FIELDS:
+            if field in group or not match[2].strip():
+                raise ValueError
+            group[field] = SourceExcerpt(text=match[2], start=span[0] + line.start() + match.start(2))
+            started = True
+            if set(group) == set(_FIELDS):
+                groups.append(group)
+                group = {}
+        elif started and text.strip():
+            raise ValueError
+    if group or not groups:
+        raise ValueError
+    return ArchivePolicy(parsed.policy_type.value, tuple(groups))
+
+
 class ArchiveAdapter:
     """ArchivePort → feishu.archive.publish。结果原样映射：Failed 为确证未写，Unknown 为可能已写、不得重做。"""
 
@@ -449,7 +506,6 @@ class ArchiveAdapter:
 
     def publish(self, batch: ArchiveBatch, test: bool):
         from ..feishu import archive as A
-        from ..mail.trial_cards import archive_policy
 
         refs: dict[int, Any] = {}
         for item in batch.items:
@@ -460,7 +516,7 @@ class ArchiveAdapter:
         try:
             if not refs or country is None:
                 raise ValueError
-            policies = tuple(archive_policy(refs[index].parsed, batch.application_text) for index in sorted(refs))
+            policies = tuple(archive_columns(refs[index].parsed, batch.application_text) for index in sorted(refs))
         except Exception:
             return Failed("存档材料不完整（缺带列名的原文段落），本批不建")
         material = A.PublishBatch(
@@ -570,13 +626,14 @@ class ReportAdapter:
                 notes = dict(shift_days=event.shift_days, original_start=event.original_start or "",
                              original_end=event.original_end or "", adjustments=tuple(event.adjustments))
                 if event.test:
-                    return R.TestOrder(name=event.name, created=True, url=url, deleted=None, **notes)
-                return R.Created(items=(R.CreatedItem(event.name, url),),
-                                 archive_url=self._archives.get(event.application_id, ""), reply=event.authored or "",
-                                 **notes)
+                    return R.TestOrder(name=event.name, created=True, url=url, deleted=None,
+                                       record_id=event.record_id, **notes)
+                # 审核 #7：群消息不带审批原文（可能含称呼、人名），只写固定文案「已判同意」。
+                return R.Created(items=(R.CreatedItem(event.name, url, event.record_id),),
+                                 archive_url=self._archives.get(event.application_id, ""), approved=True, **notes)
             case NotBuilt():
                 return R.Unbuilt(items=tuple(R.UnbuiltItem(name, reason) for name, reason in event.reasons),
-                                 reply=event.authored or "", notify=self._notify(event))
+                                 approved=event.authored is not None, notify=self._notify(event))
             case ResultUnknown():
                 lookup = event.lookup or "unknown"
                 if lookup.startswith("found:"):
@@ -586,11 +643,12 @@ class ReportAdapter:
                 return R.ResultUnknown(stage="建单", name=event.name, detail=detail)
             case StopWrite():
                 return R.WrongWriteHalt(name=event.name, url=self.record_url(event.record_id),
-                                        mismatched=tuple(event.fields))
+                                        mismatched=tuple(event.fields), record_id=event.record_id)
             case TestDeleteResult():
                 deleted = event.outcome == "deleted"
                 return R.TestOrder(name=event.name, created=True, url=self.record_url(event.record_id),
-                                   deleted=deleted, reason="" if deleted else (event.reason or "删除结果未知"))
+                                   deleted=deleted, reason="" if deleted else (event.reason or "删除结果未知"),
+                                   record_id=event.record_id)
             case NotApproved():
                 return R.NotApproved(reason=event.reason)
             case ReadFailing():
@@ -603,6 +661,12 @@ class ReportAdapter:
                 return R.ParseLimitExceeded(day=event.day, limit=event.limit)
             case DrillSummary():
                 return drill_summary(event.stats)
+            case LoginDown():
+                return R.LoginDown()
+            case RoundsFailing():
+                return R.RoundsFailing(event.count)
+            case RoundsRecovered():
+                return R.RoundsRecovered(event.count)
         raise TypeError("未登记的主路事件")
 
     def _notify(self, event: NotBuilt) -> bool:

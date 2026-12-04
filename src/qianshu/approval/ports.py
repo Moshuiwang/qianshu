@@ -353,8 +353,26 @@ class DrillSummary:
     stats: Mapping[str, Any]
 
 
+@dataclass(frozen=True)
+class LoginDown:
+    """明道云登录失效且重登一次未成功（审核 #5b）：同意回复不占用，下一轮重试；同一次失效只报一次。"""
+
+
+@dataclass(frozen=True)
+class RoundsFailing:
+    """连续若干轮非邮箱类异常（Fable P2）。"""
+
+    count: int
+
+
+@dataclass(frozen=True)
+class RoundsRecovered:
+    count: int
+
+
 Event = Union[Built, NotBuilt, ResultUnknown, StopWrite, TestDeleteResult, ArchiveOutcome,
-              NotApproved, ReadFailing, ReadRecovered, MailboxRebuilt, DailyParseLimit, DrillSummary]
+              NotApproved, ReadFailing, ReadRecovered, MailboxRebuilt, DailyParseLimit, DrillSummary,
+              LoginDown, RoundsFailing, RoundsRecovered]
 
 
 class ReportPort(Protocol):

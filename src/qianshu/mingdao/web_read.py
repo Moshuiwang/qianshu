@@ -81,6 +81,8 @@ class WebReader:
                 raise Incomplete("网页只读响应未确认") from None
             if not (200 <= response.status_code < 300 and isinstance(payload, dict) and payload.get("state") == 1):
                 raise Incomplete("网页只读响应未确认")
+            # 用（可能刷新后的）会话读成功：下次失效时可再重登一次。重登失败或重登后仍 401 则保持已用，不做第二次。
+            self.relogged = False
             return payload.get("data")
         raise LoginExpired("明道云网页登录失效")
 

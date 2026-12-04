@@ -1,0 +1,237 @@
+"""S-1-4 审核修复（astra 7 项 + Fable 追加）。合成数据，不连任何真实系统；每项先在 318c648 上判红。"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from pathlib import Path
+from threading import Event
+
+import pytest
+from approval_fakes import T0
+from e2e_fakes import CONFIGURATOR, E2E, Spec
+
+from qianshu.approval import service as S
+from qianshu.approval.adapters import ArchiveAdapter, ReportAdapter, record_url_factory
+from qianshu.approval.ports import RoundsFailing, RoundsRecovered, StopWrite
+from qianshu.config import Config
+from qianshu.feishu import report as R
+from qianshu.feishu.report import Reporter
+
+FUTURE = dict(start="2026-12-20", end="2027-01-20")
+AT = f'<at user_id="{CONFIGURATOR[0]}">'
+
+
+@pytest.fixture
+def e2e(tmp_path):
+    world = E2E(tmp_path)
+    yield world
+    world.ledger.close()
+
+
+def _live(e2e, *specs, reply="同意"):
+    e2e.application("<a1@example.org>", list(specs))
+    e2e.mail.reply("<r1@example.com>", "<a1@example.org>", reply)
+
+
+# ---------------------------------------------------------------- 1. R8：用现查标签日期重判（真实校验器）
+
+def test_r8_real_validator_tag_valid_builds(e2e):
+    e2e.pipeline.real_validate = True
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    e2e.run()
+    assert e2e.flow.count("create") == 1
+    assert e2e.messages("已建单 1 条")
+
+
+def test_r8_real_validator_tag_expired_not_built(e2e):
+    e2e.pipeline.real_validate = True
+    e2e.flow.tag_end = "2027-01-01"            # 标签截止日早于政策结束日
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    e2e.run()
+    assert e2e.flow.count("create") == 0
+    assert e2e.messages("XA_gold：")          # 现查标签判 R8 不建，逐条公告
+
+
+def test_r8_real_validator_without_live_tag_date_stays_blocked(e2e):
+    e2e.pipeline.real_validate = True
+    e2e.flow.tag_lookup = lambda lk, ctx, names, end: ("[]", ((names[0], "2026-01-01 08:00:00"),))   # 现查不给日期
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    e2e.run()
+    assert e2e.flow.count("create") == 0
+    assert e2e.messages("字段不全或不确定")
+
+
+# ---------------------------------------------------------------- 2. 测试单：先定最终日期，再查资费与标签
+
+def test_test_mode_tariff_checked_on_shifted_start(e2e):
+    e2e.mode, e2e.targets, e2e.live_since = "test", ("<r1@example.com>",), None
+    e2e.flow.tariff_until = "2026-06-30"       # 原开始日 2026-06-01 有效，今天已失效
+    _live(e2e, Spec("XA_gold"))
+    e2e.run()
+    today = e2e.clock().date().isoformat()
+    assert e2e.flow.tariff_dates == [today]
+    assert e2e.flow.count("create") == 0 and e2e.publish.calls == []
+    assert e2e.messages("资费")
+
+
+def test_test_mode_tag_r8_on_shifted_end(e2e):
+    e2e.mode, e2e.targets, e2e.live_since = "test", ("<r1@example.com>",), None
+    _live(e2e, Spec("XA_gold"))
+    e2e.run()
+    assert e2e.flow.tag_ends == [(e2e.clock().date() + timedelta(days=29)).isoformat()]
+    assert e2e.flow.count("create") == 1
+
+
+# ---------------------------------------------------------------- 4. 存档五列遇多行即失败
+
+def test_archive_multiline_column_fails_whole_batch(e2e):
+    text = ("合成申请\n政策 1\n活动周期：2026-12-20 至 2027-01-20\n每个标签的用户数：100\n"
+            "政策内容：充值 30 天送 3 天\n仅限首次充值\n使用场景：合成场景\n标签名称：XA_gold\n")
+    e2e.pipeline.specs[text] = [Spec("XA_gold", **FUTURE)]
+    e2e.mail.application("<a1@example.org>", text)
+    e2e.mail.reply("<r1@example.com>", "<a1@example.org>")
+    e2e.run()
+    assert e2e.publish.calls == [] and e2e.flow.count("create") == 0
+    [message] = e2e.messages("存档失败，本批不建")
+    assert message.startswith(AT)
+
+
+def test_archive_trailing_line_after_last_column_fails(e2e):
+    text = ("合成申请\n政策 1\n活动周期：2026-12-20 至 2027-01-20\n每个标签的用户数：100\n"
+            "政策内容：充值 30 天送 3 天\n使用场景：合成场景\n标签名称：XA_gold\n仅限首次充值\n")
+    e2e.pipeline.specs[text] = [Spec("XA_gold", **FUTURE)]
+    e2e.mail.application("<a1@example.org>", text)
+    e2e.mail.reply("<r1@example.com>", "<a1@example.org>")
+    e2e.run()
+    assert e2e.flow.count("create") == 0 and e2e.messages("存档失败，本批不建")
+
+
+# ---------------------------------------------------------------- 5. 登录态过期
+
+def test_login_down_before_claim_then_recovers(e2e):
+    """5b：登录失效期间来的同意回复不占用，只报一次「明道云登录失效」并 @；恢复后下一轮正常建单。"""
+    e2e.flow.login_ok = False
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    e2e.run(times=2)
+    assert e2e.pipeline.calls == 0 and e2e.flow.count("create") == 0
+    assert not e2e.ledger.application_claimed("live", "<a1@example.org>")
+    [alert] = e2e.messages("明道云登录失效")
+    assert alert.startswith(AT)
+    e2e.flow.login_ok = True
+    e2e.run()
+    assert e2e.flow.count("create") == 1 and e2e.messages("已建单 1 条")
+    assert len(e2e.messages("明道云登录失效")) == 1
+
+
+def test_session_reads_state_file_each_time_and_refreshes_outlets(tmp_path):
+    """5a：会话每次现读；换了会话文件后新值登记进出口比对（群汇报含新会话值即拦）。"""
+    state = tmp_path / "state.json"
+    state.write_text("old-session-value-0001")
+    session = S.MingdaoSession(state, "cookie", read=lambda path, name: Path(path).read_text())
+    sent = []
+    reporter = Reporter(sent.append, CONFIGURATOR, Config({}))
+    archive = ArchiveAdapter(Config({}))
+    holder = [()]
+    session.listeners.append(lambda: S.refresh_outlets(holder, tuple(session.seen), reporter, archive))
+    assert session.token() == "old-session-value-0001"
+    state.write_text("new-session-value-0002")
+    assert session.token() == "new-session-value-0002"
+    assert "new-session-value-0002" in holder[0] and "new-session-value-0002" in archive.sensitive
+    assert reporter.guard.blocked("链接 https://x.invalid/?s=new-session-value-0002")
+    assert reporter.report(R.NotApproved("含 new-session-value-0002")) == "sent"
+    assert "new-session-value-0002" not in sent[0]
+
+
+def test_session_relogin_failure_raises():
+    session = S.MingdaoSession(Path("/nonexistent"), "cookie", read=lambda p, n: "x", login=lambda: False)
+    with pytest.raises(RuntimeError):
+        session.relogin()
+
+
+# ---------------------------------------------------------------- 6. 停写告警不被凭据门禁吞掉
+
+def test_stop_write_alert_delivered_when_link_hits_credential_guard():
+    app = "syntheticApp123456"
+    cfg = Config(dict(MINGDAO_APP_ID=app, MINGDAO_WORKSHEET_ID="sheet", MINGDAO_BASE_URL="https://example.invalid",
+                      MINGDAO_VIEW_ID="view"))
+    sent = []
+    secrets = S.sensitive_values(cfg, "syntheticToken", app, "syntheticCookie")
+    adapter = ReportAdapter(Reporter(sent.append, CONFIGURATOR, cfg, secrets), record_url_factory(cfg), "live")
+    adapter.report(StopWrite("app", "XA_gold", "rid-0001", ("结束日期",), True))
+    [message] = sent
+    assert message.startswith(AT) and "回读与写入不一致（结束日期）" in message and "已停写" in message
+    assert app not in message and R.fingerprint("rid-0001") in message
+
+
+def test_degraded_message_rechecked_and_keeps_no_credential():
+    """降级后整条再过一次出口检查：凭据既不在链接里、也不在名称里出现。"""
+    secret = "合成凭据值-0123456789"
+    sent = []
+    rep = Reporter(sent.append, CONFIGURATOR, Config({"MINGDAO_PASSWORD": secret}))
+    assert rep.report(R.WrongWriteHalt(f"名称{secret}", f"https://x.invalid/{secret}", ("日期",), "rid")) == "sent"
+    [message] = sent
+    assert secret not in message and message.startswith(AT) and R.fingerprint("rid") in message
+
+
+# ---------------------------------------------------------------- 7. 群汇报不带审批原文
+
+@pytest.mark.parametrize("path", ["built", "unbuilt"])
+def test_group_messages_never_carry_approval_text(e2e, path):
+    if path == "unbuilt":
+        e2e.flow.missing.add("甲国")
+    _live(e2e, Spec("XA_gold", **FUTURE), reply="张总好，同意，谢谢")
+    e2e.run()
+    assert e2e.sent
+    assert not [text for text in e2e.sent if "张总" in text]
+    needle = "已建单 1 条" if path == "built" else "本公司缺该类型历史政策"
+    [message] = e2e.messages(needle)
+    assert "邮件审批：已判同意" in message
+
+
+# ---------------------------------------------------------------- 8. 连续 3 轮非邮件异常
+
+def test_three_failed_rounds_alert_once_then_recovered():
+    outcomes = iter([RuntimeError, RuntimeError, RuntimeError, RuntimeError, None, None])
+    events = []
+
+    class _Engine:
+        def run_once(self):
+            error = next(outcomes)
+            if error:
+                raise error("合成异常")
+
+        def report(self, event):
+            events.append(event)
+
+    rounds = iter(range(6))
+    S.run_forever(_Engine(), Event(), wait=lambda _: next(rounds) == 5)
+    assert events == [RoundsFailing(3), RoundsRecovered(4)]
+    sent = []
+    adapter = ReportAdapter(Reporter(sent.append, CONFIGURATOR, Config({})), str, "live")
+    for event in events:
+        adapter.report(event)
+    assert sent[0].startswith(AT) and "连续 3 轮" in sent[0]
+    assert "<at " not in sent[1] and "已恢复" in sent[1]
+
+
+@pytest.mark.parametrize("mode", ["test", "live"])
+def test_startup_checks_login_once_before_loop(tmp_path, monkeypatch, mode):
+    from test_adapters import _files
+
+    from qianshu import __main__ as cli
+
+    calls = []
+
+    class _Engine:
+        def login_ready(self):
+            calls.append("login")
+            return False
+
+        def run_once(self):
+            calls.append("round")
+
+    monkeypatch.setattr("qianshu.logs.setup_logging", lambda config: None)
+    monkeypatch.setattr(S, "build_engine", lambda *a, **k: (_Engine(), type("L", (), {"close": lambda self: None})()))
+    monkeypatch.setattr(S, "run_forever", lambda engine, stop, **kw: engine.run_once())
+    assert cli.main(_files(tmp_path, mode, "anyone_readable")) == 0
+    assert calls == ["login", "round"]

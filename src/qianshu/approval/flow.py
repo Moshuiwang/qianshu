@@ -25,7 +25,8 @@ from .ledger import HeaderRow, Ledger
 from .mailbox import sync_index
 from .ports import (
     TEST_PREFIX, ArchiveBatch, ArchiveOutcome, ArchivePort, Built, Created, DailyParseLimit, Failed, Link,
-    MailReader, Match, MingdaoPort, Mode, NotApproved, NotBuilt, NotFound, Parsed, ParserPort, Plan, PlanItem,
+    LoginDown, MailReader, Match, MingdaoPort, Mode, NotApproved, NotBuilt, NotFound, Parsed, ParserPort, Plan,
+    PlanItem,
     Mismatch, ReadFailing, ReadRecovered, ReportPort, ResultUnknown, StopWrite, TestDeleteResult, Unknown, name_key,
     reason_category,
 )
@@ -88,11 +89,14 @@ class Engine:
         self.markdown = markdown
         self.now = now
         self.owner = settings.owner_address.casefold()
+        self._login_down = False      # 同一次登录失效只报一次（审核 #5b）
+        self._login_checked: bool | None = None
 
     # ---------- 一轮 ----------
     def run_once(self) -> None:
         if self.mode is Mode.OFF:
             return
+        self._login_checked = None
         if self.mode is not Mode.DRYRUN:
             self.recover()
         try:
@@ -107,6 +111,22 @@ class Engine:
             self._read_failed()
             return
         self._read_ok()
+
+    def login_ready(self) -> bool:
+        """明道云登录是否可用（审核 #5b）：每轮至多查一次；失效且重登一次未成功时报一次「明道云登录失效」。
+        端口没有 ready 时视为可用。"""
+        if self._login_checked is not None:
+            return self._login_checked
+        check = getattr(self.mingdao, "ready", None)
+        try:
+            ok = True if check is None else bool(check())
+        except Exception:
+            ok = False
+        if not ok and not self._login_down:
+            self.report(LoginDown())
+        self._login_down = not ok
+        self._login_checked = ok
+        return ok
 
     def report(self, event: Any) -> None:
         try:
@@ -245,6 +265,9 @@ class Engine:
         if contains_original(verdict.authored_parts, raw):
             self.report(NotApproved(reply, NO_SEPARATION))
             self.ledger.mark_reply(scope, reply, "no_separation", self.now())
+            return
+        if not self.login_ready():
+            # 登录失效：不占用申请、不记已处理，下一轮重试（审核 #5b）。
             return
         text = redact(raw)
         # 之后不再读邮箱：占用申请、计数解析在同一事务里先落盘。

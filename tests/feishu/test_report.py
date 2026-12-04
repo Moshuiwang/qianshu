@@ -104,12 +104,13 @@ def test_drill_run_sends_only_one_summary():
 
 
 def test_full_credential_blocked(caplog):
-    # 应判红：凭据完整值混进不经遮盖的链接里，出口比对必须拦下且日志不含该值。
+    # 应判红：凭据完整值混进不经遮盖的链接里，出口比对必须拦下原文；审核 #6 起改发去掉链接、带记录指纹的降级消息，
+    # 降级消息同样不含该值，日志也不含。
     rep, sent = _reporter()
-    event = r.Created((r.CreatedItem("示例政策", _MD + "1?t=" + _SECRET),))
-    assert rep.report(event) == "blocked"
-    assert sent == []
-    assert "report_outlet_blocked kind=Created" in caplog.text and _SECRET not in caplog.text
+    event = r.Created((r.CreatedItem("示例政策", _MD + "1?t=" + _SECRET, "rid-1"),))
+    assert rep.report(event) == "sent"
+    assert _SECRET not in sent[-1] and r.fingerprint("rid-1") in sent[-1] and sent[-1].startswith(_AT)
+    assert "report_outlet_degraded kind=Created" in caplog.text and _SECRET not in caplog.text
     # 来自申请的文字里出现同一值时先被遮盖，不外泄。
     assert rep.report(r.Unbuilt((r.UnbuiltItem("示例政策", "字段不全"),), reply="同意 " + _SECRET)) == "sent"
     assert _SECRET not in sent[-1] and "[已脱敏]" in sent[-1]
@@ -205,8 +206,11 @@ def test_reporter_requires_config_and_builds_guard():
         r.Reporter(Sent(), _OWNER)
     with pytest.raises(ValueError):
         r.Reporter(Sent(), _OWNER, None)
-    rep = r.Reporter(Sent(), _OWNER, Config({}), sensitive_values=("会话值-ABCDEFGHIJ",))
-    assert rep.report(r.Created((r.CreatedItem("示例", _MD + "会话值-ABCDEFGHIJ"),))) == "blocked"
+    sent = Sent()
+    rep = r.Reporter(sent, _OWNER, Config({}), sensitive_values=("会话值-ABCDEFGHIJ",))
+    assert rep.guard.blocked(_MD + "会话值-ABCDEFGHIJ")
+    assert rep.report(r.Created((r.CreatedItem("示例", _MD + "会话值-ABCDEFGHIJ"),))) == "sent"
+    assert "会话值-ABCDEFGHIJ" not in sent[-1]
 
 
 def test_angle_brackets_escaped_no_injected_mention():

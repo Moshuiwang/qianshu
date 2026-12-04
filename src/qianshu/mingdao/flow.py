@@ -72,6 +72,8 @@ class Item:
     checklist: dict = field(default_factory=dict)
     # create_order.order_fields 给出的「自动调整」（默认值、时长换算、日期顺延等，含「互斥组按默认填是」）；群汇报照列（6.5）。
     adjustments: tuple = ()
+    # 现查标签表得到的（全名, 结束日期 YYYY-MM-DD）；替换的 tag_lookup 不提供时为空。
+    tag_ends: tuple = ()
 
     @property
     def is_test(self):
@@ -182,12 +184,16 @@ class Flow:
         # 可替换：`template_rule(lookup, context, values, controls)` 返回 rowId；返回 None 时再用私有配置按公司登记的兜底。
         self.template_rule = template_rule or latest_same_type_done
         # 标签查找接口：默认按全名现查标签表（网页只读）。
-        # 签名 `tag_lookup(lookup, context, names, end_date) -> (已编码的关联单元格, ((全名, 创建时间), ...))`，缺失抛 Missing。
+        # 签名 `tag_lookup(lookup, context, names, end_date) -> (已编码的关联单元格, ((全名, 创建时间), ...)[, ((全名, 结束日期), ...)])`，
+        # 缺失抛 Missing；第三项为现查到的标签结束日期（主路据此重判 R8），可省略。
         self.tag_lookup = tag_lookup or default_tags
         # 网页只读客户端（web_read.WebReader，只放行公司、标签、资费三张表的两个读接口）；None 时整批不建（「网页只读客户端不可用」）。
         self.web = web
         # #225 清单（结构见 `checklist_items`）；None 时按现查与历史复用规则执行。
         self.checklist = checklist
+        # 测试单最终日期（S-1-4 审核 #2）：`shift_dates(index, start, end) -> (start, end)`；在 order_fields 之后、
+        # 任何依赖生效日的现查（标签 R8、资费、同标签查重）之前替换起止日期，拟写入值同用新日期。None 表示不平移。
+        self.shift_dates = None
         if web is not None:
             columns = {"company": ("name_cn", "code", "id", "country_id"), "tag": ("name", "end"),
                        "tariff": ("company", "package", "price_plan", "unit", "version", "start", "end")}
@@ -237,6 +243,19 @@ class Flow:
         O.require(not any(spec["label"] in WEB_TYPES for spec in fields.values()),
                   "表单含网页公式字段，060 flow 未接入，整体不装配建单")
 
+    def ready(self):
+        """登录有效性检查（审核 #5b）：网页只读读一次表结构；401 时 WebReader 会重登一次，仍失效返回 False。
+        无网页只读客户端或其他读取异常不算登录失效（交给 plan 照常判不建）。"""
+        if self.web is None:
+            return True
+        try:
+            self.web.schema(next(iter(self.web.tables)))
+        except W.LoginExpired:
+            return False
+        except Exception:
+            return True
+        return True
+
     def _client(self):
         options = {} if self.transport is None else {"transport": self.transport}
         return httpx.Client(timeout=httpx.Timeout(O._READ_TIMEOUT, connect=O._CONNECT_TIMEOUT),
@@ -248,7 +267,9 @@ class Flow:
     def _request(self):
         spec = {**self.config["create"], "response_id": list(RECORD_ID_PATH)}
         endpoint = spec["endpoint"]
-        return O.CreateRequest(spec, {"create_endpoint": endpoint}, self.login, connect=self.connect,
+        # 审核 #5a：login_token 可为函数，每次建单前现读会话（与网页只读共用同一 login / relogin），不在启动时固定。
+        token = self.login() if callable(self.login) else self.login
+        return O.CreateRequest(spec, {"create_endpoint": endpoint}, token, connect=self.connect,
                                app_owner=self.config["official"]["app_id_key"], response_check=check_create_envelope)
 
     # ------------------------------------------------------------ plan
@@ -309,6 +330,8 @@ class Flow:
         values, inactive, adjustments, _, pending = O.order_fields(draft, sources, owners, today, self.options)
         O.require(not pending, "降包用户取消优惠须确认具体取值")
         O.require(values.get("after_offer") != "指定节目包", "指定升包任务的条目暂不建（升包任务表无读权限）")
+        if mode == "测试" and self.shift_dates is not None:
+            values["start_date"], values["end_date"] = self.shift_dates(index, values["start_date"], values["end_date"])
         if mode == "测试" and not values["policy_name"].startswith(TEST_PREFIX):
             values["policy_name"] = TEST_PREFIX + values["policy_name"]
         if mode != "测试":
@@ -326,7 +349,10 @@ class Flow:
         if template_id is None:
             raise Missing("本公司缺该类型历史政策")
         template = lookup.template_cells(template_id)
-        tag_cell, tag_created = self.tag_lookup(lookup, context, values["user_tags"], values["end_date"])
+        found = self.tag_lookup(lookup, context, values["user_tags"], values["end_date"])
+        tag_cell, tag_created = found[0], found[1]
+        # 现查到的标签结束日期（审核 #1：主路据此重判 R8）；替换的 tag_lookup 只回两项时为空，主路照旧按 R8 拦。
+        tag_ends = tuple(found[2]) if len(found) > 2 else ()
         # 同标签查重：政策名取自标签名（G624 Q2），同公司已有政策关联同一标签基本就是重复申请；不依赖名称写法。
         # 只有正式档拦截；演练档同名命中只作对照目标（G602），测试档目标本是历史申请、建后即删，都照常判可建并带回。
         same_tag = lookup.same_tag(context, controls["user_tags"],
@@ -398,6 +424,7 @@ class Flow:
         return Item(index=index, policy_id=policy_id, name=values["policy_name"], company=company, mode=mode,
                     controls=tuple(written), preview=tuple(preview), values=values, approval_control=approval_control,
                     tag_created=tag_created, checklist=merged, tags=tags, existing_same_tag=tuple(same_tag),
+                    tag_ends=tag_ends,
                     adjustments=tuple(dict.fromkeys(str(a) for a in adjustments)))
 
     def _draft_cell(self, lookup, control, spec, value):
@@ -628,7 +655,7 @@ def latest_same_type_done(lookup, context, values, controls):
     rows = [row for row in context.rows
             if _text(row.get(controls["policy_type"])) == values["policy_type"]
             and _text(row.get(controls["benefit_type"])) == values["benefit_type"]
-            and _text(row.get(status)) == done]
+            and history_status(row.get(status), lookup.config["official"].get("status_map") or {}) == done]
     if not rows:
         return None
     if len(rows) > 1 and lookup.created(rows[0]) == lookup.created(rows[1]):
@@ -645,7 +672,7 @@ def web_tags(lookup, context, names, end_date):
     """标签表现查：全名逐字相同（不归一）且唯一；R8 政策结束日期不晚于标签结束日期。"""
     columns = lookup.config["flow"]["web"]["tag"]["columns"]
     latest = O.calendar_date(end_date, "政策结束日期无效")
-    selected, created = [], []
+    selected, created, ends = [], [], []
     for name in names:
         # 基础名与「全名_image」各按标签名称列精确等于筛选一次，不用关键词搜索。
         found = lookup.web_rows("tag", "", lookup.equals("tag", "name", name))
@@ -664,8 +691,9 @@ def web_tags(lookup, context, names, end_date):
         O.require(latest <= O.calendar_date(tag_end[:10], "标签结束日期无效"), "政策结束日期晚于标签最晚结束日期（R8）")
         selected.append(row["rowid"])
         created.append((name, row.get("ctime")))
+        ends.append((name, tag_end[:10]))
     O.require(len({s.lower() for s in selected}) == len(selected), "不同用户标签对应同一条记录")
-    return O.compact([{"sid": s} for s in selected]), tuple(created)
+    return O.compact([{"sid": s} for s in selected]), tuple(created), tuple(ends)
 
 
 IMAGE_SUFFIX = "_image"
@@ -743,6 +771,32 @@ def checklist_items(checklist, company_id, policy_type, benefit_type):
                                                                                               benefit_type):
             merged.update({k: v for k, v in (combo.get("items") or {}).items() if isinstance(v, dict)})
     return merged
+
+
+# 照抄来源、节目包复用与公司ID只认「已配置」及其后的状态（审核 #3）；私有配置 history.configured_statuses 可改。
+CONFIGURED_STATUSES = ("配置完成", "生效政策")
+
+
+def history_status(cell, status_map):
+    """按官方记录读取同一规则解码政策状态：选项 key 与显示文本各查 status_map，两者都命中须一致；
+    只有显示文本时按文本查。缺失、解码不了或映射冲突返回 None。"""
+    if isinstance(cell, str) and cell.startswith("["):
+        try:
+            cell = O.decode(cell)
+        except Exception:
+            return None
+    if isinstance(cell, list):
+        if len(cell) != 1 or not isinstance(cell[0], dict):
+            return None
+        key, label = cell[0].get("key"), cell[0].get("value", cell[0].get("name"))
+        by_key = status_map.get(key) if isinstance(key, str) and key else None
+        by_label = status_map.get(label) if isinstance(label, str) and label else None
+        if by_key is not None and by_label is not None and by_key != by_label:
+            return None
+        return by_key if by_key is not None else by_label
+    if isinstance(cell, str) and cell:
+        return status_map.get(cell)
+    return None
 
 
 def _text(cell):
@@ -948,11 +1002,12 @@ class Lookup:
             if [s.lower() for s, _ in items] == [sid.lower()]:
                 own.append(row)
         everything = sorted(own, key=self.created, reverse=True)
-        # #225 清单：照抄来源、节目包复用与公司ID只取已配置的历史政策，排除状态仍是「新建」的记录。
+        # #225 清单 + 审核 #3：照抄来源、节目包复用与公司ID只取状态正面确认为「已配置」及其后的历史政策；
+        # 状态按选项 key / 显示文本经 status_map 解码，缺失、解码不了或不在登记集合内的一律不作来源。
         official = self.config["official"]
         status, status_map = official["status_control"], official.get("status_map") or {}
-        ordered = [row for row in everything
-                   if O._NEW not in (_text(row.get(status)), status_map.get(_text(row.get(status))))]
+        configured = set(history.get("configured_statuses") or CONFIGURED_STATUSES)
+        ordered = [row for row in everything if history_status(row.get(status), status_map) in configured]
         written = self._company_id(ordered, history["company_id_control"])
         O.require(str(written) == str(company_id), "公司ID与公司表不一致", Missing)
         return CompanyContext(name, sid, written, tuple(ordered), tuple(everything))

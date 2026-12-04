@@ -86,17 +86,85 @@ def sensitive_values(business: Mapping[str, str], *extra: str) -> tuple[str, ...
     return tuple(dict.fromkeys(values))
 
 
+ROUND_FAILURE_NOTICE = 3
+
+
 def run_forever(engine: Any, stop: Event, *, interval: float = POLL_SECONDS,
                 wait: Callable[[float], bool] | None = None) -> None:
-    """单线程循环；每轮异常只记日志（不带内容），下一轮重试。"""
+    """单线程循环；每轮异常只记日志（不带内容），下一轮重试。邮箱读取失败在 Engine 内按 1 小时规则另报；
+    逃出 run_once 的都是非邮箱类异常：连续 3 轮在群里报一次并 @ 配置负责人，恢复后再报一次（Fable P2）。"""
+    from .ports import RoundsFailing, RoundsRecovered
+
     wait = wait or stop.wait
+    report = getattr(engine, "report", None) or (lambda event: None)
+    failures = 0
     while not stop.is_set():
         try:
             engine.run_once()
         except Exception as error:
-            _LOG.error("approval_round_failed error=%s", type(error).__name__)
+            failures += 1
+            _LOG.error("approval_round_failed error=%s consecutive=%d", type(error).__name__, failures)
+            if failures == ROUND_FAILURE_NOTICE:
+                report(RoundsFailing(failures))
+        else:
+            if failures >= ROUND_FAILURE_NOTICE:
+                report(RoundsRecovered(failures))
+            failures = 0
         if wait(interval):
             break
+
+
+class MingdaoSession:
+    """明道云网页会话（审核 #5 / #5a）：每次取用都现读登录状态文件，网页只读与建单共用；relogin 走现有登录脚本
+    （scripts/check_mingdao_login.py，只尝试一次，不输出凭据）。新会话值出现时通知出口比对登记刷新。"""
+
+    def __init__(self, state_file: Path, cookie_name: str, *, read: Callable[[Path, str], str] | None = None,
+                 login: Callable[[], bool] | None = None) -> None:
+        self.state_file = state_file
+        self.cookie_name = cookie_name
+        self._read = read or _read_session
+        self._login = login or (lambda: _login_script(state_file))
+        self.seen: list[str] = []
+        self.listeners: list[Callable[[], None]] = []
+
+    def token(self) -> str:
+        value = self._read(self.state_file, self.cookie_name)
+        if value not in self.seen:
+            self.seen.append(value)
+            for listener in self.listeners:
+                listener()
+        return value
+
+    def relogin(self) -> None:
+        if not self._login():
+            raise RuntimeError("明道云重新登录未成功")
+        _LOG.warning("mingdao_relogin ok=1")
+
+
+def _read_session(state_file: Path, cookie_name: str) -> str:
+    from ..mingdao import create_order as O
+
+    return O.extract_token(O.decode(O.private_bytes(state_file)), cookie_name)
+
+
+_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _login_script(state_file: Path) -> bool:
+    """跑一次现有登录脚本；它把状态写到仓库 .private/mingdao-state.json，与本进程读取位置不同即不跑。"""
+    import subprocess
+    import sys
+
+    if state_file.resolve() != (_ROOT / ".private" / "mingdao-state.json").resolve():
+        _LOG.error("mingdao_relogin_unsupported state_path_mismatch=1")
+        return False
+    try:
+        done = subprocess.run([sys.executable, str(_ROOT / "scripts" / "check_mingdao_login.py")], cwd=_ROOT,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=300, check=False)
+    except Exception:
+        return False
+    return done.returncode == 0
 
 
 def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingdao_config: Path, *,
@@ -122,27 +190,23 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     token, app = business.get(official["token_key"]), business.get(official["app_id_key"])
     if not (O.receipt(token) and O.receipt(app)):
         raise ConfigError("明道云官方接口凭据缺失。")
-    state_file = mingdao_config.parent / "mingdao-state.json"
-
-    def login() -> str:
-        return O.extract_token(O.decode(O.private_bytes(state_file)), mingdao["create"]["session_cookie"])
-
-    cookie = login()
+    # 审核 #5 / #5a：会话不在启动时固定；网页只读与建单共用同一 login（现读状态文件）与同一 relogin。
+    session = MingdaoSession(mingdao_config.parent / "mingdao-state.json", mingdao["create"]["session_cookie"])
     options = (Path(O.__file__).resolve().parents[3] / "rules" / "parse-options.tsv").read_bytes()
-    web = W.from_config(mingdao["flow"], login)
-    flow = F.Flow(mingdao, official_token=token, official_app_id=app, login_token=cookie, options_data=options,
-                  web=web)
-    secrets = sensitive_values(business, token, app, cookie)
+    web = W.from_config(mingdao["flow"], session.token, relogin=session.relogin)
+    flow = F.Flow(mingdao, official_token=token, official_app_id=app, login_token=session.token,
+                  options_data=options, web=web)
+    secrets = [sensitive_values(business, token, app)]
     model = configured_model(load_model_config(env_file=env_file, config=config))
 
     def make_pipeline(on_review, day: date):
-        return Pipeline(model=model, tag_dates={}, sensitive_values=secrets, companies_file=companies_file,
+        return Pipeline(model=model, tag_dates={}, sensitive_values=secrets[0], companies_file=companies_file,
                         today=lambda: day, on_review=on_review)
 
     feishu = load_settings(env_file)
     transport = _Transport(feishu, None, time.time)
     reporter = Reporter(transport.announce, (business.get(CONFIGURATOR_KEY, ""), "配置负责人"), config,
-                        sensitive_values=secrets)
+                        sensitive_values=secrets[0])
     mail = {key: business[key] for key in MAIL_KEYS if business.get(key)}
     mail.setdefault("MAIL_PORT", "993")
 
@@ -151,11 +215,28 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
         with imap_reader(mail) as reader:
             yield reader
 
+    archive = ArchiveAdapter(config, sensitive_values=secrets[0])
+    session.listeners.append(lambda: refresh_outlets(secrets, sensitive_values(business, token, app, *session.seen),
+                                                     reporter, archive))
+    try:
+        session.token()   # 先登记当前会话值进出口比对；状态文件缺失或读不懂不阻止启动，交给登录检查与重登
+    except Exception:
+        _LOG.warning("mingdao_session_unreadable count=1")
     ledger = Ledger(settings.state_path)
     engine = Engine(settings, ledger, open_mail=open_mail, parser=ExportParser(make_pipeline),
-                    mingdao=MingdaoAdapter(flow), archive=ArchiveAdapter(config, sensitive_values=secrets),
+                    mingdao=MingdaoAdapter(flow), archive=archive,
                     reporter=ReportAdapter(reporter, record_url_factory(config), settings.mode))
     return engine, ledger
+
+
+def refresh_outlets(holder: list, values: tuple[str, ...], reporter: Any, archive: Any) -> None:
+    """新会话值出现后，解析、群汇报与存档的出口比对一律改用含新旧会话值的登记（审核 #5）。"""
+    from ..feishu.archive import outlet_guard
+
+    holder[0] = values
+    reporter.sensitive_values = tuple(values)
+    reporter.guard = outlet_guard(reporter.config, reporter.sensitive_values)
+    archive.sensitive = tuple(v for v in values if v)
 
 
 def main(args: Any) -> int:
@@ -186,6 +267,9 @@ def main(args: Any) -> int:
         return 1
     stop = Event()
     try:
+        # 启动时先查一次明道云登录（审核 #5）：失效则重登一次，仍失效在群里报，之后每轮占用申请前再查。
+        if Mode(settings.mode) in (Mode.TEST, Mode.LIVE) and hasattr(engine, "login_ready"):
+            engine.login_ready()
         run_forever(engine, stop)
     except KeyboardInterrupt:
         stop.set()

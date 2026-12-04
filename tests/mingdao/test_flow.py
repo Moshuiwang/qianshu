@@ -1260,3 +1260,95 @@ def test_s14_unstated_mutual_exclusion_adjustment_kept_on_item(env):
 
 def test_s14_stated_mutual_exclusion_has_no_default_adjustment(env):
     assert "互斥组按默认填是" not in built(env).adjustments
+
+
+# ---------------------------------------------------------------- S-1-4 审核 #1 #2：标签日期带回、测试单先定日期再现查
+
+def test_s14r_test_mode_tariff_checked_on_shifted_start(tariff_env):
+    """原开始日资费有效、平移后的开始日已失效：先换成最终日期再查资费，本条不建。"""
+    today = tariff_env.today
+    for row in tariff_env.web.tables["tariff"]:
+        row.update(f_rate_end=(today + timedelta(days=2)).isoformat() + " 00:00:00")
+    flow = tariff_env.make()
+    assert isinstance(only(flow.plan(tariff_env.export(), "测试", COMPANY_A)), F.Buildable)   # 原日期有效
+    seen = []
+
+    def shift(index, start, end):
+        seen.append((index, start, end))
+        return (today + timedelta(days=10)).isoformat(), (today + timedelta(days=13)).isoformat()
+
+    flow = tariff_env.make()
+    flow.shift_dates = shift
+    result = only(flow.plan(tariff_env.export(), "测试", COMPANY_A))
+    assert seen == [(0, (today + timedelta(days=1)).isoformat(), (today + timedelta(days=4)).isoformat())]
+    assert isinstance(result, F.Skip) and "资费" in result.reason
+
+
+def test_s14r_test_mode_shifted_dates_are_written(env):
+    today = env.today
+    start, end = (today + timedelta(days=10)).isoformat(), (today + timedelta(days=13)).isoformat()
+    flow = env.make()
+    flow.shift_dates = lambda i, s, e: (start, end)
+    item = only(flow.plan(env.export(), "测试", COMPANY_A)).item
+    cells = {c["controlId"]: c["value"] for c in item.controls}
+    assert (item.values["start_date"], item.values["end_date"]) == (start, end)
+    assert start in cells["c_start"] and end in cells["c_end"]
+
+
+def test_s14r_web_tags_return_tag_end_dates(env, web):
+    result = web_plan(env, web)
+    assert isinstance(result, F.Buildable), result
+    assert result.item.tag_ends and all(len(end) == 10 for _, end in result.item.tag_ends)
+
+
+@pytest.mark.parametrize("cell", [
+    [{"key": "st_new", "value": "新建（运营中心）"}],      # key 映射为新建，显示文本带部门后缀
+    [{"key": "st_unknown", "value": "未登记状态"}],         # 解码不了
+    None,                                                    # 状态缺失
+    [{"key": "st_cfg", "value": "待配置"}],                  # 尚未配置
+    [{"key": "st_done", "value": "待审批"}],                 # key 与文本映射冲突
+])
+def test_s14r_history_source_requires_positive_configured_status(env, cell):
+    """审核 #3：最新一条历史政策状态不是正面确认的「已配置」时，不作照抄 / 节目包来源，改取下一条。"""
+    if cell is None:
+        env.server.history[0].pop("c_status")
+    else:
+        env.server.history[0]["c_status"] = cell
+    env.server.history[1]["c_benefit_type"] = [{"key": "k2", "value": "赠送时长"}]
+    item = built(env)
+    cells = {c["controlId"]: c["value"] for c in item.controls}
+    assert cells["c_note"] == "模板备注值-1212"
+    assert OLD_CUR in cells["c_pkgs"] and PKG_CUR not in cells["c_pkgs"]
+
+
+# ---------------------------------------------------------------- S-1-4 审核 #5：登录态过期
+
+def test_s14r_relogin_once_per_expiry_then_stops(web):
+    """401 后重登一次成功；之后再次失效可再重登一次；重登后仍 401 即停，不做第二次。"""
+    web.valid = {"tok-new-bbbbbbbbbbbb"}
+    reader = web.reader()
+    assert len(reader.rows("tag", "合成标签")) == 1 and web.relogins == 1   # 刷新一次成功
+    web.valid = set()
+    with pytest.raises(W.LoginExpired):
+        reader.rows("tag", "合成标签")
+    assert web.relogins == 2                                                 # 新一次失效：再重登一次，仍 401 即停
+    with pytest.raises(W.LoginExpired):
+        reader.rows("tag", "合成标签")
+    assert web.relogins == 2                                                 # 不做第二次
+
+
+def test_s14r_flow_ready_reports_login_state(env, web):
+    flow = env.make(web=web.reader())
+    assert flow.ready() is True
+    web.valid = set()
+    assert env.make(web=web.reader()).ready() is False
+
+
+def test_s14r_create_reads_session_at_send_time(env):
+    """审核 #5a：会话不在启动时固定；启动后换了会话文件，建单请求带新会话（合成连接断言 Authorization）。"""
+    current = ["zq-sens-old-bbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+    flow = env.make()
+    flow.login = lambda: current[0]
+    item = flow.bind_approval(built(env), "https://feishu.cn/docx/Synthetic1")
+    current[0] = LOGIN
+    assert flow.create(item) == F.Created(CREATED)
