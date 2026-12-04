@@ -1,11 +1,14 @@
 """060 主路群汇报（Trace #221）。
 
-事件 → 中文群消息；只在需要人处理时 @ 配置负责人（结果未知、写错停写），纯通知不 @。
+事件 → 中文群消息；按产品文档 6.5 的表 @ 配置负责人：本批建单结果（正式档）、同意回复无法处理、存档失败或结果未知、
+建单结果未知、写错停写；演练汇总、测试单建删结果、运行提示（解析上限、读邮箱失败与恢复、编号有效期变化）不 @。
 附带的回复新写部分与申请字段先走存档同一套遮盖，再整条按完整凭据值做出口比对，命中即不发、记日志。
 演练（G602）：逐封报告只写私有目录（format_drill_report 返回 Markdown，不发群），群里只发一条演练汇总。
 """
 
+import hashlib
 import logging
+from dataclasses import replace
 from html import escape
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -27,6 +30,8 @@ class NotDelivered(Exception):
 BLOCK_REASONS = (
     "字段不全或不确定", "业务规则未通过", "非定向政策", "互斥组为否转人工", "触发次数或生效倍数不符",
     "组合未验证", "本国缺配置", "平台已有同名", "申请内重名", "存档失败或结果未知", "停写中",
+    # S-1-4：060 主路新增类别（approval.adapters.block_category 负责归类）。
+    "跨国", "公司不确定", "缺标签", "适用条件", "申请含附件", "邮件读不出", "头部读不出", "切不准",
 )
 OTHER_REASON = "其他（见单封报告）"
 
@@ -77,13 +82,15 @@ class DrillSummary:
 class CreatedItem:
     name: str
     url: str
+    record_id: str = ""         # 链接命中出口比对时改发记录指纹（审核 #6）
 
 
 @dataclass(frozen=True)
 class Created(BatchNotes):
     items: tuple[CreatedItem, ...]
     archive_url: str = ""
-    reply: str = ""             # 回复新写部分（如「同意，但提交前请核对 X」），与 Unbuilt 同样遮盖
+    reply: str = ""             # 回复新写部分（如「同意，但提交前请核对 X」），与 Unbuilt 同样遮盖；060 主路不传（审核 #7）
+    approved: bool = False      # 060 主路：只写固定文案「邮件审批：已判同意」，不带审批原文
 
 
 @dataclass(frozen=True)
@@ -95,8 +102,11 @@ class UnbuiltItem:
 @dataclass(frozen=True)
 class Unbuilt(BatchNotes):
     items: tuple[UnbuiltItem, ...]
-    reply: str = ""                                   # 回复新写部分（可空）
+    reply: str = ""                                   # 回复新写部分（可空）；060 主路不传（审核 #7）
     fields: tuple[tuple[str, str], ...] = ()          # 需要补充或核对的申请字段（可空）
+    approved: bool = False                            # 已判同意时写固定文案，不带审批原文
+    # 6.5：正式档未建条目、同意回复无法处理、存档失败都 @；只有测试档的逐条不建（测试单建单结果）不 @。
+    notify: bool = True
 
 
 @dataclass(frozen=True)
@@ -112,6 +122,7 @@ class WrongWriteHalt:
     name: str
     url: str
     mismatched: tuple[str, ...]
+    record_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -121,6 +132,7 @@ class TestOrder(BatchNotes):
     url: str = ""
     deleted: bool | None = None   # None：未尝试删除
     reason: str = ""
+    record_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -150,12 +162,61 @@ class ParseLimitExceeded:
     limit: int = 30
 
 
+@dataclass(frozen=True)
+class LoginDown:
+    """明道云登录失效、重登一次未成功：需人处理登录。"""
+
+
+@dataclass(frozen=True)
+class RoundsFailing:
+    count: int
+
+
+@dataclass(frozen=True)
+class RoundsRecovered:
+    count: int
+
+
 GroupEvent = (DrillSummary | Created | Unbuilt | ResultUnknown | WrongWriteHalt | TestOrder | NotApproved
-              | ReadFailing | ReadRecovered | UidValidityChanged | ParseLimitExceeded)
-_NEEDS_PERSON = (ResultUnknown, WrongWriteHalt)
+              | ReadFailing | ReadRecovered | UidValidityChanged | ParseLimitExceeded | LoginDown | RoundsFailing
+              | RoundsRecovered)
+# 6.5「@」列：本批建单结果（Created / 正式档 Unbuilt）、同意回复无法处理（NotApproved / 整封 Unbuilt）、
+# 存档失败或结果未知（Unbuilt / ResultUnknown(存档)）、建单结果未知、写错停写。
+_NEEDS_PERSON = (ResultUnknown, WrongWriteHalt, Created, NotApproved, LoginDown, RoundsFailing)
+
+
+def needs_person(event) -> bool:
+    if isinstance(event, Unbuilt):
+        return event.notify
+    return isinstance(event, _NEEDS_PERSON)
 
 
 # ---- 格式化 ----
+
+APPROVED_LINE = "\n邮件审批：已判同意"
+OMITTED_ARCHIVE = "（链接含登记凭据，已省略，见台账）"
+
+
+def fingerprint(value: str) -> str:
+    """记录指纹：记录 ID（无则链接）的 SHA-256 前 12 位；守望者按台账里的记录 ID 对照。"""
+    return "记录指纹 " + hashlib.sha256(value.encode()).hexdigest()[:12]
+
+
+def without_links(event):
+    """审核 #6：链接命中出口比对（如应用 ID 与凭据同值）时的降级事件：链接换成记录指纹，其余照旧（含 @）。
+    不支持降级的事件返回 None。"""
+    match event:
+        case WrongWriteHalt():
+            return replace(event, url=fingerprint(event.record_id or event.url))
+        case Created():
+            return replace(event, items=tuple(CreatedItem(i.name, fingerprint(i.record_id or i.url), i.record_id)
+                                              for i in event.items),
+                           archive_url=OMITTED_ARCHIVE if event.archive_url else "")
+        case TestOrder() if event.url:
+            return replace(event, url=fingerprint(event.record_id or event.url))
+        case ResultUnknown() if event.detail:
+            return replace(event, detail="按名称回读一次的结果含链接，已省略，见台账")
+    return None
 
 def _rate(ok, total):
     return f"{ok}/{total}（{round(ok * 100 / total)}%）" if total else "0/0"
@@ -199,12 +260,14 @@ def _body(event, clean):
             text = f"已建单 {len(event.items)} 条（新建状态，待人工提交）：\n" + _bullet(
                 f"{clean(i.name)}：{i.url}" for i in event.items)
             text += f"\n本批存档：{event.archive_url}" if event.archive_url else ""
+            text += APPROVED_LINE if event.approved else ""
             return text + ("\n回复新写部分：" + clean(event.reply) if event.reply else "")
         case Unbuilt():
             text = f"未建单 {len(event.items)} 条：\n" + _bullet(
                 f"{clean(i.name)}：{clean(i.reason)}" for i in event.items)
             if event.fields:
                 text += "\n需补充或核对的字段：\n" + _bullet(f"{clean(k)}：{clean(v)}" for k, v in event.fields)
+            text += APPROVED_LINE if event.approved else ""
             if event.reply:
                 text += "\n回复新写部分：" + clean(event.reply)
             return text
@@ -234,6 +297,13 @@ def _body(event, clean):
         case UidValidityChanged():
             return ("收信邮箱编号有效期已变化，已只读重建头部索引。" if event.rebuilt
                     else "收信邮箱编号有效期已变化，头部索引重建未完成，暂停处理新回复。")
+        case LoginDown():
+            return ("明道云登录失效，已重新登录一次仍未恢复：新的同意回复暂不占用、不建单，登录恢复后下一轮自动续上。"
+                    "请人工处理明道云登录。")
+        case RoundsFailing():
+            return f"060 主路已连续 {event.count} 轮运行异常（非邮箱读取），请核对运行日志。"
+        case RoundsRecovered():
+            return f"060 主路运行已恢复（此前连续 {event.count} 轮异常）。"
         case ParseLimitExceeded():
             return f"{clean(event.day)}（UTC）解析次数已达当日上限 {event.limit} 次，今日其余申请暂不解析。"
     raise TypeError("未登记的群汇报事件")
@@ -290,14 +360,20 @@ class Reporter:
             return None
         return text
 
+    def _render(self, event) -> str:
+        text = format_message(event, self.text)
+        return mention(*self.configurator) + " " + text if needs_person(event) else text
+
     def report(self, event: GroupEvent) -> SendResult:
         """返回 unknown 时消息可能已投递，调用方不得补发；failed 只在通道确证未交出（NotDelivered）时返回。"""
-        text = format_message(event, self.text)
-        if isinstance(event, _NEEDS_PERSON):
-            text = mention(*self.configurator) + " " + text
+        text = self._render(event)
         if self.guard.blocked(text):
-            _LOG.error("report_outlet_blocked kind=%s", type(event).__name__)
-            return "blocked"
+            degraded = without_links(event)
+            text = self._render(degraded) if degraded is not None else text
+            if degraded is None or self.guard.blocked(text):
+                _LOG.error("report_outlet_blocked kind=%s", type(event).__name__)
+                return "blocked"
+            _LOG.warning("report_outlet_degraded kind=%s", type(event).__name__)
         try:
             self.announce(text)
         except NotDelivered:

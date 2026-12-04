@@ -334,6 +334,7 @@ def test_existing_listener_lease_precedes_trial_worker(tmp_path, monkeypatch):
     assert not (tmp_path / "trial-050.sqlite3").exists()
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 def test_cli_disabled_trial_preserves_listener_and_skips_mail(tmp_path, monkeypatch, caplog):
     from qianshu.__main__ import main
     from qianshu.feishu.handoff import HandoffService
@@ -508,6 +509,7 @@ def test_legacy_review_preserves_initial_boundary_without_reading_history(tmp_pa
     assert store.row("SELECT status FROM legacy")[0] == "reviewed"
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 def test_cli_import_and_receive_only_service_use_same_private_ledger(tmp_path, monkeypatch):
     from qianshu import __main__ as entry
     state = tmp_path / "trial-050.sqlite3"

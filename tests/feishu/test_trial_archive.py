@@ -564,6 +564,7 @@ def test_worker_thread_runs_and_stops(env):
     assert not any(t.name == "trial-archive" and t.is_alive() for t in threading.enumerate())
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 def test_normal_cli_with_switches_off_never_assembles_archive(tmp_path, monkeypatch):
     from threading import Event
     from qianshu import __main__ as cli

@@ -174,7 +174,7 @@ python -m qianshu.mingdao.config_draft --config <私有X5配置> --env-file <X5�
 | 项 | 内容 |
 | --- | --- |
 | `verified_combinations` | 全局已验证的「政策类型×优惠类型」二元列表，不按公司拆。测试档不查 |
-| `history` | `view`（覆盖全部政策的视图）、`company_name_control`（查找字段「公司名称」）、`company_id_control`（隐藏数值字段「公司ID」）；可选 `done_status`（默认「配置完成」）、`created_key`（默认 `_createdAt`） |
+| `history` | `view`（覆盖全部政策的视图）、`company_name_control`（查找字段「公司名称」）、`company_id_control`（隐藏数值字段「公司ID」）；可选 `done_status`（默认「配置完成」）、`configured_statuses`（照抄来源、节目包复用与公司ID只取这些状态的历史政策，状态按 `official.status_map` 解码选项 key 与显示文本，缺失或解码不了即不作来源；默认「配置完成」「生效政策」）、`created_key`（默认 `_createdAt`） |
 | `company_names` | 识别名到「公司名称」查找值的全局映射，未登记时按原名查 |
 | `templates` | 按识别名登记的照抄来源 `rowId`，仅在现查规则取不到时兜底 |
 | `workflow_filled` | 工作流回填、回读时排除并按名称计数的控件。不得含草稿、固定和公司ID字段；草稿字段指 `fields` 里声明了 `draft` 的全部控件，含资费等优惠扩展字段 |

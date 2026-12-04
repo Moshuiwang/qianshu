@@ -67,6 +67,7 @@ def test_production_frame_replay(tmp_path, main_source, scenario):
     assert replay(tmp_path / "candidate", CANDIDATE) == expected
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 @pytest.mark.parametrize("fault", ["raise", "hang"])
 def test_mail_close_fault_releases_listener(tmp_path, fault):
     db = tmp_path / "private/handoff.db"
@@ -98,6 +99,7 @@ def test_mail_close_fault_releases_listener(tmp_path, fault):
     assert not db.with_name("trial-050.dirty").exists()
 
 
+@pytest.mark.skip(reason="050 试运行路径 0.6.0 起不装配（Trace #221 S-1-4），用例删除留到 W5")
 def test_normal_mail_shutdown_matches_main(tmp_path, main_source):
     def replay(root, source):
         case = case_at(root, "first", "single", switches=("true", "false"))

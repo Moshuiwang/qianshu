@@ -12,6 +12,7 @@ import logging
 from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -24,7 +25,8 @@ from .ledger import HeaderRow, Ledger
 from .mailbox import sync_index
 from .ports import (
     TEST_PREFIX, ArchiveBatch, ArchiveOutcome, ArchivePort, Built, Created, DailyParseLimit, Failed, Link,
-    MailReader, Match, MingdaoPort, Mode, NotApproved, NotBuilt, NotFound, Parsed, ParserPort, Plan, PlanItem,
+    LoginDown, MailReader, Match, MingdaoPort, Mode, NotApproved, NotBuilt, NotFound, Parsed, ParserPort, Plan,
+    PlanItem,
     Mismatch, ReadFailing, ReadRecovered, ReportPort, ResultUnknown, StopWrite, TestDeleteResult, Unknown, name_key,
     reason_category,
 )
@@ -51,7 +53,9 @@ def _item_json(item: PlanItem) -> str:
                        "policy_type": item.policy_type, "benefit_type": item.benefit_type,
                        "company": item.company, "values": dict(item.values),
                        "shift_days": item.shift_days, "original_start": item.original_start,
-                       "original_end": item.original_end}, ensure_ascii=False, default=str)
+                       "original_end": item.original_end, "draft_index": item.draft_index,
+                       "approval_url": item.approval_url, "adjustments": list(item.adjustments)},
+                      ensure_ascii=False, default=str)
 
 
 def _item_from_ledger(row: Any) -> PlanItem:
@@ -61,7 +65,9 @@ def _item_from_ledger(row: Any) -> PlanItem:
                     policy_type=data.get("policy_type"), benefit_type=data.get("benefit_type"),
                     values=data.get("values") or {}, buildable=True, company=data.get("company"),
                     shift_days=data.get("shift_days"), original_start=data.get("original_start"),
-                    original_end=data.get("original_end"))
+                    original_end=data.get("original_end"), draft_index=data.get("draft_index"),
+                    approval_url=data.get("approval_url"),
+                    adjustments=tuple(str(a) for a in data.get("adjustments") or ()))
 
 
 class Engine:
@@ -83,11 +89,14 @@ class Engine:
         self.markdown = markdown
         self.now = now
         self.owner = settings.owner_address.casefold()
+        self._login_down = False      # 同一次登录失效只报一次（审核 #5b）
+        self._login_checked: bool | None = None
 
     # ---------- 一轮 ----------
     def run_once(self) -> None:
         if self.mode is Mode.OFF:
             return
+        self._login_checked = None
         if self.mode is not Mode.DRYRUN:
             self.recover()
         try:
@@ -102,6 +111,22 @@ class Engine:
             self._read_failed()
             return
         self._read_ok()
+
+    def login_ready(self) -> bool:
+        """明道云登录是否可用（审核 #5b）：每轮至多查一次；失效且重登一次未成功时报一次「明道云登录失效」。
+        端口没有 ready 时视为可用。"""
+        if self._login_checked is not None:
+            return self._login_checked
+        check = getattr(self.mingdao, "ready", None)
+        try:
+            ok = True if check is None else bool(check())
+        except Exception:
+            ok = False
+        if not ok and not self._login_down:
+            self.report(LoginDown())
+        self._login_down = not ok
+        self._login_checked = ok
+        return ok
 
     def report(self, event: Any) -> None:
         try:
@@ -241,6 +266,9 @@ class Engine:
             self.report(NotApproved(reply, NO_SEPARATION))
             self.ledger.mark_reply(scope, reply, "no_separation", self.now())
             return
+        if not self.login_ready():
+            # 登录失效：不占用申请、不记已处理，下一轮重试（审核 #5b）。
+            return
         text = redact(raw)
         # 之后不再读邮箱：占用申请、计数解析在同一事务里先落盘。
         self.ledger.claim_application(scope, app_id, reply, self.now(), authored)
@@ -329,6 +357,8 @@ class Engine:
             # 测试单与正式单都填本批存档链接（G610）；链接为空直接判失败，不调用 create、不占额度。
             self._not_built(reply, batch, ((item.name, "存档链接为空，未建"),))
             return None
+        # 链接随条目落台账：重启后回读端口凭 values 与它还原拟写入值（S-1-4）。
+        item = replace(item, approval_url=approval_url)
         send_id = self.ledger.register_send(scope, app_id, item.key, item.name, test, self.now(),
                                             country=item.country, company=item.company, item_json=_item_json(item))
         try:
@@ -356,7 +386,7 @@ class Engine:
         if isinstance(check, Match):
             self.ledger.update_send(send_id, "match", self.now())
             self.report(Built(app_id, item.name, record_id, test, authored,
-                              item.shift_days, item.original_start, item.original_end))
+                              item.shift_days, item.original_start, item.original_end, tuple(item.adjustments)))
             return True
         fields = tuple(check.fields) if isinstance(check, Mismatch) and check.fields else ("回读未完成",)
         self.ledger.set_stop(f"回读不一致：{item.name}", self.now())
