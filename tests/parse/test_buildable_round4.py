@@ -30,7 +30,8 @@ def test_fully_written_parallel_rows_are_pending_too():
 
 def test_single_platform_policy_still_resolves():
     body, reply = package_case("升级权益", [("XA_Bronze", "XA_Gold")], ["XA_Bronze 升 XA_Gold"])
-    draft = run(body, reply, offers=levels(*OFFERS))
+    # 第七轮起多平台公司整项待核，正例改用单一平台公司。
+    draft = run(body, reply, offers=levels("XA_Bronze", "XA_Gold"))
     assert [(r.current_package, r.gift_package) for r in draft.packages.value] == [("XA_Bronze", "XA_Gold_copy")]
 
 

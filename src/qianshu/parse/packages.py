@@ -160,6 +160,22 @@ def company_prefixes(rows: tuple[Offer, ...]) -> set[str]:
     return {row.name.split("_", 1)[0].casefold() for row in rows if "_" in row.name}
 
 
+_CONNECTORS = {"and", "or", "to", "from", "the", "upgrade", "plus"}
+
+
+def words_before_own_tails(text: str, rows: tuple[Offer, ...]) -> set[str]:
+    """本公司包名去掉首段后的名称（如 XB_Gold 的 Gold）前紧挨着的词，视为原文写出的平台
+    （如「XA Gold」里的 XA），表外平台由此也能识别（第七轮）。连接词不算。"""
+    found: set[str] = set()
+    for tail in {row.name.split("_", 1)[1] for row in rows if "_" in row.name and row.kind == "基本"}:
+        body = _name_pattern(tail).pattern.removeprefix("(?<![A-Za-z0-9])")
+        for match in re.finditer(r"(?<![A-Za-z0-9])([A-Za-z]+)[\s_\-－—–]+" + body, text, re.IGNORECASE):
+            word = match.group(1).casefold()
+            if word not in _CONNECTORS:
+                found.add(word)
+    return found
+
+
 def platform_values(rows: tuple[Offer, ...]) -> set[str]:
     """销售品表「平台」字段的取值（小写，去空）。"""
     return {row.platform.strip().casefold() for row in rows if row.platform and row.platform.strip()}
@@ -257,13 +273,18 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
     candidates = _candidates(rows, tiers.value, day) if verified_tier else ()
     if not verified_value(result):
         return pending("package_tier_pending", unlooked_up=True)
+    base_platforms = {(row.platform or "").strip().casefold() for row in rows if row.active(day) and row.kind == "基本"}
+    if "" in base_platforms or len(base_platforms) > 1:
+        # 收敛线关闭（第二次，第七轮）：同公司在售基本包平台字段有两种以上取值或有空值
+        # （无法证明单一平台）时一律待核。只有单一平台的公司才继续查表。
+        return pending("package_company_multi_platform", unlooked_up=True)
     prefixes = company_prefixes(rows)
     text = "\n".join([policy_text, *(quote.text for quote in result.evidence)])
     # 平台集合只取私有销售品表「平台」字段（offer_level_type）的全表取值，不用名称首段：
     # 很多包名首段是普通词，按首段统计会把它们当成平台（第六轮）。
     known = platform_values(levels_snapshot().offers)
-    mentioned = platforms_mentioned(text, known)
     own = platform_values(rows) | prefixes
+    mentioned = platforms_mentioned(text, known) | words_before_own_tails(text, rows)
     if len(mentioned) >= 2 or mentioned - own:
         # 收敛线（#221 S-1-6 第四至六轮）：出现两个及以上平台，或写出的平台不在本公司销售品表里，
         # 整项待核，申请所列行保留供人工查看。

@@ -66,23 +66,16 @@ def test_gift_quoting_recharge_sentence_with_hour_cap_is_pending():
     assert run(body, reply, offers=levels()).gift_days.uncertainty is not None
 
 
-def test_equal_gift_needs_separate_written_duration():
-    body, reply = scenario(
-        "升级权益", recharge_days=field(30, "充一个月占位甲包"),
-        gift_days=field({"quantity": 30, "unit": "天"}, "升级看占位乙包"),
-        user_scope=field("占位用户", "适用占位用户", "充一个月占位甲包", "升级看占位乙包"))
-    assert run(body, reply, offers=levels()).gift_days.uncertainty is not None
+def test_upgrade_gift_days_are_manual_after_round7():
+    # 第七轮按收敛线关闭（第二次）：升级权益赠送天数一律人工核对，第五轮的独立引文放行不再存在。
     body, reply = scenario(
         "升级权益", recharge_days=field(30, "充一个月占位甲包"),
         gift_days=field({"quantity": 30, "unit": "天"}, "升级看占位乙包三十天"),
         user_scope=field("占位用户", "适用占位用户", "充一个月占位甲包", "升级看占位乙包三十天"))
-    assert run(body, reply, offers=levels()).gift_days.value == 30
-
-
-def test_separate_gift_quote_resolves():
+    assert run(body, reply, offers=levels()).gift_days.uncertainty is not None
     body, reply = scenario(
         "升级权益", recharge_days=field(30, "充一个月占位甲包"), gift_days=field(7, "送七天占位乙包"))
-    assert run(body, reply, offers=levels()).gift_days.value == 7
+    assert run(body, reply, offers=levels()).gift_days.uncertainty is not None
 
 
 # ---------- 第六轮：平台集合只取销售品表平台字段，普通包名首段不算平台 ----------
