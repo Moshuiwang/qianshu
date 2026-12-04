@@ -355,7 +355,10 @@ class MingdaoAdapter:
             start, end = originals[index]
             new_start, new_end, shift = shift_to_today(start, end, today)
             # Flow 已在全部现查之前换成平移后的日期（审核 #2）；拟写入值不是平移后日期即不建。
-            if item.values.get("start_date") != new_start or item.values.get("end_date") != new_end:
+            # 0.6.4.1（G690）：平移后结束日期晚于标签结束日时，Flow 已截到最早的标签结束日，按截断值核对。
+            ends = [str(e)[:10] for _, e in (getattr(item, "tag_ends", ()) or ())]
+            capped = new_end if not ends or new_end is None or new_end <= min(ends) else min(ends)
+            if item.values.get("start_date") != new_start or item.values.get("end_date") != capped:
                 reason = "测试单日期未按平移后日期判定，未建单"
                 return self._blocked(index, ref, reason, layers=replace(
                     layers, mingdao_status=MINGDAO_BLOCKED, mingdao_reason=reason, buildable_test=False))

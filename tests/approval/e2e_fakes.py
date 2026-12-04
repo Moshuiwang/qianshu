@@ -249,9 +249,20 @@ class FakeFlow:
                 continue
             try:
                 # 与 Flow._plan_one 同序：先换成测试单最终日期，再做依赖生效日的现查（标签、资费）。
+                notes = []
                 if mode == "测试" and self.shift_dates is not None:
                     start, end = self.shift_dates(index, start, end)
-                found = self.tag_lookup(None, None, [name], end)
+                    # 与 Flow._plan_one 同口径（0.6.4.1）：以开始日现查，R8 不过即标签已过期；再截至最早标签结束日。
+                    try:
+                        found = self.tag_lookup(None, None, [name], start)
+                    except F.Missing as error:
+                        raise F.Missing(F.TEST_TAG_EXPIRED if str(error) == F.R8_TAG_END_EARLIER else str(error))
+                    cap = min((e for _, e in found[2]), default=None) if len(found) > 2 else None
+                    if cap is not None and end > cap:
+                        end = cap
+                        notes.append(f"测试档平移后按 R8 截至标签结束日 {cap}")
+                else:
+                    found = self.tag_lookup(None, None, [name], end)
                 if self.tariff_until is not None:
                     self.tariff_dates.append(start)
                     if start > self.tariff_until:
@@ -276,7 +287,8 @@ class FakeFlow:
                           approval_control="c_url", tag_created=((name, "2026-01-01 08:00:00"),),
                           tags=(("tag-row", name),), tag_ends=tuple(found[2]) if len(found) > 2 else (),
                           # 与 create_order.order_fields 同口径：正文没写互斥组时按默认填是并记自动调整（R7）。
-                          adjustments=() if draft.get("maintain_mutual_exclusion_group") else ("互斥组按默认填是",))
+                          adjustments=(*(() if draft.get("maintain_mutual_exclusion_group") else ("互斥组按默认填是",)),
+                                       *notes))
             if mode == "测试" and seen:
                 results.append(F.Skip(index, draft["policy_id"], name, "测试档每次至多建 1 张"))
                 continue

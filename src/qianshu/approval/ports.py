@@ -87,12 +87,16 @@ MINGDAO_BUILDABLE, MINGDAO_BLOCKED, MINGDAO_NOT_RUN = "buildable", "blocked", "n
 SIDE_PARSE, SIDE_MINGDAO = "parse", "mingdao"
 
 
+# 0.6.4.1（G690）：R8 类原因由配置人调标签结束日期处理（与 mingdao.flow 的原因文本一致）。
+_R8_REASONS = ("R8 标签结束日期早于政策结束", "R8 标签结束日期查不到", "测试档：标签已过期")
+
+
 def reason_category(*texts: str | None) -> str:
     """把不建原因归类：需申请人补充 / 需配置人先建 / 其他（G620）。追问一律走群汇报。"""
     joined = " ".join(text for text in texts if text)
     if "需申请人补充" in joined:
         return NEEDS_APPLICANT
-    if "需配置人先建" in joined:
+    if "需配置人先建" in joined or any(mark in joined for mark in _R8_REASONS):
         return NEEDS_CONFIGURER
     return OTHER_REASON
 
