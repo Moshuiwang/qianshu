@@ -331,7 +331,9 @@ def test_no_separation_from_original_is_uncut(world):
     _app(world, 1, text="同意\n合成申请正文第一行请领导审批\n充值三十天送三天", body=body)
     world.run()
     assert world.mingdao.count("create") == 0 and world.parser.calls == []
-    assert "没有分隔" in world.reporter.of(NotApproved)[0].reason
+    # G628 白名单后，新写部分混入原文整行时先被「除同意外还有其他内容」拦下；原文整行检查仍保留作额外拦截。
+    assert world.reporter.of(NotApproved)[0].reason in ("新写部分除「同意」外还有其他内容，判为不确定",
+                                                         "新写部分与原文之间没有分隔，切不准，交人工")
 
 
 # ---------- 11. 补充排除词与条件句式 ----------

@@ -34,18 +34,38 @@ def _normalized(text: str) -> str:
     return "".join(unicodedata.normalize("NFKC", text).split())
 
 
+# G628 同意白名单：只认「同意」这一种表达（产品文档 6.1「明确有同意字样」）。
+# 去掉标点 / 空白、开头的称呼与问候、礼貌尾巴「谢谢」「辛苦」后，须严格等于「同意」。
+_SALUTATION = re.compile(r"^(?:[\u4e00-\u9fff]{1,3}(?:总|老师|经理)|您好|你好|大家好|各位好|各位|hi|hello|dear)")
+_POLITE = re.compile(r"谢谢|辛苦了|辛苦")
+NOT_ONLY_AGREE = "新写部分除「同意」外还有其他内容，判为不确定"
+
+
+def _whitelist_core(text: str) -> str:
+    flat = "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold()
+                   if not ch.isspace() and unicodedata.category(ch)[0] not in "PSZ")
+    while True:
+        stripped = _SALUTATION.sub("", flat, count=1)
+        if stripped == flat:
+            break
+        flat = stripped
+    return _POLITE.sub("", flat)
+
+
 def judge_text(text: str) -> tuple[bool, str]:
-    """新写部分含「同意」且不含任一否定 / 疑问说法、不是条件句式，才判为同意。"""
+    """新写部分去掉标点、称呼、问候、礼貌尾巴后严格等于「同意」，且不含否定 / 疑问 / 条件说法，才判为同意。"""
     flat = _normalized(text)
     if AGREE not in flat:
         return False, "新写部分没有「同意」"
-    for word in NEGATIVES:
+    for word in NEGATIVES:  # 黑名单保留，作额外拦截
         if word in flat:
             return False, f"新写部分含「{word}」"
     for pattern in CONDITIONALS:
         if pattern.search(flat):
             return False, "新写部分是条件句式，判为不确定"
-    return True, "新写部分含「同意」"
+    if _whitelist_core(text) != AGREE:
+        return False, NOT_ONLY_AGREE
+    return True, "新写部分只有「同意」"
 
 
 _BLOCK_TAGS = {"address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt", "fieldset",
@@ -211,7 +231,7 @@ def judge_reply(parts: tuple[tuple[str, str], ...]) -> Verdict:
         if any(approved for approved, _ in results):
             denied = f"各正文段判定不一致（{denied}）"
         return Verdict(False, denied, shown, mentions, distinct)
-    return Verdict(True, "新写部分含「同意」", shown, True, distinct)
+    return Verdict(True, "新写部分只有「同意」", shown, True, distinct)
 
 
 def contains_original(authored_parts: tuple[str, ...], original: str) -> bool:

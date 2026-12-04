@@ -149,3 +149,60 @@ def test_unannounced_item_still_reported_after_restart(world):
     world.restart()
     world.run()
     assert [e for e in world.reporter.of(NotBuilt) if "需人工核对" in e.reasons[0][1]]
+
+
+# ---------- A：G628 同意白名单 ----------
+
+from qianshu.approval.judge import judge_text  # noqa: E402
+
+
+@pytest.mark.parametrize("text", ["金额无误的话我就同意", "同意，但价格改为五", "同意 xxx", "同意建单", "可以", "OK",
+                                  "好的，同意"])
+def test_whitelist_uncertain(text):
+    assert judge_text(text)[0] is False
+
+
+@pytest.mark.parametrize("text", ["同意", "同意。", "同意，谢谢", "合成总，您好！同意，辛苦了", "Hi, 同意 谢谢"])
+def test_whitelist_agree(text):
+    assert judge_text(text)[0] is True
+
+
+def test_whitelist_applies_to_reply():
+    assert not judge_reply((("text/plain", f"同意，但价格改为五\n{D}\n合成原文"),)).approved
+    assert judge_reply((("text/plain", f"同意，谢谢\n{D}\n合成原文"),)).approved
+
+
+# ---------- C：标准顺序头块以主题行收尾（编排者裁定、G632） ----------
+
+STD = "请审批\n---- 转发的原邮件 ----\n发件人：合成甲 <a@example.org>\n发送时间：2026-01-01\n收件人：合成乙；合成丙\n"
+
+
+def test_standard_block_subject_ends_header():
+    result = redact(STD + "抄送：合成丁\n主题：合成申请\n各位好：\n政策一：充值送3天")
+    assert not result.uncertain, result.reason
+    assert "各位好：\n政策一：充值送3天" in result.text
+    assert not any(n in result.text for n in ("合成甲", "合成乙", "合成丙", "合成丁"))
+
+
+@pytest.mark.parametrize("tail, reason", [
+    ("主题：合成申请\n合成戊；合成己\n正文", "after_subject"),          # 主题后紧接人名串
+    ("主题：合成申请\n合成戊 <e@example.org>\n正文", "after_subject"),  # 主题后紧接地址
+    ("主题：合成申请\n抄送：\n正文", "after_subject"),                  # 主题后紧接空值字段
+    ("主题：合成申请\n\n正文一段\n发件人：合成庚\n正文", "header_in_body"),  # 正文里又出现邮件头
+    ("主题：合成申请\n\n正文一段\nSent: 2026-01-02\n正文", "header_in_body"),
+])
+def test_standard_block_negative(tail, reason):
+    result = redact(STD + tail)
+    assert result.uncertain and result.reason == reason
+
+
+def test_shuffled_order_still_uncertain():
+    body = "发件人：合成甲\n收件人：合成乙\n发送时间：2026-01-01\n主题：合成申请\n各位好：\n正文"
+    assert redact(body).uncertain
+
+
+def test_header_after_divider_in_body_is_allowed():
+    body = (STD + "主题：合成申请\n\n正文一段\n\n---- 转发的原邮件 ----\n发件人：合成庚\n发送时间：2026-01-01\n"
+            "收件人：合成辛\n主题：更早\n更早的正文")
+    assert not redact(body).uncertain
+

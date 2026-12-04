@@ -98,7 +98,7 @@ def test_live_skips_replies_before_watermark_and_registered_targets(world):
 
 def test_repeated_approval_builds_once(world):
     _live_app(world, 1)
-    world.mail.reply("<rep1b@example.com>", "<app1@example.org>", "同意，补充一句", when=T0 + timedelta(minutes=5))
+    world.mail.reply("<rep1b@example.com>", "<app1@example.org>", "同意，谢谢", when=T0 + timedelta(minutes=5))
     world.run(times=2)
     assert world.mingdao.count("create") == 1 and len(world.parser.calls) == 1
     [dup] = world.reporter.of(NotBuilt)
