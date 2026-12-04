@@ -165,8 +165,10 @@ def platform_values(rows: tuple[Offer, ...]) -> set[str]:
     return {row.platform.strip().casefold() for row in rows if row.platform and row.platform.strip()}
 
 
-def platform_of(offer: Offer) -> str | None:
-    return offer.name.split("_", 1)[0].casefold() if "_" in offer.name else None
+def same_platform(first: Offer, second: Offer) -> bool:
+    """两条销售品记录的平台字段都非空且相同。"""
+    left, right = ((offer.platform or "").strip().casefold() for offer in (first, second))
+    return bool(left) and left == right
 
 
 def expand_platforms(name: str | None, rows: tuple[Offer, ...]) -> dict[str, str] | None:
@@ -321,8 +323,9 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
                 if gift_name is None:
                     return pending("gift_package_required")
                 base, how = lookup(gift_name, current=False)
-                # 受赠包一律须与当前包同平台，申请明写了其他平台前缀也待核（6.2，收敛轮 1）。
-                if base is not None and platform_of(base) != platform_of(current):
+                # 受赠包一律须与当前包同平台，按两条已查实销售品的平台字段（offer_level_type）比较，
+                # 不看包名前缀；任一方平台字段为空即待核（6.2，G640 窄修）。
+                if base is not None and not same_platform(base, current):
                     return pending("gift_platform_mismatch")
             gift = copy_for(rows, base, day) if base else None
             if gift is None:
