@@ -90,9 +90,9 @@ def test_test_mode_builds_one_with_archive_link_then_deletes(e2e):
     assert name == "【测试】XA_gold"
     assert cells["c_url"] == ARCHIVE_URL                        # 先建存档，链接写进任务审批链接
     assert [test for _, test in e2e.publish.calls] == [True]    # 【测试】存档
-    # 日期整体平移到今天起算（G622），R8 按平移后的结束日期现查。
+    # 日期整体平移到今天起算（G622）；0.6.4.1（G690）测试档以平移后的开始日现查标签，结束日按标签结束日截断。
     today = e2e.clock().date()
-    assert cells["c_start"] == today.isoformat() and e2e.flow.tag_ends[-1] == (today + timedelta(days=29)).isoformat()
+    assert cells["c_start"] == today.isoformat() and e2e.flow.tag_ends[-1] == today.isoformat()
     assert e2e.flow.count("delete") == 1 and e2e.flow.records == {}
     assert e2e.messages("已删除，回读确认记录不存在")
     assert e2e.messages("测试档每次至多建 1 张")

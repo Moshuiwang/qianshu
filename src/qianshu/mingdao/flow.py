@@ -382,13 +382,31 @@ class Flow:
         if template_id is None:
             raise Missing("本公司缺该类型历史政策")
         template = lookup.template_cells(template_id)
-        found = self.tag_lookup(lookup, context, values["user_tags"], values["end_date"])
+        shifted = mode == "测试" and self.shift_dates is not None
+        if shifted:
+            # 0.6.4.1（G690）：测试档平移后结束日期后移，标签仍按原申请日期建。先以开始日期现查（R8 不过即标签已过期），
+            # 再把结束日期截到最早的标签结束日；写入、回读比对与主路 R8 重判都用截断后的值。
+            try:
+                found = self.tag_lookup(lookup, context, values["user_tags"], values["start_date"])
+            except O.Stop as error:
+                if str(error) == R8_TAG_END_EARLIER:
+                    raise Missing(TEST_TAG_EXPIRED) from None
+                raise
+        else:
+            found = self.tag_lookup(lookup, context, values["user_tags"], values["end_date"])
         tag_cell, tag_created = found[0], found[1]
         chosen = [str(n) for n, _ in tag_created]
         if len(chosen) == len(values["user_tags"]) and chosen != list(values["user_tags"]):
             values["user_tags"] = chosen   # 0.6.4（G686）：选用影子标签时写入与回读都用实际选中的全名
         # 现查到的标签结束日期（审核 #1：主路据此重判 R8）；替换的 tag_lookup 只回两项时为空，主路照旧按 R8 拦。
         tag_ends = tuple(found[2]) if len(found) > 2 else ()
+        if shifted and tag_ends:
+            cap = min(str(end)[:10] for _, end in tag_ends)
+            if cap < values["start_date"]:
+                raise Missing(TEST_TAG_EXPIRED)
+            if values["end_date"] > cap:
+                values["end_date"] = cap
+                _note(lookup, f"测试档平移后按 R8 截至标签结束日 {cap}")
         # 同标签查重：政策名取自标签名（G624 Q2），同公司已有政策关联同一标签基本就是重复申请；不依赖名称写法。
         # 只有正式档拦截；演练档同名命中只作对照目标（G602），测试档目标本是历史申请、建后即删，都照常判可建并带回。
         same_tag = lookup.same_tag(context, controls["user_tags"],
@@ -760,6 +778,7 @@ IMAGE_SUFFIX = "_image"
 R8_TAG_END_UNKNOWN = "R8 标签结束日期查不到"
 R8_TAG_END_EARLIER = "R8 标签结束日期早于政策结束"
 R8_TAG_END_INVALID = "R8 标签结束日期无效"
+TEST_TAG_EXPIRED = "测试档：标签已过期"
 UNVERIFIED_COMBINATION = "该类型尚未经真实回读验证"
 
 

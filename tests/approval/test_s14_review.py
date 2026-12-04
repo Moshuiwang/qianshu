@@ -78,8 +78,45 @@ def test_test_mode_tag_r8_on_shifted_end(e2e):
     e2e.mode, e2e.targets, e2e.live_since = "test", ("<r1@example.com>",), None
     _live(e2e, Spec("XA_gold"))
     e2e.run()
-    assert e2e.flow.tag_ends == [(e2e.clock().date() + timedelta(days=29)).isoformat()]
+    # 0.6.4.1（G690）：测试档以平移后的开始日现查标签（过期判定），结束日按标签结束日截断。
+    assert e2e.flow.tag_ends == [e2e.clock().date().isoformat()]
     assert e2e.flow.count("create") == 1
+
+
+def test_g690_test_mode_caps_end_to_tag_end_and_builds(e2e):
+    e2e.mode, e2e.targets, e2e.live_since = "test", ("<r1@example.com>",), None
+    cap = (e2e.clock().date() + timedelta(days=10)).isoformat()
+    e2e.flow.tag_end = cap                      # 平移后结束日（今天 + 29）晚于标签结束日
+    _live(e2e, Spec("XA_gold"))
+    e2e.run()
+    [create] = [c for c in e2e.flow.calls if c[0] == "create"]
+    assert create[2]["c_end"] == cap            # 写入截断后的结束日
+    assert e2e.flow.count("readback") == 1 and not e2e.messages("停写")
+    assert e2e.messages(f"测试档平移后按 R8 截至标签结束日 {cap}")
+    assert not e2e.messages("R8 标签结束日期早于政策结束")
+
+
+def test_g690_test_mode_expired_tag_not_built(e2e):
+    e2e.mode, e2e.targets, e2e.live_since = "test", ("<r1@example.com>",), None
+    e2e.flow.tag_end = (e2e.clock().date() - timedelta(days=1)).isoformat()
+    _live(e2e, Spec("XA_gold"))
+    e2e.run()
+    assert e2e.flow.count("create") == 0
+    assert e2e.messages("测试档：标签已过期")
+
+
+def test_g690_live_mode_still_blocks_r8(e2e):
+    e2e.flow.tag_end = "2027-01-01"             # 同样的标签早于政策结束：正式档照旧按 R8 拦下
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    e2e.run()
+    assert e2e.flow.count("create") == 0
+    assert e2e.messages("R8 标签结束日期早于政策结束")
+
+
+@pytest.mark.parametrize("reason", ["R8 标签结束日期早于政策结束", "R8 标签结束日期查不到", "测试档：标签已过期"])
+def test_g690_r8_reasons_need_configurer(reason):
+    from qianshu.approval.ports import NEEDS_CONFIGURER, reason_category
+    assert reason_category(reason) == NEEDS_CONFIGURER
 
 
 # ---------------------------------------------------------------- 4. 存档五列遇多行即失败

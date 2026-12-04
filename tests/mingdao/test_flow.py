@@ -1544,3 +1544,44 @@ def test_g686_tariff_without_company_column_not_unique(tariff_env):
         del row["f_rate_company"]
     result = only(env.make().plan(env.export(), "正式", COMPANY_A))
     assert isinstance(result, F.Skip) and "本条资费行查不到或不唯一" in result.reason
+
+
+# ---------------------------------------------------------------- 0.6.4.1（G690）测试档平移后按 R8 截至标签结束日
+
+def _shifted_web_plan(env, web, mode, start_days, end_days):
+    start, end = ((env.today + timedelta(days=d)).isoformat() for d in (start_days, end_days))
+    flow = env.make(web=web.reader())
+    flow.shift_dates = lambda i, s, e: (start, end)
+    return only(flow.plan(env.export(), mode, COMPANY_A))
+
+
+def test_g690_test_mode_caps_end_to_tag_end(env, web):
+    cap = (env.today + timedelta(days=30)).isoformat()      # Web 合成标签结束日
+    result = _shifted_web_plan(env, web, "测试", 0, 60)
+    assert isinstance(result, F.Buildable), result
+    item = result.item
+    cells = {c["controlId"]: c["value"] for c in item.controls}
+    assert item.values["end_date"] == cap and cap in cells["c_end"]   # 写入值与回读期望同源（item.controls）
+    assert f"测试档平移后按 R8 截至标签结束日 {cap}" in item.adjustments
+    from qianshu.approval.adapters import _recheck_r8
+    assert _recheck_r8(item) is None
+
+
+def test_g690_test_mode_no_cap_when_within_tag_end(env, web):
+    result = _shifted_web_plan(env, web, "测试", 0, 10)
+    assert isinstance(result, F.Buildable), result
+    assert result.item.values["end_date"] == (env.today + timedelta(days=10)).isoformat()
+    assert not any("截至标签结束日" in a for a in result.item.adjustments)
+
+
+def test_g690_test_mode_expired_tag_not_built(env, web):
+    web.tables["tag"][0]["f_tag_end"] = (env.today - timedelta(days=1)).isoformat() + " 00:00:00"
+    result = _shifted_web_plan(env, web, "测试", 0, 60)
+    assert isinstance(result, F.Skip) and result.reason == F.TEST_TAG_EXPIRED == "测试档：标签已过期"
+
+
+def test_g690_live_mode_still_r8(env, web):
+    # 正式档不平移（草稿结束日为今天 + 4）；标签结束日早于它时照旧按 R8 拦下，不截断。
+    web.tables["tag"][0]["f_tag_end"] = (env.today + timedelta(days=2)).isoformat() + " 00:00:00"
+    result = _shifted_web_plan(env, web, "正式", 0, 60)
+    assert isinstance(result, F.Skip) and result.reason == F.R8_TAG_END_EARLIER
