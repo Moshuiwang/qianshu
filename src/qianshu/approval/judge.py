@@ -48,75 +48,141 @@ def judge_text(text: str) -> tuple[bool, str]:
     return True, "新写部分含「同意」"
 
 
-_QUOTE_SENTINEL = "\ue000引文\ue000"
-_HTML_MARKER = re.compile(r"[-—–_=\s]*(?:回复的原邮件|转发的原邮件|" + re.escape(_QUOTE_SENTINEL) + ")")
 _BLOCK_TAGS = {"address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt", "fieldset",
                "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr",
                "li", "main", "nav", "ol", "p", "pre", "section", "table", "tbody", "td", "tfoot", "th",
                "thead", "tr", "ul"}
-_SKIP_TAGS = {"script", "style", "head", "title"}
+_SKIP_TAGS = {"script", "style"}
+_HIDDEN_ATTRS = {"alt", "title", "value", "placeholder", "aria-label"}
+_HTML_DIVIDER = re.compile(r"-{2,}\s*(?:回复的原邮件|转发的原邮件)\s*-{2,}")
 
 
 class _VisibleText(HTMLParser):
-    """宽松取 HTML 可见文字：不因 id/class/data-*、陌生标签拒绝；忽略 script/style；块级标签断行；
-    blockquote 开头插入引文起点标记。"""
+    """HTML 白名单取字（第三轮 B 项）：只收引文以外、确实可见的正文。
+
+    - script / style 内容与注释剔除；id / class / data-* / 陌生标签不拒绝。
+    - blockquote 内为引文，不收；blockquote 结束后恢复的正文照收。
+    - 显式 <head> 之外（或 body 开始之后）的 head / title 内容、alt / title / value 等属性有非空内容：
+      记为 suspicious（切不准）。
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
+        self.lines: list[str] = [""]
         self.skip = 0
+        self.quote = 0
+        self.hidden = 0
+        self.head = False  # 位于显式 <head> 元素内（且 body 尚未开始）
+        self.hidden_ok = False
+        self.in_body = False
+        self.quoted = False
+        self.suspicious = False
+
+    def _break(self) -> None:
+        if self.lines[-1]:
+            self.lines.append("")
+
+    def _attrs(self, attrs) -> None:
+        if not self.quote and any(name in _HIDDEN_ATTRS and value and value.strip() for name, value in attrs):
+            self.suspicious = True
 
     def handle_starttag(self, tag, attrs):
+        if tag == "body":
+            self.in_body = True
         if tag in _SKIP_TAGS:
             self.skip += 1
-        elif tag == "blockquote":
-            self.parts.append("\n" + _QUOTE_SENTINEL + "\n")
+            return
+        if tag in ("head", "title"):
+            if tag == "head" and not self.in_body:
+                self.head = True
+            if self.hidden == 0:
+                # 只有显式 <head> 里、body 开始前的 head / title 内容算不可见；其余位置有内容即判可疑。
+                self.hidden_ok = self.head and not self.in_body
+            self.hidden += 1
+            return
+        self._attrs(attrs)
+        if tag == "blockquote":
+            self._break()
+            self.quote += 1
+            self.quoted = True
         elif tag in _BLOCK_TAGS:
-            self.parts.append("\n")
+            self._break()
 
     def handle_startendtag(self, tag, attrs):
-        if tag in _BLOCK_TAGS and tag != "blockquote":
-            self.parts.append("\n")
+        self._attrs(attrs)
+        if tag in _BLOCK_TAGS:
+            self._break()
 
     def handle_endtag(self, tag):
         if tag in _SKIP_TAGS:
             self.skip = max(0, self.skip - 1)
+        elif tag in ("head", "title"):
+            self.hidden = max(0, self.hidden - 1)
+            if tag == "head":
+                self.head = False
+        elif tag == "blockquote":
+            self._break()
+            self.quote = max(0, self.quote - 1)
         elif tag in _BLOCK_TAGS:
-            self.parts.append("\n")
+            self._break()
 
     def handle_data(self, data):
-        if not self.skip:
-            self.parts.append(data)
+        if self.skip:
+            return
+        if self.hidden:
+            if not self.hidden_ok and data.strip():
+                self.suspicious = True
+            return
+        if data.strip():
+            self.in_body = True
+        if not self.quote:
+            self.lines[-1] += data
 
 
-def html_visible_text(content: str) -> str | None:
+def _html_authored(content: str) -> str | None:
+    """HTML 段引文以外的可见文字（原邮件分隔行之前）。认不准时返回 None。
+
+    分隔行须单独成行、符合「---- 回复的原邮件 ----」格式；含这几个字的其他写法一律切不准。
+    既无分隔行也无 blockquote：切不准。
+    """
     parser = _VisibleText()
     try:
         parser.feed(content)
         parser.close()
     except (AssertionError, ValueError):
         return None
-    return "".join(parser.parts)
+    if parser.suspicious or parser.skip:
+        return None  # 隐藏位置有内容，或 script / style 未闭合（可能吞掉正文与标记）
+    kept, marker = [], False
+    for line in parser.lines:
+        flat = unicodedata.normalize("NFKC", line).strip()
+        if _HTML_DIVIDER.fullmatch(flat):
+            marker = True
+            break
+        if "回复的原邮件" in flat or "转发的原邮件" in flat:
+            return None
+        kept.append(line)
+    if not (marker or parser.quoted):
+        return None
+    return "\n".join(kept)
 
 
 def _html_matches(authored: str, content: str) -> tuple[bool, str]:
-    """HTML 段可见文字归一后须以纯文本新写部分开头，其后只隔空白 / 分隔线就是原邮件标记或引文起点。"""
-    visible = html_visible_text(content)
-    if visible is None or not visible.strip():
-        return False, "HTML 段取不出可见文字，交人工"
-    flat_html, flat_authored = _normalized(visible), _normalized(authored)
-    if not flat_html.startswith(flat_authored):
+    """HTML 段引文以外的全部可见文字须与纯文本新写部分一致（归一后相等）。"""
+    visible = _html_authored(content)
+    if visible is None:
+        return False, "HTML 段引文边界认不准，交人工"
+    if not visible.strip():
+        return False, "HTML 段取不出新写文字，交人工"
+    if _normalized(visible) != _normalized(authored):
         return False, "HTML 段与纯文本段新写部分不一致，交人工"
-    rest = flat_html[len(flat_authored):]
-    if not _HTML_MARKER.match(rest):
-        return False, "HTML 段新写部分后未紧接原邮件标记，交人工"
     return True, ""
 
 
 def judge_reply(parts: tuple[tuple[str, str], ...]) -> Verdict:
-    """以纯文本段为准切新写部分并按关键词判定；HTML 段只做「前缀一致」核对（S-0-8 编排者裁定）：
-    HTML 可见文字须以纯文本新写部分开头、紧接原邮件标记或引文起点。任一段切不准、不一致、
-    含否定 / 疑问 / 条件说法，都不算同意。没有纯文本段时才按 HTML 结构切分。"""
+    """以纯文本段为准切新写部分并按关键词判定；HTML 段做白名单核对（第三轮 B 项）：
+    引文以外的全部可见文字须与纯文本新写部分一致。任一段切不准、不一致、含否定 / 疑问 / 条件说法，
+    都不算同意。没有纯文本段时才按 HTML 结构切分。"""
     raw_mentions = any(AGREE in _normalized(content) for _, content in parts)
     if not parts:
         return Verdict(False, "回复没有可读正文", None, raw_mentions)

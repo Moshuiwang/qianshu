@@ -28,8 +28,11 @@ CREATE TABLE IF NOT EXISTS reply_done (
     PRIMARY KEY (scope, reply_id));
 CREATE TABLE IF NOT EXISTS application (
     scope TEXT NOT NULL, application_id TEXT NOT NULL, reply_id TEXT NOT NULL, at TEXT NOT NULL,
-    authored TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0, planned INTEGER,
+    authored TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0, planned TEXT,
     PRIMARY KEY (scope, application_id));
+CREATE TABLE IF NOT EXISTS announced (
+    scope TEXT NOT NULL, application_id TEXT NOT NULL, item TEXT NOT NULL, at TEXT NOT NULL,
+    PRIMARY KEY (scope, application_id, item));
 CREATE TABLE IF NOT EXISTS send (
     id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, application_id TEXT NOT NULL,
     item_key TEXT NOT NULL, name TEXT NOT NULL, test INTEGER NOT NULL, status TEXT NOT NULL,
@@ -80,7 +83,7 @@ def _parse(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
 
-SCHEMA_VERSION = 3  # 060 未部署过，表结构变了就升版本、换新路径，不做迁移（审核 #1）
+SCHEMA_VERSION = 4  # 060 未部署过，表结构变了就升版本、换新路径，不做迁移（审核 #1）
 
 
 class LedgerVersionError(RuntimeError):
@@ -198,10 +201,24 @@ class Ledger:
         with self.tx() as db:
             db.execute("UPDATE application SET finished=1 WHERE scope=? AND application_id=?", (scope, application_id))
 
-    def set_planned(self, scope: str, application_id: str, planned: int) -> None:
+    def set_planned(self, scope: str, application_id: str, names: list[str]) -> None:
+        """登记本批全部条目名（第三轮 E 项）：收尾时逐条看是否已有发送记录或已公告。"""
         with self.tx() as db:
             db.execute("UPDATE application SET planned=? WHERE scope=? AND application_id=?",
-                       (planned, scope, application_id))
+                       (json.dumps(names, ensure_ascii=False), scope, application_id))
+
+    def planned(self, scope: str, application_id: str) -> list[str] | None:
+        row = self.application_row(scope, application_id)
+        return None if row is None or row["planned"] is None else json.loads(row["planned"])
+
+    def announce(self, scope: str, application_id: str, names: list[str], at: datetime) -> None:
+        with self.tx() as db:
+            db.executemany("INSERT OR IGNORE INTO announced (scope, application_id, item, at) VALUES (?, ?, ?, ?)",
+                           [(scope, application_id, name, _iso(at)) for name in names])
+
+    def announced(self, scope: str, application_id: str) -> set[str]:
+        return {row[0] for row in self.db.execute(
+            "SELECT item FROM announced WHERE scope=? AND application_id=?", (scope, application_id))}
 
     def unfinished_applications(self) -> list[sqlite3.Row]:
         return list(self.db.execute("SELECT * FROM application WHERE finished=0 ORDER BY at"))

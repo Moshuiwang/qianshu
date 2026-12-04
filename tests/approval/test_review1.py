@@ -5,6 +5,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
+from email import message_from_string, policy
 from approval_fakes import OWNER, T0, World, item
 
 from qianshu.approval.judge import judge_reply, judge_text
@@ -156,7 +157,7 @@ def test_structure_walker_counts_business_parts():
          [b"ATTACHMENT", [b"FILENAME", b"note.txt"]]],
         b"MIXED",
     ]
-    assert unparsed_parts(structure) == (("image/jpeg", 300000), ("application/pdf", 90000), ("text/plain", 50))
+    assert unparsed_parts(structure, _plain_mime) == (("image/jpeg", 300000), ("application/pdf", 90000), ("text/plain", 50))
 
 
 # ---------- 4. 同批重名按 name_key ----------
@@ -382,3 +383,8 @@ def test_drill_same_tag_block_and_renewal(tmp_path):
     assert verdicts == ["renewal", "overlap", "unknown", "renewal", None, "renewal"]
     assert record["items"][5]["buildable"] is True and record["items"][5]["same_tag"]["records"][0][0] == "rec-c"
     assert "无法判定" in (tmp_path / "drill" / f"{fingerprint('<app1@example.org>')[:16]}.md").read_text()
+
+
+def _plain_mime(section):
+    """合成段头：普通正文段（无文件名）。"""
+    return message_from_string("Content-Type: text/plain; charset=utf-8\n\n", policy=policy.default)

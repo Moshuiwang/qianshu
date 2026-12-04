@@ -242,6 +242,18 @@ def _plain_text(kind: str, content: str) -> str:
     return parser.get_text()
 
 
+def is_body_text(mime: EmailMessage) -> bool:
+    """正文用的文本段：text/plain 或 text/html、非附件、无文件名（get_filename 能还原 RFC 2231 分段编码）。
+
+    正文读取与 060 附件判定共用这一个判定（#221 第三轮 D 项）。
+    """
+    return (
+        mime.get_content_type() in {"text/plain", "text/html"}
+        and mime.get_content_disposition() in {None, "inline"}
+        and mime.get_filename() is None
+    )
+
+
 def body_parts(mailbox: ReadOnlyMailbox, uid: int, raw_headers: bytes) -> tuple[tuple[str, str], ...]:
     """只读取正文用的文本段，跳过文件附件、转发邮件及内嵌资源。"""
     mime_sections: dict[str, bytes] = {"": raw_headers}
@@ -256,11 +268,7 @@ def body_parts(mailbox: ReadOnlyMailbox, uid: int, raw_headers: bytes) -> tuple[
         for section in _text_sections(mailbox.structure(uid), read_mime):
             mime = read_mime(section)
             kind = mime.get_content_type()
-            if (
-                kind not in {"text/plain", "text/html"}
-                or mime.get_content_disposition() not in {None, "inline"}
-                or mime.get_filename() is not None
-            ):
+            if not is_body_text(mime):
                 continue
             raw_body = mailbox.section(uid, section or "TEXT")
             raw_mime = mime_sections[section]

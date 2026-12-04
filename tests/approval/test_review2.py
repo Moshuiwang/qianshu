@@ -4,6 +4,7 @@ import sqlite3
 from datetime import timedelta
 
 import pytest
+from email import message_from_string, policy
 from approval_fakes import T0, World, item
 
 from qianshu.approval.judge import judge_reply, judge_text
@@ -40,10 +41,10 @@ def test_html_quote_start_counts_as_marker():
 
 @pytest.mark.parametrize("html, reason", [
     (_html("暂不同意"), "不一致"),
-    (_html("同意，另外金额核实后才同意"), "未紧接"),             # #2：HTML 只写的条件
-    ("<div>同意</div><div>附言一行</div><div>---- 回复的原邮件 ----</div>", "未紧接"),
-    ("<div>同意</div><p>原文没有标记</p>", "未紧接"),
-    ("<script>同意</script>", "取不出"),
+    (_html("同意，另外金额核实后才同意"), "不一致"),             # #2：HTML 只写的条件
+    ("<div>同意</div><div>附言一行</div><div>---- 回复的原邮件 ----</div>", "不一致"),
+    ("<div>同意</div><p>原文没有标记</p>", "认不准"),   # 第三轮 B：无标记无引文
+    ("<script>同意</script>", "认不准"),
 ])
 def test_html_prefix_mismatch_is_uncut(html, reason):
     verdict = judge_reply((("text/plain", "同意" + DIV), ("text/html", html)))
@@ -84,9 +85,9 @@ def test_image_threshold_from_data():
     small_sig = [b"IMAGE", b"PNG", [b"NAME", b"logo.png"], b"<s1>", b"NIL", b"BASE64", b"2526"]
     mid = [b"IMAGE", b"PNG", [b"NAME", b"shot.png"], b"<s2>", b"NIL", b"BASE64", b"8802"]
     plain = [b"TEXT", b"PLAIN", [b"CHARSET", b"utf-8"], b"NIL", b"NIL", b"7BIT", b"10", b"1"]
-    assert unparsed_parts([plain, small_sig, mid, b"MIXED"]) == (("image/png", 8802),)
+    assert unparsed_parts([plain, small_sig, mid, b"MIXED"], _plain_mime) == (("image/png", 8802),)
     no_size = [b"IMAGE", b"GIF", b"NIL", b"NIL", b"NIL", b"BASE64", b"NIL"]
-    assert unparsed_parts([plain, no_size, b"MIXED"]) == (("image/gif", 0),)  # 拿不准按业务图片
+    assert unparsed_parts([plain, no_size, b"MIXED"], _plain_mime) == (("image/gif", 0),)  # 拿不准按业务图片
 
 
 # ---------- #4 原始日期逐条绑定 ----------
@@ -134,12 +135,14 @@ def test_bad_header_is_skipped_and_watermark_advances(world):
 # ---------- #6 HTML 表格头：单元格换行出现的空行 ----------
 
 def test_redact_table_cells_split_by_blank_lines():
-    from qianshu.approval.redact import redact_quoted_headers
     text = ("请审批\n\n发件人：\n\n合成甲\n\n收件人：\n\n合成乙\n\n合成丙\n\n抄送：\n\n合成丁\n\n"
             "主题：\n\n合成申请\n\n正文第一段")
-    out = redact_quoted_headers(text)
-    assert not any(name in out for name in ("合成甲", "合成乙", "合成丙", "合成丁"))
+    from qianshu.approval.redact import redact
+    result = redact(text)
+    out = result.text
     assert "正文第一段" in out
+    # 第三轮 C 项：不确定的正文整封交人工、不出站（不解析、不存档、不汇报），遮盖结果仅供核对
+    assert result.uncertain  # 第三轮 C 项：字段值为空且下一行是空行，判不确定（整封交人工）
 
 
 # ---------- #7 没有分隔就判切不准 ----------
@@ -207,7 +210,7 @@ def test_uncertain_redaction_goes_manual(world, body):
 
 
 def test_certain_redaction_still_parses(world):
-    body = "请审批\n---- 转发邮件 ----\n发件人：合成甲 <a@example.org>\n收件人：合成乙\n    合成丙\n主题：合成\n\n正文"
+    body = "请审批\n---- 转发邮件 ----\n发件人：合成甲 <a@example.org>\n收件人：合成乙；\n    合成丙\n主题：合成\n\n正文"
     world.mail.application("<app1@example.org>", text=body)
     world.mail.reply("<rep1@example.com>", "<app1@example.org>")
     world.run()
@@ -221,7 +224,7 @@ def test_text_part_with_filename_is_attachment():
     plain = [b"TEXT", b"PLAIN", [b"CHARSET", b"utf-8"], b"NIL", b"NIL", b"7BIT", b"10", b"1"]
     named = [b"TEXT", b"PLAIN", [b"CHARSET", b"utf-8"], b"NIL", b"NIL", b"7BIT", b"80", b"3", b"NIL",
              [b"INLINE", [b"FILENAME", b"rules.txt"]]]
-    assert unparsed_parts([plain, named, b"MIXED"]) == (("text/plain", 80),)
+    assert unparsed_parts([plain, named, b"MIXED"], _plain_mime) == (("text/plain", 80),)
 
 
 # ---------- #13 收尾后不多报 ----------
@@ -247,3 +250,8 @@ def test_recovery_does_not_report_partial_when_batch_complete(world):
     world.run(times=2)
     assert not [e for e in world.reporter.of(NotBuilt) if "需人工核对" in e.reasons[0][1]]
     assert world.mingdao.count("create") == 1
+
+
+def _plain_mime(section):
+    """合成段头：普通正文段（无文件名）。"""
+    return message_from_string("Content-Type: text/plain; charset=utf-8\n\n", policy=policy.default)

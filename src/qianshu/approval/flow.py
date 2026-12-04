@@ -40,8 +40,6 @@ ORPHAN = "申请已占用但未完成：需人工核对"
 PARTIAL = "重启前本批未处理完，未发出的条目需人工核对"
 NO_SEPARATION = "新写部分与原文之间没有分隔，切不准，交人工"
 REDACT_UNCERTAIN = "遮盖边界不确定，交人工"
-TERMINAL = {"unknown", "failed", "match", "mismatch", "pending_guardian",
-            "delete_deleted", "delete_failed", "delete_unknown"}
 PENDING_GUARDIAN = "pending_guardian"  # 测试单回读不一致：保留不删，待守望者核对
 
 
@@ -150,9 +148,10 @@ class Engine:
         for app in self.ledger.unfinished_applications():
             sends = [r for r in self.ledger.sends()
                      if r["application_id"] == app["application_id"] and r["scope"] == app["scope"]]
-            complete = (app["planned"] is not None and len(sends) >= app["planned"]
-                        and all(r["status"] in TERMINAL for r in sends))
-            # 本批条目已全部收尾（建成回读一致或已正常报告）时不再追加提示（审核 #13）。
+            planned = self.ledger.planned(app["scope"], app["application_id"])
+            covered = {r["name"] for r in sends} | self.ledger.announced(app["scope"], app["application_id"])
+            # 补报只看是否还有既无发送记录、也未公告的条目（第三轮 E 项）；停写后逐条公告的也算已收尾。
+            complete = planned is not None and all(name in covered for name in planned)
             if not complete:
                 self.report(NotBuilt(app["reply_id"], app["application_id"],
                                      ((WHOLE, PARTIAL if sends else ORPHAN),), app["authored"]))
@@ -332,7 +331,7 @@ class Engine:
         app_id = batch.application_id
         if not approval_url:
             # 测试单与正式单都填本批存档链接（G610）；链接为空直接判失败，不调用 create、不占额度。
-            self.report(NotBuilt(reply, app_id, ((item.name, "存档链接为空，未建"),), batch.authored_reply))
+            self._not_built(reply, batch, ((item.name, "存档链接为空，未建"),))
             return None
         send_id = self.ledger.register_send(scope, app_id, item.key, item.name, test, self.now(),
                                             country=item.country, company=item.company, item_json=_item_json(item))
@@ -380,19 +379,27 @@ class Engine:
             return f"found:{found.record_id}"
         return "not_found" if isinstance(found, NotFound) else "unknown"
 
+    def _not_built(self, reply: str, batch: ArchiveBatch, reasons) -> None:
+        """逐条公告不建的条目，并登记为已公告（收尾判断用）。先报后记：中断时宁可重报，不漏报。"""
+        self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
+        self.ledger.announce(self.mode.value, batch.application_id, [name for name, _ in reasons], self.now())
+
+    def _plan_names(self, batch: ArchiveBatch, ok, reasons) -> None:
+        names = list(dict.fromkeys([item.name for item in ok] + [name for name, _ in reasons]))
+        self.ledger.set_planned(self.mode.value, batch.application_id, names)
+
     # ---------- 测试档 ----------
     def _test(self, reply: str, batch: ArchiveBatch, plan: Plan, parsed: Parsed) -> None:
         ok, reasons = self.eligible(plan, parsed)
+        self._plan_names(batch, ok, reasons)
         if not ok:
-            self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
+            self._not_built(reply, batch, reasons)
             return
         item, rest = ok[0], ok[1:]
         reasons += [(other.name, "测试档每次至多建 1 张") for other in rest]
-        # 先报不建条目并登记本批计划条数，收尾时据此判断是否已全部完成（审核 #13）。
         if reasons:
-            self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
+            self._not_built(reply, batch, reasons)
             reasons = []
-        self.ledger.set_planned("test", batch.application_id, 1)
         # 测试批与正式批同一条路：先建【测试】存档，任务审批链接填它；失败或未知整批不建（G610）。
         published = self._publish(batch, True)
         if not isinstance(published, Link):
@@ -404,7 +411,7 @@ class Engine:
                 # 只有回读一致才删；不一致已保留并置停写位（审核 P1-6）。
                 self._delete_once(created[0], item, created[1])
         if reasons:
-            self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
+            self._not_built(reply, batch, reasons)
 
     def _delete_once(self, send_id: int, item: PlanItem, record_id: str) -> None:
         # 先登记「删除已发出」，重启后见到这个状态不重发。
@@ -421,13 +428,13 @@ class Engine:
     # ---------- 正式档 ----------
     def _live(self, reply: str, batch: ArchiveBatch, plan: Plan, parsed: Parsed) -> None:
         ok, reasons = self.eligible(plan, parsed)
+        self._plan_names(batch, ok, reasons)
         if ok and self.ledger.stop_active() is not None:
             reasons += [(item.name, "停写位生效") for item in ok]
             ok = []
         if reasons:
-            self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
+            self._not_built(reply, batch, reasons)
             reasons = []
-        self.ledger.set_planned("live", batch.application_id, len(ok))
         if ok:
             published = self._publish(batch, False)
             if not isinstance(published, Link):
@@ -440,4 +447,4 @@ class Engine:
                     break
                 self._create_one("live", reply, batch, item, False, published.url)
         if reasons:
-            self.report(NotBuilt(reply, batch.application_id, tuple(reasons), batch.authored_reply))
+            self._not_built(reply, batch, reasons)
