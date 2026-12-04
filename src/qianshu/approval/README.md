@@ -23,13 +23,16 @@
 [--trial-switches <050 开关文件>] [--companies-file ...]`：单独的常驻进程，单线程每 300 秒跑一轮 `Engine.run_once`。
 `--handoff-only` 不再装配 050 试运行路径（传了 `--trial-switches` 只提示后忽略），代码删除留到 W5。
 
-启动前拒绝：档位不为 off 且任一 `MAIL_TRIAL_*_ENABLED` 为开；测试 / 正式档 `FEISHU_ARCHIVE_LINK_SHARE_ENTITY` 不是
-`tenant_readable` / `tenant_editable`（G635，演练档只提示）；测试 / 正式档业务私有配置缺 `FEISHU_CONFIGURATOR_OPEN_ID`。
+启动前拒绝：档位不为 off 且任一 `MAIL_TRIAL_*_ENABLED` 为开；测试 / 正式档 `FEISHU_ARCHIVE_LINK_SHARE_ENTITY` 不等于
+`anyone_readable`（D14、产品文档 6.7；G648 撤回 G635 条件 1，演练档只提示）；测试 / 正式档业务私有配置缺 `FEISHU_CONFIGURATOR_OPEN_ID`。
 
 适配层（`adapters.py`）：`ExportParser` 把整封解析结果打包成 Flow 的 export；`MingdaoAdapter` 把 Flow 结果映射成
 `PlanItem`（演练档同名命中只作对照、测试档以原始日期判定后整体平移、R8 按平移后结束日期现查），`create` 先绑定存档链接，
 重启后凭台账 `values` 与 `approval_url` 还原拟写入值回读，还原不了返回 Failed；`ArchiveAdapter` → `feishu.archive.publish`；
 `ReportAdapter` → `feishu.report.Reporter`，演练汇总的不建原因按 `block_category` 归到 `report.BLOCK_REASONS`。
+@ 配置负责人按产品文档 6.5：正式档建单结果（建成、未建）、同意回复无法处理（整封不建、未判为同意）、存档失败或结果未知、
+建单结果未知、写错停写都 @；演练汇总、测试档逐条不建与测试单建删结果、运行提示不 @。建成与测试单汇报带 Flow 给出的「自动调整」
+（如「互斥组按默认填是」），条目落台账时一并保存，重启回读后照列。
 出口比对登记值（`service.sensitive_values`）含飞书 / 明道云凭据、官方接口令牌与应用 ID、网页会话 cookie。
 
 ## 守望者命令（只动本地台账）

@@ -53,7 +53,8 @@ def _item_json(item: PlanItem) -> str:
                        "company": item.company, "values": dict(item.values),
                        "shift_days": item.shift_days, "original_start": item.original_start,
                        "original_end": item.original_end, "draft_index": item.draft_index,
-                       "approval_url": item.approval_url}, ensure_ascii=False, default=str)
+                       "approval_url": item.approval_url, "adjustments": list(item.adjustments)},
+                      ensure_ascii=False, default=str)
 
 
 def _item_from_ledger(row: Any) -> PlanItem:
@@ -64,7 +65,8 @@ def _item_from_ledger(row: Any) -> PlanItem:
                     values=data.get("values") or {}, buildable=True, company=data.get("company"),
                     shift_days=data.get("shift_days"), original_start=data.get("original_start"),
                     original_end=data.get("original_end"), draft_index=data.get("draft_index"),
-                    approval_url=data.get("approval_url"))
+                    approval_url=data.get("approval_url"),
+                    adjustments=tuple(str(a) for a in data.get("adjustments") or ()))
 
 
 class Engine:
@@ -361,7 +363,7 @@ class Engine:
         if isinstance(check, Match):
             self.ledger.update_send(send_id, "match", self.now())
             self.report(Built(app_id, item.name, record_id, test, authored,
-                              item.shift_days, item.original_start, item.original_end))
+                              item.shift_days, item.original_start, item.original_end, tuple(item.adjustments)))
             return True
         fields = tuple(check.fields) if isinstance(check, Mismatch) and check.fields else ("回读未完成",)
         self.ledger.set_stop(f"回读不一致：{item.name}", self.now())

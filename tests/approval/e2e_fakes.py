@@ -44,6 +44,7 @@ class Spec:
     country: str = "甲国"
     start: str = "2026-06-01"
     end: str = "2026-06-30"
+    mutex: str | None = None   # 申请正文写明的互斥组；None 表示没写（建单侧按默认填「是」并记自动调整）
 
 
 class _Field:
@@ -68,8 +69,11 @@ class _Draft:
 
     def to_dict(self):
         s = self.spec
-        return {"policy_id": f"p{self.index}", "policy_name": {"value": s.name}, "country": s.country,
+        data = {"policy_id": f"p{self.index}", "policy_name": {"value": s.name}, "country": s.country,
                 "start_date": s.start, "end_date": s.end}
+        if s.mutex is not None:
+            data["maintain_mutual_exclusion_group"] = s.mutex
+        return data
 
 
 class _Policy:
@@ -185,7 +189,9 @@ class FakeFlow:
                           values={"policy_name": name, "start_date": start, "end_date": draft["end_date"],
                                   "policy_type": "定向政策", "benefit_type": "赠送时长"},
                           approval_control="c_url", tag_created=((name, "2026-01-01 08:00:00"),),
-                          tags=(("tag-row", name),))
+                          tags=(("tag-row", name),),
+                          # 与 create_order.order_fields 同口径：正文没写互斥组时按默认填是并记自动调整（R7）。
+                          adjustments=() if draft.get("maintain_mutual_exclusion_group") else ("互斥组按默认填是",))
             if mode == "测试" and seen:
                 results.append(F.Skip(index, draft["policy_id"], name, "测试档每次至多建 1 张"))
                 continue
@@ -268,7 +274,8 @@ class E2E:
         archive = ArchiveAdapter(self.config, sensitive_values=(COOKIE,), publish=self.publish, now=self.clock)
         return Engine(self.settings, self.ledger, open_mail=self.mail.open, parser=ExportParser(self.pipeline.make),
                       mingdao=MingdaoAdapter(self.flow), archive=archive,
-                      reporter=ReportAdapter(self.reporter, lambda rid: f"https://md.example.invalid/row/{rid}"),
+                      reporter=ReportAdapter(self.reporter, lambda rid: f"https://md.example.invalid/row/{rid}",
+                                             self.settings.mode),
                       now=self.clock)
 
     def run(self, times=1):

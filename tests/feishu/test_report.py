@@ -41,11 +41,11 @@ CASES = [
      "已达回放上限，剩余 7 封未回放。"),
     (r.Created((r.CreatedItem("示例政策_01", _MD + "1"), r.CreatedItem("示例政策_02", _MD + "2")),
                "https://" + "feishu.cn/docx/Doc"),
-     "已建单 2 条（新建状态，待人工提交）：\n"
+     f"{_AT} 已建单 2 条（新建状态，待人工提交）：\n"
      f"- 示例政策_01：{_MD}1\n- 示例政策_02：{_MD}2\n本批存档：https://feishu.cn/docx/Doc"),
     (r.Unbuilt((r.UnbuiltItem("示例政策_03", "组合未验证"),), reply="同意\n发件人：合成者 <a@example.test>",
                fields=(("活动周期", "未确定"),)),
-     "未建单 1 条：\n- 示例政策_03：组合未验证\n需补充或核对的字段：\n- 活动周期：未确定\n"
+     f"{_AT} 未建单 1 条：\n- 示例政策_03：组合未验证\n需补充或核对的字段：\n- 活动周期：未确定\n"
      "回复新写部分：同意\n[已脱敏]"),
     (r.ResultUnknown("建单", "示例政策_04"),
      f"{_AT} 「示例政策_04」建单结果未知，未重发，请核对明道云与存档后人工处理。"),
@@ -56,7 +56,7 @@ CASES = [
      f"测试单「【测试】示例政策_06」已建：{_MD}6；已删除，回读确认记录不存在。"),
     (r.TestOrder("【测试】示例政策_07", True, _MD + "7", False, "无删除权限"),
      f"测试单「【测试】示例政策_07」已建：{_MD}7；删除未成功（无删除权限），单据保留新建状态，由人工处理。"),
-    (r.NotApproved("新写部分不含「同意」"), "收到回复，未判为同意，未建单：新写部分不含「同意」"),
+    (r.NotApproved("新写部分不含「同意」"), f"{_AT} 收到回复，未判为同意，未建单：新写部分不含「同意」"),
     (r.ReadFailing("2030-01-01 00:00"), "收信邮箱自 2030-01-01 00:00（UTC）起连续读取失败已超过 1 小时，恢复后再提示。"),
     (r.ReadRecovered("2030-01-01 00:00", "2030-01-01 02:10"),
      "收信邮箱读取已恢复（2030-01-01 00:00 至 2030-01-01 02:10，UTC）。"),
@@ -70,7 +70,8 @@ def test_snapshot_and_mentions(event, expected):
     rep, sent = _reporter()
     assert rep.report(event) == "sent"
     assert sent == [expected]
-    assert ("<at " in sent[0]) == isinstance(event, (r.ResultUnknown, r.WrongWriteHalt))
+    assert ("<at " in sent[0]) == isinstance(event, (r.ResultUnknown, r.WrongWriteHalt, r.Created, r.Unbuilt,
+                                                       r.NotApproved))
 
 
 def test_drill_report_markdown_snapshot_not_sent():
@@ -156,7 +157,7 @@ def test_adjustments_listed_and_omitted_when_empty():
     items = (r.CreatedItem("示例政策_09", _MD + "9"),)
     rep.report(r.Created(items, adjustments=("互斥组按默认填是", "开始日期早于今日，按今日")))
     rep.report(r.Created(items, adjustments=()))
-    assert sent[0] == (f"已建单 1 条（新建状态，待人工提交）：\n- 示例政策_09：{_MD}9\n"
+    assert sent[0] == (f"{_AT} 已建单 1 条（新建状态，待人工提交）：\n- 示例政策_09：{_MD}9\n"
                        "自动调整：\n- 互斥组按默认填是\n- 开始日期早于今日，按今日")
     assert "自动调整" not in sent[1]
     md = rep.drill_report(r.DrillReport("区域甲", "同意", (), adjustments=("互斥组按默认填是",)))
@@ -213,4 +214,62 @@ def test_angle_brackets_escaped_no_injected_mention():
     rep.report(r.NotApproved('<at user_id="all">所有人</at>'))
     rep.report(r.Created((r.CreatedItem('<at user_id="ou_x">某人</at>', _MD + "1"),)))
     for text in sent:
-        assert "<at" not in text and "&lt;at" in text
+        # 两类事件按 6.5 都 @ 配置负责人：只允许开头这一处真 @，申请来源的 <at> 一律转义。
+        assert text.startswith(_AT + " ") and text.count("<at") == 1 and "&lt;at" in text
+
+
+# ---- S-1-4 补：6.5 的 @ 表逐行核对（每行一条） ----
+
+def _mentioned(event):
+    rep, sent = _reporter()
+    assert rep.report(event) == "sent"
+    return sent[0].startswith(_AT + " ")
+
+
+def test_at_65_batch_result_live_created():
+    assert _mentioned(r.Created((r.CreatedItem("示例政策", _MD + "1"),)))
+
+
+def test_at_65_batch_result_live_unbuilt():
+    assert _mentioned(r.Unbuilt((r.UnbuiltItem("示例政策", "组合未验证"),)))
+
+
+def test_at_65_drill_report_not_mentioned():
+    assert not _mentioned(SUMMARY)
+
+
+def test_at_65_test_order_result_not_mentioned():
+    assert not _mentioned(r.TestOrder("【测试】示例政策", True, _MD + "1", True))
+    assert not _mentioned(r.TestOrder("【测试】示例政策", False, reason="合成原因"))
+    assert not _mentioned(r.Unbuilt((r.UnbuiltItem("【测试】示例政策", "组合未验证"),), notify=False))
+
+
+def test_at_65_reply_unprocessable():
+    assert _mentioned(r.NotApproved("新写部分切不准"))
+    assert _mentioned(r.Unbuilt((r.UnbuiltItem("整封", "找不到所回复的收件箱申请邮件"),)))
+
+
+def test_at_65_archive_failed_or_unknown():
+    assert _mentioned(r.Unbuilt((r.UnbuiltItem("示例政策", "存档失败，本批不建"),)))
+    assert _mentioned(r.ResultUnknown("存档", detail="本批不建，不重做"))
+
+
+def test_at_65_create_result_unknown():
+    assert _mentioned(r.ResultUnknown("建单", "示例政策"))
+
+
+def test_at_65_wrong_write_halt():
+    assert _mentioned(r.WrongWriteHalt("示例政策", _MD + "1", ("活动周期",)))
+
+
+@pytest.mark.parametrize("event", [
+    r.ParseLimitExceeded("2030-01-01"), r.ReadFailing("2030-01-01 00:00"),
+    r.ReadRecovered("2030-01-01 00:00", "2030-01-01 02:00"), r.UidValidityChanged(), r.UidValidityChanged(False)])
+def test_at_65_runtime_hints_not_mentioned(event):
+    assert not _mentioned(event)
+
+
+def test_at_65_created_lists_adjustments():
+    rep, sent = _reporter()
+    rep.report(r.Created((r.CreatedItem("示例政策", _MD + "1"),), adjustments=("互斥组按默认填是",)))
+    assert "自动调整：\n- 互斥组按默认填是" in sent[0]

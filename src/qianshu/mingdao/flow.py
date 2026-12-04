@@ -70,6 +70,8 @@ class Item:
     existing_same_tag: tuple = ()
     # #225「建单时现查 / 必须预配」清单在本公司、本组合下合并后的条目（组合级覆盖公司级）；清单缺失时为空。
     checklist: dict = field(default_factory=dict)
+    # create_order.order_fields 给出的「自动调整」（默认值、时长换算、日期顺延等，含「互斥组按默认填是」）；群汇报照列（6.5）。
+    adjustments: tuple = ()
 
     @property
     def is_test(self):
@@ -304,7 +306,7 @@ class Flow:
         O.require(country_result.get("value") in (None, company), "本条公司（国家）与整封不一致")
         today = datetime.fromtimestamp(self.clock(), UTC).date()
         # R1（开始日期顺延）、R7（互斥组为否转人工）与入口限制（只放定向、触发次数否且倍数 1）都在 order_fields 内。
-        values, inactive, _, _, pending = O.order_fields(draft, sources, owners, today, self.options)
+        values, inactive, adjustments, _, pending = O.order_fields(draft, sources, owners, today, self.options)
         O.require(not pending, "降包用户取消优惠须确认具体取值")
         O.require(values.get("after_offer") != "指定节目包", "指定升包任务的条目暂不建（升包任务表无读权限）")
         if mode == "测试" and not values["policy_name"].startswith(TEST_PREFIX):
@@ -395,7 +397,8 @@ class Flow:
         O.require(not same, "平台已有同名记录，未建单")
         return Item(index=index, policy_id=policy_id, name=values["policy_name"], company=company, mode=mode,
                     controls=tuple(written), preview=tuple(preview), values=values, approval_control=approval_control,
-                    tag_created=tag_created, checklist=merged, tags=tags, existing_same_tag=tuple(same_tag))
+                    tag_created=tag_created, checklist=merged, tags=tags, existing_same_tag=tuple(same_tag),
+                    adjustments=tuple(dict.fromkeys(str(a) for a in adjustments)))
 
     def _draft_cell(self, lookup, control, spec, value):
         if spec["type"] in O._SELECT:

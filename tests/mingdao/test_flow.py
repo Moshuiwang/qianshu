@@ -1240,3 +1240,23 @@ def test_s14_history_and_template_exclude_new_status_records(env):
     env.server.tags[H1] = [{"rowId": TAG_ID, "k_tagname": "合成标签"}]
     formal = only(env.make().plan(env.export(), "正式", COMPANY_A))
     assert isinstance(formal, F.Skip) and formal.reason == F.SAME_TAG
+
+
+# ---------------------------------------------------------------- S-1-4 补：自动调整随条目带回（6.5、R7）
+
+def test_s14_unstated_mutual_exclusion_adjustment_kept_on_item(env):
+    """申请正文没写互斥组（默认规则填「是」）：Flow 须把 create_order 给出的「互斥组按默认填是」带回条目，供群汇报列出。"""
+    export = env.export()
+    draft = export["drafts"][0]
+    result = draft["field_results"]["maintain_mutual_exclusion_group"]
+    result.update(source="默认规则", evidence=[])
+    result["statement"].update(status="原文未写", evidence=[], value=None)
+    draft["maintain_mutual_exclusion_group"]["evidence"] = []
+    item = built(env, export=export)
+    assert "互斥组按默认填是" in item.adjustments
+    assert json.loads(next(c["value"] for c in item.controls if c["controlId"] == "c_maintain_mutual_exclusion_group")) \
+        == ["opt_mutex_yes"]
+
+
+def test_s14_stated_mutual_exclusion_has_no_default_adjustment(env):
+    assert "互斥组按默认填是" not in built(env).adjustments

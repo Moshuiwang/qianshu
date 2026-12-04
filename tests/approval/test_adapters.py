@@ -1,4 +1,4 @@
-"""S-1-4 适配层与装配：原因归类、重启回读、出口脱敏、G635 启动核对、--approval 入口（合成数据）。"""
+"""S-1-4 适配层与装配：原因归类、重启回读、出口脱敏、分享范围启动核对（D14 / G648）、--approval 入口（合成数据）。"""
 
 from __future__ import annotations
 
@@ -123,19 +123,19 @@ def test_e2e_reporter_registers_cookie(e2e):
     assert not [text for text in e2e.sent if COOKIE in text]
 
 
-# ---------------------------------------------------------------- 第 8 项：G635 与装配
+# ---------------------------------------------------------------- 第 8 项：分享范围（D14 / G648）与装配
 
 @pytest.mark.parametrize("mode", ["test", "live"])
-@pytest.mark.parametrize("value", ["anyone_readable", "anyone_editable", "", "closed"])
-def test_g635_refuses_non_tenant_share_for_test_and_live(mode, value):
+@pytest.mark.parametrize("value", ["tenant_readable", "tenant_editable", "anyone_editable", "", "closed"])
+def test_g648_refuses_share_other_than_anyone_readable_for_test_and_live(mode, value):
     with pytest.raises(ConfigError):
         S.check_share_scope(mode, {S.SHARE_KEY: value} if value else {})
 
 
-def test_g635_dryrun_only_warns_and_tenant_passes():
-    assert S.check_share_scope("dryrun", {S.SHARE_KEY: "anyone_readable"}) == S.SHARE_WARNING
+def test_g648_dryrun_only_warns_and_anyone_readable_passes():
+    assert S.check_share_scope("dryrun", {S.SHARE_KEY: "tenant_readable"}) == S.SHARE_WARNING
     for mode in ("dryrun", "test", "live"):
-        assert S.check_share_scope(mode, {S.SHARE_KEY: "tenant_readable"}) is None
+        assert S.check_share_scope(mode, {S.SHARE_KEY: "anyone_readable"}) is None
 
 
 def _files(tmp_path, mode, share, trial=None):
@@ -158,22 +158,22 @@ def _files(tmp_path, mode, share, trial=None):
 def test_main_refuses_when_050_switch_on(tmp_path, capsys, monkeypatch):
     from qianshu import __main__ as cli
     monkeypatch.setattr(S, "build_engine", lambda *a, **k: pytest.fail("不得装配"))
-    assert cli.main(_files(tmp_path, "dryrun", "tenant_readable", "MAIL_TRIAL_RECEIVE_ENABLED=true\n")) == 1
+    assert cli.main(_files(tmp_path, "dryrun", "anyone_readable", "MAIL_TRIAL_RECEIVE_ENABLED=true\n")) == 1
     assert "050 试运行开关" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("mode", ["test", "live"])
-def test_main_refuses_public_share_scope(tmp_path, capsys, monkeypatch, mode):
+def test_main_refuses_share_scope_not_anyone_readable(tmp_path, capsys, monkeypatch, mode):
     from qianshu import __main__ as cli
     monkeypatch.setattr(S, "build_engine", lambda *a, **k: pytest.fail("不得装配"))
-    assert cli.main(_files(tmp_path, mode, "anyone_readable")) == 1
-    assert "G635" in capsys.readouterr().err
+    assert cli.main(_files(tmp_path, mode, "tenant_readable")) == 1
+    assert "G648" in capsys.readouterr().err
 
 
 def test_main_off_does_not_start(tmp_path, capsys, monkeypatch):
     from qianshu import __main__ as cli
     monkeypatch.setattr(S, "build_engine", lambda *a, **k: pytest.fail("不得装配"))
-    assert cli.main(_files(tmp_path, "off", "tenant_readable")) == 0
+    assert cli.main(_files(tmp_path, "off", "anyone_readable")) == 0
 
 
 def test_main_dryrun_assembles_and_runs(tmp_path, capsys, monkeypatch):
@@ -191,7 +191,7 @@ def test_main_dryrun_assembles_and_runs(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("qianshu.logs.setup_logging", lambda config: None)
     monkeypatch.setattr(S, "build_engine", lambda *a, **k: (_Engine(), _Ledger()))
     monkeypatch.setattr(S, "run_forever", lambda engine, stop, **kw: engine.run_once())
-    assert cli.main(_files(tmp_path, "dryrun", "anyone_readable")) == 0
+    assert cli.main(_files(tmp_path, "dryrun", "tenant_readable")) == 0
     assert calls == ["round", "closed"]
     assert S.SHARE_WARNING in capsys.readouterr().err
 
@@ -263,7 +263,7 @@ def test_g646_new_path_never_touches_050_state_files(tmp_path, monkeypatch, mode
                                                                  type("L", (), {"close": lambda self: None})()))
         monkeypatch.setattr(S, "run_forever", lambda engine, stop, **kw: engine.run_once())
         from qianshu import __main__ as cli
-        assert cli.main(_files(tmp_path, mode, "tenant_readable")) == 0
+        assert cli.main(_files(tmp_path, mode, "anyone_readable")) == 0
     finally:
         world.ledger.close()
     assert touched == []
@@ -273,7 +273,7 @@ def test_g646_new_path_never_touches_050_state_files(tmp_path, monkeypatch, mode
 
 def test_g646_state_path_required_and_not_050(tmp_path, capsys):
     from qianshu import __main__ as cli
-    argv = _files(tmp_path, "dryrun", "tenant_readable")
+    argv = _files(tmp_path, "dryrun", "anyone_readable")
     approval = tmp_path / "approval.env"
     text = approval.read_text()
     approval.write_text("\n".join(l for l in text.splitlines() if "STATE_PATH" not in l) + "\n")

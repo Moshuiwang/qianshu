@@ -5,8 +5,9 @@
 
 启动前拒绝（不连任何外部系统）：
 - 档位不为 off 且 050 试运行开关（`MAIL_TRIAL_*_ENABLED`）为开（`config.approval_config`）；
-- 测试档、正式档的存档分享范围 `FEISHU_ARCHIVE_LINK_SHARE_ENTITY` 不是「仅租户内」（G635）；演练档不写存档，只告警；
-- 测试档、正式档缺配置负责人 open_id（结果未知、写错停写须 @ 人）。
+- 测试档、正式档的存档分享范围 `FEISHU_ARCHIVE_LINK_SHARE_ENTITY` 不等于 `anyone_readable`（D14、产品文档 6.7；
+  G648 撤回 G635 条件 1 的「仅租户内」）；演练档不写存档，只告警；
+- 测试档、正式档缺配置负责人 open_id（产品文档 6.5 的建单结果、同意回复无法处理、存档失败、结果未知、写错停写须 @ 人）。
 """
 
 from __future__ import annotations
@@ -27,12 +28,12 @@ from .ports import Mode
 
 _LOG = logging.getLogger(__name__)
 SHARE_KEY = "FEISHU_ARCHIVE_LINK_SHARE_ENTITY"
-# 飞书云文档链接分享范围中「仅组织（租户）内」的两种取值；archive.py 只登记了键名 _SHARE，没有租户内常量。
-TENANT_ONLY = frozenset({"tenant_readable", "tenant_editable"})
-SHARE_REFUSED = "存档分享范围须限定在租户内（G635），当前 FEISHU_ARCHIVE_LINK_SHARE_ENTITY 不符，测试档与正式档拒绝启动。"
-SHARE_WARNING = "存档分享范围不是租户内（G635）；演练档不写存档，仅提示，开测试档前须改为租户内。"
+# D14 / 产品文档 6.7：存档文档「互联网上获得链接的人可阅读」，与 feishu/archive.py 的发布与核对一致（G648）。
+SHARE_REQUIRED = "anyone_readable"
+SHARE_REFUSED = "存档分享范围须为 anyone_readable（D14、G648），当前 FEISHU_ARCHIVE_LINK_SHARE_ENTITY 不符，测试档与正式档拒绝启动。"
+SHARE_WARNING = "存档分享范围不是 anyone_readable（D14、G648）；演练档不写存档，仅提示，开测试档前须改正。"
 CONFIGURATOR_KEY = "FEISHU_CONFIGURATOR_OPEN_ID"
-CONFIGURATOR_REFUSED = "测试档、正式档须在业务私有配置登记 FEISHU_CONFIGURATOR_OPEN_ID（结果未知与写错停写须 @ 配置负责人）。"
+CONFIGURATOR_REFUSED = "测试档、正式档须在业务私有配置登记 FEISHU_CONFIGURATOR_OPEN_ID（产品文档 6.5 须 @ 配置负责人的事件）。"
 MAIL_KEYS = ("MAIL_HOST", "MAIL_PORT", "MAIL_USER", "MAIL_PASSWORD", "MAIL_FOLDER", "MAIL_SENT_FOLDER")
 POLL_SECONDS = 300
 LEGACY_PREFIX = "trial-050"
@@ -40,11 +41,11 @@ STATE_REFUSED = "060 台账须用 QIANSHU_APPROVAL_STATE_PATH 单独配置，且
 
 
 def check_share_scope(mode: str, config: Mapping[str, str]) -> str | None:
-    """G635：测试 / 正式档分享范围不是租户内即抛 ConfigError；演练档返回告警文字；合规返回 None。"""
+    """D14（G648）：测试 / 正式档分享范围不是 anyone_readable 即抛 ConfigError；演练档返回告警文字；合规返回 None。"""
     if Mode(mode) is Mode.OFF:
         return None
     value = (config.get(SHARE_KEY) or "").strip()
-    if value in TENANT_ONLY:
+    if value == SHARE_REQUIRED:
         return None
     if Mode(mode) in (Mode.TEST, Mode.LIVE):
         raise ConfigError(SHARE_REFUSED)
@@ -153,7 +154,7 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     ledger = Ledger(settings.state_path)
     engine = Engine(settings, ledger, open_mail=open_mail, parser=ExportParser(make_pipeline),
                     mingdao=MingdaoAdapter(flow), archive=ArchiveAdapter(config, sensitive_values=secrets),
-                    reporter=ReportAdapter(reporter, record_url_factory(config)))
+                    reporter=ReportAdapter(reporter, record_url_factory(config), settings.mode))
     return engine, ledger
 
 

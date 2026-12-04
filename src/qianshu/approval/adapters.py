@@ -24,6 +24,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from ..feishu import report as R
+from .flow import WHOLE
 from .parsing import PipelineParser
 from .ports import (
     ArchiveBatch, ArchiveOutcome, Built, Comparison, Created, DailyParseLimit, Deleted, DrillSummary, Failed,
@@ -216,7 +217,8 @@ class MingdaoAdapter:
             payload=Payload(item, ref), company=item.company,
             tags=tuple(TagInfo(name, _ctime(created)) for name, created in item.tag_created),
             shift_days=shift, original_start=start, original_end=end,
-            existing_same_tag=tuple(tuple(e) for e in result.existing_same_tag), draft_index=index)
+            existing_same_tag=tuple(tuple(e) for e in result.existing_same_tag), draft_index=index,
+            adjustments=tuple(getattr(item, "adjustments", ()) or ()))
 
     def _shift(self, item, start: str, end: str):
         from ..mingdao import create_order as O
@@ -548,9 +550,10 @@ def _iso(moment: datetime) -> str:
 class ReportAdapter:
     """ReportPort → feishu.report.Reporter。record_url 把记录 ID 变成群里可点的明道云链接。"""
 
-    def __init__(self, reporter: Any, record_url: Callable[[str], str]) -> None:
+    def __init__(self, reporter: Any, record_url: Callable[[str], str], mode: Mode | str | None = None) -> None:
         self.reporter = reporter
         self.record_url = record_url
+        self.mode = Mode(mode) if mode is not None else None
         self._archives: dict[str, str] = {}
 
     def convert(self, event: Any):
@@ -565,14 +568,15 @@ class ReportAdapter:
             case Built():
                 url = self.record_url(event.record_id)
                 notes = dict(shift_days=event.shift_days, original_start=event.original_start or "",
-                             original_end=event.original_end or "")
+                             original_end=event.original_end or "", adjustments=tuple(event.adjustments))
                 if event.test:
                     return R.TestOrder(name=event.name, created=True, url=url, deleted=None, **notes)
                 return R.Created(items=(R.CreatedItem(event.name, url),),
-                                 archive_url=self._archives.get(event.application_id, ""), reply=event.authored or "")
+                                 archive_url=self._archives.get(event.application_id, ""), reply=event.authored or "",
+                                 **notes)
             case NotBuilt():
                 return R.Unbuilt(items=tuple(R.UnbuiltItem(name, reason) for name, reason in event.reasons),
-                                 reply=event.authored or "")
+                                 reply=event.authored or "", notify=self._notify(event))
             case ResultUnknown():
                 lookup = event.lookup or "unknown"
                 if lookup.startswith("found:"):
@@ -600,6 +604,12 @@ class ReportAdapter:
             case DrillSummary():
                 return drill_summary(event.stats)
         raise TypeError("未登记的主路事件")
+
+    def _notify(self, event: NotBuilt) -> bool:
+        """6.5：测试档逐条不建属「测试单建单结果」，不 @；整封交人工（同意回复无法处理）与存档失败照常 @。"""
+        if self.mode is not Mode.TEST:
+            return True
+        return any(name == WHOLE or "存档" in reason for name, reason in event.reasons)
 
     def report(self, event: Any) -> None:
         group = self.convert(event)

@@ -1,6 +1,7 @@
 """060 主路群汇报（Trace #221）。
 
-事件 → 中文群消息；只在需要人处理时 @ 配置负责人（结果未知、写错停写），纯通知不 @。
+事件 → 中文群消息；按产品文档 6.5 的表 @ 配置负责人：本批建单结果（正式档）、同意回复无法处理、存档失败或结果未知、
+建单结果未知、写错停写；演练汇总、测试单建删结果、运行提示（解析上限、读邮箱失败与恢复、编号有效期变化）不 @。
 附带的回复新写部分与申请字段先走存档同一套遮盖，再整条按完整凭据值做出口比对，命中即不发、记日志。
 演练（G602）：逐封报告只写私有目录（format_drill_report 返回 Markdown，不发群），群里只发一条演练汇总。
 """
@@ -99,6 +100,8 @@ class Unbuilt(BatchNotes):
     items: tuple[UnbuiltItem, ...]
     reply: str = ""                                   # 回复新写部分（可空）
     fields: tuple[tuple[str, str], ...] = ()          # 需要补充或核对的申请字段（可空）
+    # 6.5：正式档未建条目、同意回复无法处理、存档失败都 @；只有测试档的逐条不建（测试单建单结果）不 @。
+    notify: bool = True
 
 
 @dataclass(frozen=True)
@@ -154,7 +157,15 @@ class ParseLimitExceeded:
 
 GroupEvent = (DrillSummary | Created | Unbuilt | ResultUnknown | WrongWriteHalt | TestOrder | NotApproved
               | ReadFailing | ReadRecovered | UidValidityChanged | ParseLimitExceeded)
-_NEEDS_PERSON = (ResultUnknown, WrongWriteHalt)
+# 6.5「@」列：本批建单结果（Created / 正式档 Unbuilt）、同意回复无法处理（NotApproved / 整封 Unbuilt）、
+# 存档失败或结果未知（Unbuilt / ResultUnknown(存档)）、建单结果未知、写错停写。
+_NEEDS_PERSON = (ResultUnknown, WrongWriteHalt, Created, NotApproved)
+
+
+def needs_person(event) -> bool:
+    if isinstance(event, Unbuilt):
+        return event.notify
+    return isinstance(event, _NEEDS_PERSON)
 
 
 # ---- 格式化 ----
@@ -295,7 +306,7 @@ class Reporter:
     def report(self, event: GroupEvent) -> SendResult:
         """返回 unknown 时消息可能已投递，调用方不得补发；failed 只在通道确证未交出（NotDelivered）时返回。"""
         text = format_message(event, self.text)
-        if isinstance(event, _NEEDS_PERSON):
+        if needs_person(event):
             text = mention(*self.configurator) + " " + text
         if self.guard.blocked(text):
             _LOG.error("report_outlet_blocked kind=%s", type(event).__name__)

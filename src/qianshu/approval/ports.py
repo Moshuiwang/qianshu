@@ -111,6 +111,8 @@ class PlanItem:
     draft_index: int | None = None
     # 本批存档链接（G610）：主路在登记「已发送」前写入并落台账，重启后回读端口据此还原任务审批链接（S-1-4）。
     approval_url: str | None = None
+    # 建单侧给出的「自动调整」（如「互斥组按默认填是」），建成汇报照列（产品文档 6.5、R7）。
+    adjustments: tuple[str, ...] = ()
 
 
 def shift_to_today(start: str, end: str | None, today: date) -> tuple[str, str | None, int]:
@@ -259,6 +261,7 @@ class Built:
     shift_days: int | None = None
     original_start: str | None = None
     original_end: str | None = None
+    adjustments: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
