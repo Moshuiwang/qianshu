@@ -164,6 +164,9 @@ class Ledger:
             (folder, message_id)).fetchone()
         return self._row(row) if row else None
 
+    def header_count(self, folder: str) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM header_index WHERE folder=?", (folder,)).fetchone()[0]
+
     def headers(self, folder: str) -> list[HeaderRow]:
         return [self._row(row) for row in self.db.execute(
             "SELECT * FROM header_index WHERE folder=? ORDER BY uid", (folder,))]

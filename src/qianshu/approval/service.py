@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import logging
+import signal
+import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
@@ -87,6 +89,30 @@ def sensitive_values(business: Mapping[str, str], *extra: str) -> tuple[str, ...
 
 
 ROUND_FAILURE_NOTICE = 3
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
+def install_stop_signals(stop: Event) -> Callable[[], None]:
+    """SIGINT / SIGTERM 只置停止位，不在建单途中硬退：当前一轮跑完后 run_forever 退出（G655 第 6 条）。
+
+    显式安装处理器，也覆盖 `nohup … &` 在非交互 shell 下继承来的 SIGINT 忽略。处理器里另起线程置位，
+    避免信号恰好落在 Event 内部持锁时自锁。返回恢复原处理器的函数。
+    """
+    def stop_later(signum: int) -> None:
+        _LOG.warning("approval_stop_signal signal=%d", signum)
+        stop.set()
+
+    def handler(signum, frame):  # noqa: ARG001
+        # 处理器里不取锁（日志、Event 都有锁），另起线程完成。
+        threading.Thread(target=stop_later, args=(signum,), daemon=True).start()
+
+    previous = {signum: signal.signal(signum, handler) for signum in STOP_SIGNALS}
+
+    def restore() -> None:
+        for signum, old in previous.items():
+            signal.signal(signum, old)
+
+    return restore
 
 
 def run_forever(engine: Any, stop: Event, *, interval: float = POLL_SECONDS,
@@ -266,6 +292,7 @@ def main(args: Any) -> int:
         print(f"060 主路装配失败（{type(error).__name__}），请核对私有配置。", file=sys.stderr)
         return 1
     stop = Event()
+    restore = install_stop_signals(stop)
     try:
         # 启动时先查一次明道云登录（审核 #5）：失效则重登一次，仍失效在群里报，之后每轮占用申请前再查。
         if Mode(settings.mode) in (Mode.TEST, Mode.LIVE) and hasattr(engine, "login_ready"):
@@ -274,5 +301,6 @@ def main(args: Any) -> int:
     except KeyboardInterrupt:
         stop.set()
     finally:
+        restore()
         ledger.close()
     return 0

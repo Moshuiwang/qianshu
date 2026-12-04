@@ -74,6 +74,15 @@ class ReadOnlyMailbox:
 
     def __init__(self, connection: imaplib.IMAP4) -> None:
         self._connection = connection
+        self.imap_commands = 0  # 本连接发出的 IMAP 命令数（060 每轮新建连接，即每轮计数）
+        checked = type(self)._checked
+
+        def counted(call: Callable, *args, **kwargs) -> list:
+            self.imap_commands += 1
+            return checked(call, *args, **kwargs)
+
+        # 实例上计数；类上的 _checked 仍是静态方法，可单独调用。
+        self._checked = counted
 
     @staticmethod
     def _checked(call: Callable, *args, **kwargs) -> list:
@@ -214,6 +223,31 @@ class ReadOnlyMailbox:
             rows[uid] = raw
             index += 2
         return sorted(rows.items())
+
+    def uid_list(self, first: int) -> tuple[int, ...]:
+        """只读列出 UID 不小于 first 的现有邮件 UID（升序）：一次 `UID FETCH first:* (UID)`。
+
+        不用 SEARCH、不取正文、不改标志。`first:*` 在 first 大于最大 UID 时服务器会返回最后一封，这里按 first 过滤。
+        """
+        if not 1 <= first <= 0xffffffff:
+            raise MailError("IMAP UID 起点无效。")
+        data = self._checked(self._connection.uid, "FETCH", f"{first}:*", "(UID)")
+        item = re.compile(rb"([0-9]+) \((.*)\)", re.S)
+        uids = set()
+        for part in data:
+            if part in (None, b""):
+                continue
+            match = item.fullmatch(part) if isinstance(part, bytes) else None
+            if match is None:
+                raise MailError("UID 列表响应形状无效。")
+            _number(match[1])
+            found = re.findall(rb"(?:^|\s)UID ([0-9]+)(?=\s|$)", match[2], re.I)
+            if len(found) != 1:
+                raise MailError("UID 列表响应缺少 UID。")
+            uid = _number(found[0])
+            if uid >= first:
+                uids.add(uid)
+        return tuple(sorted(uids))
 
     def _snapshot(self, exists):
         def number(key):

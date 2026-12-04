@@ -385,8 +385,11 @@ class MailReader(Protocol):
     def status(self, folder: str) -> tuple[int, int]:
         """folder 为 "sent" / "inbox"；只读打开，返回 (UIDVALIDITY, UIDNEXT)。"""
 
+    def uids(self, folder: str, first: int) -> list[int]:
+        """只读列出 UID 不小于 first 的现有邮件 UID（升序），不用 SEARCH、不改标志（0.6.1，G640）。"""
+
     def headers(self, folder: str, first: int, last: int) -> list[tuple[int, bytes]]:
-        """按 UID 闭区间只取索引头部。"""
+        """按 UID 闭区间只取索引头部；区间取自 uids() 列出的一批现有 UID 的首尾。"""
 
     def body_parts(self, folder: str, uidvalidity: int, uid: int) -> tuple[tuple[str, str], ...]:
         """按 UID 只读取正文文本段。连接层或整箱问题（含 UIDVALIDITY 与索引不符）抛 MailUnavailable，
