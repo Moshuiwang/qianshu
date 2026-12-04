@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -239,11 +240,8 @@ def _header_blocks(body):
         yield start, end
 
 
-def _material(batch, config, registered):
-    if not batch.policies or type(batch.utc_date) is not date or not batch.version or not batch.registration:
-        raise ValueError
-    if not re.fullmatch(r"[\w -]{1,80}", batch.country) or batch.attachments_resolved is not True:
-        raise ValueError
+def _sensitive(config, registered):
+    """存档与群汇报共用的遮盖规则：邮件头、地址、凭据形态与登记的完整私有值。"""
     secrets = {v for v in registered if v} | {
         v for k, v in config.items() if k not in LOGGABLE_CONFIG_KEYS and k != _SHARE and v
     }
@@ -253,6 +251,28 @@ def _material(batch, config, registered):
     patterns.extend(map(re.escape, sorted(literals, key=len, reverse=True)))
     sensitive = re.compile("(?im:" + "|".join(patterns) + ")")
     fragments = {s[i:i+4] for s in literals for i in range(len(s)-3)}
+    return secrets, literals, sensitive, fragments
+
+
+def redact_text(text, *, config, sensitive_values=()):
+    """按存档同一套规则遮盖一段原文（含邮件头块）；供群汇报附带的回复新写部分与申请字段使用。"""
+    _, _, sensitive, fragments = _sensitive(config, sensitive_values)
+    redact = _CardRedaction(text, sensitive, fragments, source_spans=_header_blocks(text))
+    return redact.display(text, 0)
+
+
+def _material(batch, config, registered):
+    if not batch.registration:
+        raise ValueError
+    return _compose(batch, config, registered, "【测试】" if batch.purpose == "X8a" else "")
+
+
+def _compose(batch, config, registered, marker):
+    if not batch.policies or type(batch.utc_date) is not date or not batch.version:
+        raise ValueError
+    if not re.fullmatch(r"[\w -]{1,80}", batch.country) or batch.attachments_resolved is not True:
+        raise ValueError
+    secrets, literals, sensitive, fragments = _sensitive(config, registered)
     redact = _CardRedaction(batch.body, sensitive, fragments, source_spans=_header_blocks(batch.body))
     quotes = []
     layout = []
@@ -282,7 +302,6 @@ def _material(batch, config, registered):
         line = label + value
         blocks.extend(line[i:i+1000] for i in range(0, len(line), 1000))
     day = batch.utc_date.strftime("%Y%m%d")
-    marker = "【测试】" if batch.purpose == "X8a" else ""
     title = marker + "申请存档 " + day
     counts = Counter(p.kind for p in batch.policies)
     summaries = {kind: f"{marker}{day}　{batch.country}　{count} 条　" for kind, count in counts.items()}
@@ -557,3 +576,127 @@ def _archive_registered(db, lock, grants, batch, config, transport, sensitive_va
     except Exception:
         db.execute("UPDATE run SET state='failed', reason='prepare' WHERE state='ready'")
         return _freeze(db)
+
+
+# ---- 060 主路存档（Trace #221，合同 §6.2 第 3、12、15、16 项）----
+# 不经 X8a/X8b 登记、断线判序与存档冻结；档位已在调用前核过。遮盖沿用 _compose（含 #168 的保守失败）。
+# 结果未知不重试、不重发（底线）；由调用方把该批标为「存档结果未知」、不建单并在群里报告。
+
+_LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, repr=False)
+class PublishBatch:
+    version: str
+    utc_date: date
+    country: str
+    body: str
+    policies: tuple[ArchivePolicy, ...]
+    attachments_resolved: bool
+
+    def fingerprint(self):
+        return hashlib.sha256(json.dumps(asdict(self), default=str, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True, repr=False)
+class Link:
+    url: str
+
+
+@dataclass(frozen=True)
+class Failed:
+    """只用于 prepare：飞书侧确证没有任何写入（材料不合格、出口比对命中、读汇总页失败、建文档被拒）。
+    调用方可按存档失败处理；本函数不重试。"""
+    stage: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class Unknown:
+    """写请求已发出后停下（超时、回执不明、建文档之后任何一步被拒或核对不符）。
+    此前可能已有写入：调用方不得重做或补发，按「存档结果未知」不建单、交人工核对。"""
+    stage: str
+    reason: str
+
+
+class OutletGuard:
+    """出站前按完整凭据值比对一次（合同 §6.2 第 15 项）；不做片段匹配。"""
+
+    def __init__(self, values=()):
+        self._values = tuple(sorted({v for value in values if isinstance(value, str)
+                                     for v in (value, value.strip()) if v.strip()}, key=len, reverse=True))
+
+    def blocked(self, *texts):
+        return any(value in text for text in texts for value in self._values)
+
+
+# 只登记真正的凭据与账号；应用、表、视图编号与网址会出现在明道云记录链接和汇总页地址中，不按凭据比对。
+_OUTLET_KEY = re.compile(r"PASSWORD|SECRET|TOKEN|KEY|COOKIE|PASS\b|PWD", re.IGNORECASE)
+_OUTLET_ACCOUNTS = ("FEISHU_APP_ID", "FEISHU_CHAT_ID", "MINGDAO_ACCOUNT", "MAIL_USER")
+
+
+def outlet_guard(config, extra=()):
+    """从私有配置取完整凭据值；extra 为受信私有配置另外登记的敏感值（如会话 cookie）。"""
+    values = [v for k, v in config.items() if isinstance(v, str) and v.strip()
+              and (k in _OUTLET_ACCOUNTS or _OUTLET_KEY.search(k))]
+    return OutletGuard((*values, *extra))
+
+
+_SUMMARY_STAGE = {"定向政策": "summary:targeted", "公开政策": "summary:public"}
+_WRITTEN = "已有写入，不得重做"
+
+
+def publish(batch: PublishBatch, test: bool, *, config: Config, transport: ArchiveTransport | None = None,
+            sensitive_values: tuple[str, ...] = (), guard: OutletGuard | None = None) -> Link | Failed | Unknown:
+    """建文档 → 写明细 → 设链接可读 → 核对 → 追加汇总行。test=True 时标题与汇总行标【测试】。
+    stage 取值：prepare / create / details / share / verify / summary:targeted / summary:public。"""
+    if type(test) is not bool:
+        return Failed("prepare", "material")
+    try:
+        batch = deepcopy(batch)
+        title, blocks, summaries = _compose(batch, config, sensitive_values, "【测试】" if test else "")
+    except Exception:
+        return Failed("prepare", "material")
+    guard = guard if guard is not None else outlet_guard(config, sensitive_values)
+    # 正文按拼合后的全文比对，覆盖跨分块边界的值；标题与各汇总行分别比对。
+    if guard.blocked(title, "".join(blocks), *summaries.values()):
+        _LOG.error("archive_outlet_blocked stage=prepare")
+        return Failed("prepare", "outlet")
+    try:
+        request = (transport if transport is not None else _SDK(config)).request
+        pages = _targets(config, request)
+    except Exception:
+        # 只做了读取，未发出任何写请求。
+        return Failed("prepare", "targets")
+    digest = batch.fingerprint()
+    chunks = [blocks[i:i+40] for i in range(0, len(blocks), 40)]
+    steps = [("create", None), *(("details", chunk) for chunk in chunks),
+             ("share", None), ("verify", None), *((_SUMMARY_STAGE[k], k) for k in pages if k in summaries)]
+    doc = None
+    for index, (stage, arg) in enumerate(steps):
+        key = str(uuid5(NAMESPACE_URL, f"publish/{digest}/{'test' if test else 'formal'}/{index}"))
+        perm = f"/open-apis/drive/v2/permissions/{doc}/public"
+        try:
+            if stage == "create":
+                doc = _token(request("POST", _DOCS, query={}, body={"title": title})["document"]["document_id"])
+                if doc in pages.values():
+                    raise ValueError
+            elif stage == "details":
+                _append(request, doc, arg, key)
+            elif stage == "share":
+                request("PATCH", perm, query={"type": "docx"}, body={
+                    "link_share_entity": "anyone_readable", "external_access_entity": "open",
+                })
+            elif stage == "verify":
+                p = request("GET", perm, query={"type": "docx"}, body=None)["permission_public"]
+                if p["link_share_entity"] != "anyone_readable" or p["external_access_entity"] != "open":
+                    return Unknown(stage, f"permission：{_WRITTEN}")
+            else:
+                _append(request, pages[arg], [summaries[arg]], key, _url(doc))
+        except ArchiveRejected:
+            if stage == "create":
+                return Failed("prepare", "create_rejected")
+            return Unknown(stage, f"rejected：{_WRITTEN}")
+        except Exception:
+            return Unknown(stage, "unconfirmed" if stage == "create" else f"unconfirmed：{_WRITTEN}")
+    return Link(_url(doc))

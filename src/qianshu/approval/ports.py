@@ -1,0 +1,374 @@
+"""060 主路的外部端口（Trace #221）。
+
+主路只依赖这里的 Protocol 与数据类；明道云（S-1-2）、存档与汇报（S-1-3）各自实现，
+S-1-4 装配。端口抛出的异常一律按「结果未知」或「不建」的保守方向处理，见 flow.py。
+"""
+
+from __future__ import annotations
+
+import unicodedata
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from enum import Enum
+from typing import Any, Protocol, Union
+
+TEST_PREFIX = "【测试】"
+
+
+class Mode(str, Enum):
+    OFF = "off"
+    DRYRUN = "dryrun"
+    TEST = "test"
+    LIVE = "live"
+
+
+# ---------- 解析 ----------
+
+@dataclass(frozen=True)
+class Parsed:
+    """解析结果。drafts 原样交给 MingdaoPort.plan；failure 非空表示整封不建。"""
+
+    drafts: tuple[Any, ...]
+    country: str | None = None
+    failure: str | None = None
+    # 与 drafts 一一对应的原始 (开始, 结束) 日期，取自未经 R1 改写的解析草稿（审核 P1-5）。
+    original_dates: tuple[tuple[str | None, str | None], ...] = ()
+
+
+class ParserPort(Protocol):
+    def parse(self, text: str, today: date) -> Parsed:
+        """today 为本次判定的「今天」（G622）：演练档取同意回复发送时刻的 UTC 日期，测试 / 正式档取真实当天。"""
+
+
+# ---------- 明道云（S-1-2） ----------
+
+NEEDS_APPLICANT = "needs_applicant"    # 例：「公司不确定：需申请人补充」
+NEEDS_CONFIGURER = "needs_configurer"  # 例：「缺标签：需配置人先建」
+OTHER_REASON = "other"
+
+
+def reason_category(*texts: str | None) -> str:
+    """把不建原因归类：需申请人补充 / 需配置人先建 / 其他（G620）。追问一律走群汇报。"""
+    joined = " ".join(text for text in texts if text)
+    if "需申请人补充" in joined:
+        return NEEDS_APPLICANT
+    if "需配置人先建" in joined:
+        return NEEDS_CONFIGURER
+    return OTHER_REASON
+
+
+@dataclass(frozen=True)
+class TagInfo:
+    """plan 为每个标签带回的标签行创建时间（UTC）；查不到该标签时 created_at 为 None。"""
+
+    name: str
+    created_at: datetime | None
+
+@dataclass(frozen=True)
+class PlanItem:
+    """plan 对一条草稿的判定。
+
+    - name：将写入的政策名。mode=test 时必须已带「【测试】」前缀，主路会复核，缺前缀即不建。
+    - buildable：除「平台已有同名」以外的全部建单条件（字段全确定、R1/R7/R8、入口限制、
+      已验证组合、本国前置）是否满足。
+    - duplicate：平台已有同名记录。test/live 下 duplicate 即不建；演练回放下它是人工配置的
+      对照记录，不算拦截，主路会调 compare_existing。
+    - reason_code / reason：不建时的原因码与给人看的原因（buildable=False 时必填）。
+    - missing：缺的前置（如「本国缺模板」）。
+    - values：拟写入值（字段名 → 值），进演练报告与汇报。
+    - payload：交给 create 的不透明数据，主路不读。
+    - company：本条公司（演练汇总按公司统计）。
+    - tags：本条每个用户标签及其标签行创建时间（G620，演练判「同意时刻能否现查到」）。
+    - shift_days / original_start / original_end：仅测试档（G622）。plan 须先用 shift_to_today 把开始、
+      结束日期整体平移到 today 起算（时长不变），再对平移后的日期照常判 R1～R8 与入口检查；这里带回
+      平移天数与原始起止日期。演练档、正式档不平移，三项均为 None。
+    """
+
+    key: str
+    name: str
+    country: str | None
+    policy_type: str | None
+    benefit_type: str | None
+    values: Mapping[str, Any]
+    buildable: bool
+    duplicate: bool = False
+    reason_code: str | None = None
+    reason: str | None = None
+    missing: tuple[str, ...] = ()
+    payload: Any = None
+    company: str | None = None
+    tags: tuple[TagInfo, ...] = ()
+    shift_days: int | None = None
+    original_start: str | None = None
+    original_end: str | None = None
+    # G626：同一公司已有使用同一标签的政策（记录 ID, 开始日期, 结束日期）。演练 / 测试档 plan 不拦截，
+    # 在可建条目上带回；正式档拦截时（原因码以「平台已有同标签政策」开头）也尽量带回。S-1-2 的
+    # Buildable.existing_same_tag 与 Skip.existing 都映射到这里。
+    existing_same_tag: tuple[tuple[str | None, str | None, str | None], ...] = ()
+    # 本条对应 drafts / original_dates 的序号；测试档据此逐条核对平移基准（审核 #4）。
+    draft_index: int | None = None
+
+
+def shift_to_today(start: str, end: str | None, today: date) -> tuple[str, str | None, int]:
+    """测试档日期平移（G622）：开始日期平移到 today，结束日期同步平移，时长不变。返回 (新开始, 新结束, 平移天数)。"""
+    original = date.fromisoformat(start)
+    days = (today - original).days
+    shifted_end = None if end is None else (date.fromisoformat(end) + timedelta(days=days)).isoformat()
+    return today.isoformat(), shifted_end, days
+
+
+@dataclass(frozen=True)
+class Plan:
+    items: tuple[PlanItem, ...]
+    country: str | None = None
+
+
+@dataclass(frozen=True)
+class Created:
+    record_id: str
+
+
+@dataclass(frozen=True)
+class Failed:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Unknown:
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class NotFound:
+    pass
+
+
+@dataclass(frozen=True)
+class Match:
+    pass
+
+
+@dataclass(frozen=True)
+class Mismatch:
+    fields: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Deleted:
+    pass
+
+
+@dataclass(frozen=True)
+class FieldComparison:
+    """对照记录的逐字段比较。status：same（相同）/ different（不同）/ missing（对照记录缺该字段）。"""
+
+    field: str
+    status: str
+    planned: Any = None
+    existing: Any = None
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """对照记录。existing_name 为该明道云记录的政策名（配置人最终名，G624）。"""
+
+    record_id: str
+    fields: tuple[FieldComparison, ...]
+    existing_name: str | None = None
+
+
+def name_key(name: object) -> str:
+    """政策名归一：全半角统一、空白折叠、区分大小写（与 mingdao / trial_order 的 name_key 同口径）。"""
+    return " ".join(unicodedata.normalize("NFKC", name).split()) if isinstance(name, str) else ""
+
+
+CreateResult = Union[Created, Failed, Unknown]
+LookupResult = Union[Created, NotFound, Unknown]
+ReadbackResult = Union[Match, Mismatch, Failed, Unknown]
+DeleteResult = Union[Deleted, Failed, Unknown]
+CompareResult = Union[Comparison, NotFound, Failed, Unknown]
+
+
+class MingdaoPort(Protocol):
+    def plan(self, drafts: Sequence[Any], mode: Mode, country: str | None, today: date,
+             original_dates: Sequence[tuple[str | None, str | None]] = ()) -> Plan:
+        """只读：逐条判可建 / 不建（含按名称查重）。dryrun 下也会调用。
+
+        today 为 R1～R8 的日期基准（G622）：演练档 = 同意回复发送日；测试档 = 真实当天，且先平移日期
+        （见 PlanItem.shift_days）；正式档 = 真实当天，不平移。
+        original_dates 与 drafts 一一对应，是未经 R1 改写的原始起止日期；测试档必须以本条草稿的原始日期为
+        平移基准，平移后再跑 R1～R8，并在 PlanItem.draft_index 写明本条序号。主路逐条核对
+        (original_start, original_end) == original_dates[draft_index]，不符即不建。
+        """
+
+    def create(self, item: PlanItem, approval_url: str | None) -> CreateResult:
+        """建一张「新建」单，只发一次。approval_url：本批存档链接（测试档为【测试】存档链接，G610），主路保证非空。"""
+
+    def lookup(self, item: PlanItem) -> LookupResult:
+        """只读：create 结果未知后按名称回读一次。"""
+
+    def readback(self, record_id: str, item: PlanItem) -> ReadbackResult:
+        """只读：官方接口逐字段回读。拿不准返回 Failed/Unknown，主路按不一致处理。"""
+
+    def delete_test(self, record_id: str, ledger_name: str) -> DeleteResult:
+        """只对测试单调用一次：删除前自行回读名称、记录 ID 与「新建」状态，删后回读「记录不存在」。"""
+
+    def compare_existing(self, item: PlanItem) -> CompareResult:
+        """只读：演练回放中对每条调用一次，返回同名命中或其他方式可对照到的明道云记录，逐字段对照，
+        并带回该记录的政策名（Comparison.existing_name）；对照不到返回 NotFound。不写。"""
+
+
+# ---------- 存档（S-1-3） ----------
+
+@dataclass(frozen=True)
+class ArchiveBatch:
+    application_id: str
+    application_text: str
+    authored_reply: str
+    items: tuple[PlanItem, ...]
+
+
+@dataclass(frozen=True)
+class Link:
+    url: str
+
+
+PublishResult = Union[Link, Failed, Unknown]
+
+
+class ArchivePort(Protocol):
+    def publish(self, batch: ArchiveBatch, test: bool) -> PublishResult: ...
+
+
+# ---------- 汇报（S-1-3） ----------
+# 群消息事件。authored 为回复新写部分原文，脱敏由汇报端口负责。
+
+@dataclass(frozen=True)
+class Built:
+    """建成。测试单另带日期平移信息，群汇报写「测试单：日期整体平移 N 天」及原始起止日期（G622）。"""
+
+    application_id: str
+    name: str
+    record_id: str
+    test: bool
+    authored: str
+    shift_days: int | None = None
+    original_start: str | None = None
+    original_end: str | None = None
+
+
+@dataclass(frozen=True)
+class NotBuilt:
+    """未建原因。application_id 为 None 表示对不上申请；reasons 为 (条目名或「整封」, 原因)。"""
+
+    reply_id: str
+    application_id: str | None
+    reasons: tuple[tuple[str, str], ...]
+    authored: str | None = None
+    # 与 reasons 一一对应：needs_applicant（需申请人补充）/ needs_configurer（需配置人先建）/ other。
+    categories: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.categories:
+            object.__setattr__(self, "categories", tuple(reason_category(r) for _, r in self.reasons))
+
+
+@dataclass(frozen=True)
+class ResultUnknown:
+    application_id: str
+    name: str
+    lookup: str  # 按名称回读一次的结果：found:<记录ID> / not_found / unknown
+    authored: str
+
+
+@dataclass(frozen=True)
+class StopWrite:
+    """回读不一致或无法完成：已置停写位。test=True 时该测试单保留不删，交守望者核对。"""
+
+    application_id: str
+    name: str
+    record_id: str
+    fields: tuple[str, ...]
+    test: bool = False
+
+
+@dataclass(frozen=True)
+class TestDeleteResult:
+    __test__ = False  # 不是 pytest 用例类
+    name: str
+    record_id: str
+    outcome: str  # deleted / failed / unknown
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class ArchiveOutcome:
+    application_id: str
+    test: bool
+    outcome: str  # published / failed / unknown
+    url: str | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class NotApproved:
+    reply_id: str
+    reason: str
+    authored: str | None = None
+
+
+@dataclass(frozen=True)
+class ReadFailing:
+    since: datetime
+
+
+@dataclass(frozen=True)
+class ReadRecovered:
+    since: datetime
+    until: datetime
+
+
+@dataclass(frozen=True)
+class MailboxRebuilt:
+    folder: str  # 「已发送」/「收件箱」
+
+
+@dataclass(frozen=True)
+class DailyParseLimit:
+    day: str
+    limit: int
+
+
+@dataclass(frozen=True)
+class DrillSummary:
+    """演练汇总（群里只发这一条）。stats 与 summary.json 同构，见 approval/README.md。"""
+
+    stats: Mapping[str, Any]
+
+
+Event = Union[Built, NotBuilt, ResultUnknown, StopWrite, TestDeleteResult, ArchiveOutcome,
+              NotApproved, ReadFailing, ReadRecovered, MailboxRebuilt, DailyParseLimit, DrillSummary]
+
+
+class ReportPort(Protocol):
+    def report(self, event: Event) -> None: ...
+
+
+# ---------- 收信（本包 mailbox.py 提供 IMAP 实现） ----------
+
+class MailReader(Protocol):
+    def status(self, folder: str) -> tuple[int, int]:
+        """folder 为 "sent" / "inbox"；只读打开，返回 (UIDVALIDITY, UIDNEXT)。"""
+
+    def headers(self, folder: str, first: int, last: int) -> list[tuple[int, bytes]]:
+        """按 UID 闭区间只取索引头部。"""
+
+    def body_parts(self, folder: str, uidvalidity: int, uid: int) -> tuple[tuple[str, str], ...]:
+        """按 UID 只读取正文文本段。连接层或整箱问题（含 UIDVALIDITY 与索引不符）抛 MailUnavailable，
+        整轮重试；单封确定读不出抛其他 MailError，主路按 Message-ID 登记「读不出，交人工」。"""
+
+    def attachments(self, folder: str, uidvalidity: int, uid: int) -> tuple[tuple[str, int], ...]:
+        """按 BODYSTRUCTURE 列出解析不了的附件与内嵌业务图片 (类型, 字节数)；签名小图已排除。"""
+

@@ -1,0 +1,136 @@
+# approval：060 已发送同意建单主路（Trace #221）
+
+单线程：只读同步「已发送」「收件箱」头部索引 → 按档位挑回复 → 关键词判同意（附录 A1）→
+按 In-Reply-To 找收件箱原申请 → 解析 → `plan` → 演练 / 测试 / 正式。外部写入只经 `ports.py` 的端口。
+
+## 档位（私有文件，`config.approval_config`）
+
+| 键 | 说明 |
+| --- | --- |
+| `QIANSHU_APPROVAL_MODE` | `off`（默认）/ `dryrun` / `test` / `live`；非 off 时任一 `MAIL_TRIAL_*_ENABLED` 为开即拒绝启动 |
+| `QIANSHU_APPROVAL_OWNER_ADDRESS` | 产品负责人发件地址（大小写不敏感比较） |
+| `QIANSHU_APPROVAL_TARGETS` | 逗号分隔的「已发送」回复 Message-ID；test 必填；dryrun 填了就只跑这几封 |
+| `QIANSHU_APPROVAL_LIVE_SINCE` | 正式档水位（带时区 ISO 时刻），只处理 Date 晚于它的回复；live 必填 |
+| `QIANSHU_APPROVAL_DAILY_PARSE_LIMIT` | test/live 每 UTC 日解析上限，默认 30 |
+| `QIANSHU_APPROVAL_STATE_PATH` | 台账 sqlite 路径（必填） |
+| `QIANSHU_APPROVAL_REPLAY_DAYS` | 演练回放窗口天数，默认 365 |
+| `QIANSHU_APPROVAL_REPLAY_LIMIT` | 演练一次性回放解析上限，默认 100（不计入每日上限） |
+| `QIANSHU_APPROVAL_DRILL_DIR` | 演练产出目录（dryrun 必填），部署指向 `.private/history-pairs/drill/` |
+
+## 守望者命令（只动本地台账）
+
+`python -m qianshu.approval status|clear-stop|reset-test|reset-replay --state PATH [--note 依据]`；
+清除 / 重置都记录 UTC 时刻与说明。
+
+## 演练产出 schema（`qianshu.drill.v1`，060 是唯一写入者）
+
+文件名 `<指纹>` = 申请 Message-ID 的 sha256 十六进制前 16 位。文件权限 0600。
+
+### `<指纹>.json`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `schema` | str | 固定 `qianshu.drill.v1` |
+| `application_fp` | str | 申请 Message-ID 的 sha256（64 位十六进制） |
+| `reply_fp` | str | 同意回复 Message-ID 的 sha256 |
+| `reply_sent_at` | str \| null | 回复 Date 头的 UTC ISO 时刻 |
+| `today` | str \| null | 本封判定基准日（G622：同意回复发送时刻的 UTC 日期），R1～R8 均以它为准 |
+| `country` | str \| null | plan 给出的国家，缺省取解析结果 |
+| `status` | str | `parsed` / `parse_failed` / `plan_failed` / `no_body` / `no_reply_time`；另在台账 replay_app 中记 `unreadable`（读不出）/ `attachments`（含附件或图片，交人工）/ `no_separation`（新写部分与原文没有分隔），这三类不产出 json |
+| `failure` | str \| null | 非 parsed 时的原因文字 |
+| `items` | list | 每条草稿一项，见下 |
+
+`items[]`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `key` | str | 批内序号（plan 给出） |
+| `name` | str | 拟写入的政策名 |
+| `country` | str \| null | 本条国家 |
+| `company` | str \| null | 本条公司 |
+| `policy_type` / `benefit_type` | str \| null | 政策类型、优惠类型 |
+| `buildable` | bool | 除「平台已有同名」外的建单条件是否全部满足 |
+| `duplicate` | bool | 平台已有同名记录（回放中即人工配置的对照记录，不算拦截） |
+| `reason_code` / `reason` | str \| null | 不建原因码与原因文字（buildable=false 时） |
+| `category` | str \| null | 不建原因归类：`needs_applicant`（需申请人补充，如「公司不确定：需申请人补充」）/ `needs_configurer`（需配置人先建，如「缺标签：需配置人先建」）/ `other`；可建时为 null |
+| `missing` | list[str] | 缺的前置 |
+| `tags` | list | 每个标签 `{name, created_at, status}`：`created_at` 为标签行创建时间（UTC ISO，查不到为 null）；`status` 为 `available`（早于同意回复时间，同意时刻可查到）/ `missing`（当时缺标签）/ `unknown`（回复时间未知） |
+| `values` | object | 拟写入值（字段名 → 值） |
+| `same_tag` | object \| null | G626：正式档会被同标签门禁拦下的条目（`PlanItem.existing_same_tag` 非空，或不建原因以「平台已有同标签政策」开头）：`{verdict, records, periods}`；`verdict` 为 `renewal`（与现有同标签政策日期都不重叠，实为续期）/ `overlap` / `unknown`（拿不到日期，无法判定）；`records` 为 (记录 ID, 开始, 结束)；日期取 `existing_same_tag`，其次 compare_existing 的 start_date / end_date 现值 |
+| `name_check` | object \| null | G624：`{robot, configurator, match}`，机器人政策名 / 对照记录（配置人最终名）/ 按 `name_key`（NFKC、空白折叠）归一后是否一致；对照不到为 null |
+| `comparison` | object \| null | 每条都尝试对照（同名命中或其他方式可对照到）；对照不到且非 duplicate 时为 null；`{status, record_id, fields[], reason?}`；`status` 为 `compared` / `not_found` / `failed` / `unknown`；`fields[]` 为 `{field, status, planned, existing}`，`status` 为 `same`（相同）/ `different`（不同）/ `missing`（对照记录缺该字段） |
+
+### `<指纹>.md`
+
+给人读，由 `Engine(markdown=...)` 注入的格式化函数（S-1-3）从上面的 json 对象生成；未注入时用 `drill.default_markdown` 占位。
+
+### `summary.json`（`qianshu.drill-summary.v1`，每轮覆盖写；回放结束时同内容作为「演练汇总」事件发群一次）
+
+| 字段 | 说明 |
+| --- | --- |
+| `generated_at` | UTC ISO 时刻 |
+| `source` | `window`（回放窗口）/ `targets`（登记目标） |
+| `window_days` / `replay_limit` | 本轮参数 |
+| `replies` | 回复计数，按逻辑回复（同一 Message-ID 的多份副本算一封）：`logical`（逻辑回复数）、`extra_copies`（多出的副本份数，另列）、`approved`、`unmatched`（判为同意但对不上原申请）、`not_approved`、`not_owner`、`not_unique`（收件箱同一 Message-ID 多份）、`unreadable`（读不出）、`missing_target` |
+| `applications` | `parsed`（完成）、`failed`（按 status 计数）、`interrupted`（已占用但中途中断，不重跑） |
+| `same_tag` | G626：`{blocked, renewal, overlap, undetermined}`，正式档会被同标签门禁拦下的条数（演练档 plan 不拦，按 existing_same_tag 计），其中续期 / 重叠 / 无法判定 |
+| `limit_reached` / `remaining` | 是否达到回放上限、剩余未跑封数；达到时另有 `note`：「已达回放上限，余 N 封未跑」 |
+| `by_country` / `by_combo` / `by_company` | 键为国家（缺省「国家不明」）/「政策类型 × 优惠类型」/ 公司（缺省「公司不明」）；值为 `{items, buildable, blocked, rate, compared, compared_with_diff, names_compared, names_matched, name_match_rate, reasons{原因码: 计数}, categories{needs_applicant, needs_configurer, other}, tags_total, tags_available, tags_unknown, tag_rate}`；`rate` = buildable / items，对照（duplicate）条目不计入 blocked；`tag_rate` = tags_available / (tags_total − tags_unknown)，即「同意时刻标签可查率」；`name_match_rate` = names_matched / names_compared（G624，按公司看 `by_company`） |
+
+## 台账（sqlite，approval 独占）
+
+头部索引、回复已处理、申请占用（`(档位, 申请 Message-ID)` 至多一次）、建单记录（create 前登记 `sent`）、
+停写位（含清除时刻与说明）、每日解析计数、一次性提示、读失败起点、测试额度重置、演练回放进度。
+
+## 判定与日期基准
+
+- 新写部分：`mail.message.authored_reply`；另认 2026-08 起客户端的「---- 回复的原邮件 ----」分隔线（其后整段为原文，
+  不带 `>` 前缀）。有纯文本段时只按纯文本段判定。
+- 申请正文出站前（解析、存档）先经 `redact.redact` 只遮邮箱地址（守望者 G635）：完整的 local@domain 形态
+  替换为「[邮箱已遮盖]」，尖括号里的同样替换；字段名与显示名保留，正文一字不改（单个「<」不是地址）。
+  不再识别人名串、不再判「遮盖边界不确定」。群汇报事件与日志不携带申请正文，因此显示名不出现在出口。
+- 「今天」（G622）：演练档 = 同意回复发送时刻的 UTC 日期；测试档 = 真实当天，plan 用 `ports.shift_to_today`
+  把起止日期整体平移到今天起算后照常判 R1～R8，`Built` 事件带 `shift_days`、`original_start`、`original_end`；
+  正式档 = 真实当天，不平移（带平移信息的条目不建）。
+- 「已发送」同一 Message-ID 多份副本只处理一次；收件箱同一 Message-ID 多于一份时不建（「申请邮件不唯一，交人工」）。
+- 判同意以纯文本段为准：纯文本段必须识别到分隔线、引文头或结构化引文才算切准（完全没有分隔一律切不准）；
+  新写部分里出现原申请整行文字（不少于 10 字）另行拦截。
+  HTML 段做白名单核对（第三轮 B 项）：只取引文以外、确实可见的文字——剔除 script / style 与注释，
+  blockquote 内为引文不取、blockquote 结束后恢复的正文照取；不因 id / class / data-* / 陌生标签拒绝。
+  原邮件分隔行须单独成行、符合「---- 回复的原邮件 ----」（或转发）格式，其后不再看；含这几个字的其他写法、
+  既无分隔行也无 blockquote、script / style 未闭合、head / title 里有任何非空白文字、style 里出现 CSS `content:`、
+  alt / title / value 等属性有内容，
+  都判切不准。取到的文字归一后须与纯文本新写部分完全相等，否则判切不准交人工。
+  只有 HTML、没有纯文本段的回复一律切不准，交人工（第四轮）。
+  同意白名单（G628，第四轮收紧）：称呼只认开头、其后紧跟分隔符（，,：: 或换行）或先接「好」再接分隔符
+  （单字姓 + 总 / 老师 / 经理、您 / 你 / 大家 / 各位、hi / hello / dear；「请王总同意」不算称呼）；只删白名单标点
+  （，。,.!！~～、）与空白换行，其他符号（❌、×、emoji 等）保留；礼貌尾巴「谢谢」「辛苦（了）」只认在结尾。
+  处理后须严格等于「同意」，否则判不确定、交人工（如「张总好，同意，谢谢」放行，「同意，但……」「❌ 同意」不放行）。
+  下面的黑名单保留作额外拦截。
+  排除词在附录 A1 的 9 个之外另有「不予同意」「拒绝同意」「不太同意」；条件 / 不确定句式：「待…同意」「如果…同意」
+  「同意后再」「(后|才|再|先).{0,3}同意」「同意.{0,6}(前提|条件|之后|以后)」「(核实|确认|核对).{0,8}(后|再).{0,4}同意」。
+  任意「… wrote:」「…写道：」行按引文头处理；含「回复的原邮件 / 转发的原邮件」但写法不规范的行判切不准。
+  `NotApproved` 事件只带固定原因，不带回复正文。
+- 原申请含解析不了的附件或内嵌业务图片：存档前停下，「申请含附件 / 图片未解析，交人工」。签名小图阈值按 #225 离线
+  161 封申请统计定为编码后小于 5000 字节（且带 Content-ID 或非附件）；大小不明的按业务图片。
+  文本段是否为正文由 `mail.message.is_body_text` 判定（读该段 MIME 头，文件名用标准库 get_filename，
+  含 RFC 2231 分段编码），正文读取与附件判定共用；带文件名的文本段按附件处理。
+- 单封确定读不出（MIME 解析失败等）：按 Message-ID 登记「邮件读不出，交人工」，提示一次后继续；单封头部解析出错按 UID 登记
+  「头部读不出，交人工」，提示一次后跳过、水位照常推进；连接层失败整轮重试。
+- 台账带 schema 版本号（`PRAGMA user_version`，当前 4）；旧版本或无版本号的台账拒绝启动（「台账版本不符，请换新路径」），不做迁移。
+- 测试档原始起止日期按条目序号（`PlanItem.draft_index`）逐条核对。
+- 收尾（第三轮 E 项）：每批先登记全部条目名；不建的条目逐条公告后登记为已公告（先报后记，中断时宁可重报）。
+  重启后只在仍有条目既无发送记录、也未公告时补报「重启前本批未处理完」。
+
+### 已知残余（本轮不处理）
+
+- 纯文本段里，「---- 回复的原邮件 ----」分隔线之后再补写的文字不看：这个邮箱的客户端把原文放在分隔线之后、
+  不加 `>` 前缀，无法区分补写与原文。HTML 段里 blockquote 结束后又恢复的正文已由 B 项覆盖。
+- 地址遮盖的末段（TLD）只认 ASCII 字母，local 段不含汉字 / 全角字符：中文 TLD（如 .中国）的地址、
+  local 段含汉字的地址不遮。这样中文正文与地址之间不加空格时，两侧文字（如限制条件）不会被一起遮掉。
+- 每轮开头收尾：`sent` 无记录 ID → 按名回读一次报结果未知，不重发；`created` 未回读 → 补回读，不一致置停写位；
+  测试单 `match` 未删 → 删一次；`deleting` → 报删除结果未知，不重发；申请已占用但未完成 → 发一次「申请已占用但未完成：需人工核对」。
+  重启后条目从台账还原（`payload=None`），回读端口须能按 `values` 核对，做不到返回 Failed / Unknown（按不一致处理）。
+- 测试单回读不一致或无法完成：保留不删，台账状态 `pending_guardian`（待守望者核对，`status` 命令可见），置停写位，群告警只附名称与不一致字段名。
+- 测试档平移基准取未经 R1 改写的原始起止日期（`Parsed.original_dates` → `plan(..., original_dates)`），主路核对 `original_start` 属于原始开始日期。
+- 测试批与正式批同一条路（G610）：先建存档（测试批标【测试】），任务审批链接填本批存档链接；存档失败或结果未知整批不建，链接为空不调 create。

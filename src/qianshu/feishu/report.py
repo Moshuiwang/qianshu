@@ -1,0 +1,310 @@
+"""060 主路群汇报（Trace #221）。
+
+事件 → 中文群消息；只在需要人处理时 @ 配置负责人（结果未知、写错停写），纯通知不 @。
+附带的回复新写部分与申请字段先走存档同一套遮盖，再整条按完整凭据值做出口比对，命中即不发、记日志。
+演练（G602）：逐封报告只写私有目录（format_drill_report 返回 Markdown，不发群），群里只发一条演练汇总。
+"""
+
+import logging
+from html import escape
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from .archive import OutletGuard, outlet_guard, redact_text
+from .cards import mention
+
+_LOG = logging.getLogger(__name__)
+
+SendResult = Literal["sent", "blocked", "failed", "unknown"]
+
+
+class NotDelivered(Exception):
+    """发送通道确证消息未交出（如尚未发起 HTTP 请求）时抛出；其余异常一律按投递结果未知处理。"""
+
+
+# 演练汇总只接受以下拦截原因类别；归不进类别的计入 OTHER_REASON，原因细节只写单封私有报告。
+BLOCK_REASONS = (
+    "字段不全或不确定", "业务规则未通过", "非定向政策", "互斥组为否转人工", "触发次数或生效倍数不符",
+    "组合未验证", "本国缺配置", "平台已有同名", "申请内重名", "存档失败或结果未知", "停写中",
+)
+OTHER_REASON = "其他（见单封报告）"
+
+
+# ---- 事件 ----
+
+
+@dataclass(frozen=True, kw_only=True)
+class BatchNotes:
+    """批次附注（G622）：测试单日期平移与规则放宽。shift_days 为 None 表示未平移。"""
+    shift_days: int | None = None
+    original_start: str = ""
+    original_end: str = ""
+    adjustments: tuple[str, ...] = ()
+
+@dataclass(frozen=True)
+class ItemValues:
+    """演练单封报告里的一条政策：拟写入值与只读核对结果。"""
+    name: str
+    values: tuple[tuple[str, str], ...]
+    checks: tuple[tuple[str, str], ...] = ()
+    buildable: bool = False
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class DrillReport(BatchNotes):
+    """单封演练报告（私有目录，不发群）。reply 为回复新写部分。"""
+    country: str
+    reply: str
+    items: tuple[ItemValues, ...]
+    attachments_unresolved: bool = False
+
+
+@dataclass(frozen=True)
+class DrillSummary:
+    """演练汇总（群里只发这一条）。只放国家与类型名称、计数，不放人名、原文、记录 ID。"""
+    replayed: int
+    unmatched: int
+    by_country: tuple[tuple[str, int, int], ...]              # (国家, 可建条数, 总条数)
+    by_combo: tuple[tuple[str, str, int, int], ...]           # (政策类型, 优惠类型, 可建条数, 总条数)
+    block_reasons: tuple[tuple[str, int], ...]                # (拦截原因, 条数)
+    cap_reached: bool
+    remaining: int
+
+
+@dataclass(frozen=True)
+class CreatedItem:
+    name: str
+    url: str
+
+
+@dataclass(frozen=True)
+class Created(BatchNotes):
+    items: tuple[CreatedItem, ...]
+    archive_url: str = ""
+    reply: str = ""             # 回复新写部分（如「同意，但提交前请核对 X」），与 Unbuilt 同样遮盖
+
+
+@dataclass(frozen=True)
+class UnbuiltItem:
+    name: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class Unbuilt(BatchNotes):
+    items: tuple[UnbuiltItem, ...]
+    reply: str = ""                                   # 回复新写部分（可空）
+    fields: tuple[tuple[str, str], ...] = ()          # 需要补充或核对的申请字段（可空）
+
+
+@dataclass(frozen=True)
+class ResultUnknown:
+    """建单或存档请求已发出但结果未确认：不重发，交人工核对。"""
+    stage: str                  # 「建单」「存档」
+    name: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class WrongWriteHalt:
+    name: str
+    url: str
+    mismatched: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TestOrder(BatchNotes):
+    name: str
+    created: bool
+    url: str = ""
+    deleted: bool | None = None   # None：未尝试删除
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class NotApproved:
+    reason: str
+
+
+@dataclass(frozen=True)
+class ReadFailing:
+    since: str                  # UTC 时刻文本
+
+
+@dataclass(frozen=True)
+class ReadRecovered:
+    since: str
+    until: str
+
+
+@dataclass(frozen=True)
+class UidValidityChanged:
+    rebuilt: bool = True
+
+
+@dataclass(frozen=True)
+class ParseLimitExceeded:
+    day: str                    # UTC 日期
+    limit: int = 30
+
+
+GroupEvent = (DrillSummary | Created | Unbuilt | ResultUnknown | WrongWriteHalt | TestOrder | NotApproved
+              | ReadFailing | ReadRecovered | UidValidityChanged | ParseLimitExceeded)
+_NEEDS_PERSON = (ResultUnknown, WrongWriteHalt)
+
+
+# ---- 格式化 ----
+
+def _rate(ok, total):
+    return f"{ok}/{total}（{round(ok * 100 / total)}%）" if total else "0/0"
+
+
+def _bullet(lines):
+    return "\n".join(f"- {line}" for line in lines)
+
+
+def _notes(event, clean, bullet="- "):
+    lines = []
+    if isinstance(event, BatchNotes) and event.shift_days is not None:
+        lines.append(f"测试单：日期整体平移 {event.shift_days} 天（原始 {clean(event.original_start)}–{clean(event.original_end)}）")
+    if isinstance(event, BatchNotes) and event.adjustments:
+        lines.append("自动调整：\n" + "\n".join(bullet + clean(a) for a in event.adjustments))
+    return lines
+
+
+def format_message(event, clean: Callable[[str], str]) -> str:
+    """群消息正文（不含 @）。clean 为遮盖函数，作用于申请来源的文字。"""
+    return "\n".join([_body(event, clean), *_notes(event, clean)])
+
+
+def _body(event, clean):
+    match event:
+        case DrillSummary():
+            parts = [f"演练汇总（演练，未写入）：回放 {event.replayed} 封，对应不上 {event.unmatched} 封。"]
+            parts.append("按国家可建率：\n" + (_bullet(
+                f"{clean(c)}：{_rate(ok, n)}" for c, ok, n in event.by_country) or "- 无"))
+            parts.append("按政策类型 × 优惠类型可建率：\n" + (_bullet(
+                f"{clean(p)} × {clean(d)}：{_rate(ok, n)}" for p, d, ok, n in event.by_combo) or "- 无"))
+            reasons = {}
+            for reason, count in event.block_reasons:
+                key = reason if reason in BLOCK_REASONS else OTHER_REASON
+                reasons[key] = reasons.get(key, 0) + count
+            parts.append("拦截原因：\n" + (_bullet(f"{r}：{n} 条" for r, n in reasons.items()) or "- 无"))
+            parts.append(f"已达回放上限，剩余 {event.remaining} 封未回放。" if event.cap_reached
+                         else f"未达回放上限，剩余 {event.remaining} 封。")
+            return "\n".join(parts)
+        case Created():
+            text = f"已建单 {len(event.items)} 条（新建状态，待人工提交）：\n" + _bullet(
+                f"{clean(i.name)}：{i.url}" for i in event.items)
+            text += f"\n本批存档：{event.archive_url}" if event.archive_url else ""
+            return text + ("\n回复新写部分：" + clean(event.reply) if event.reply else "")
+        case Unbuilt():
+            text = f"未建单 {len(event.items)} 条：\n" + _bullet(
+                f"{clean(i.name)}：{clean(i.reason)}" for i in event.items)
+            if event.fields:
+                text += "\n需补充或核对的字段：\n" + _bullet(f"{clean(k)}：{clean(v)}" for k, v in event.fields)
+            if event.reply:
+                text += "\n回复新写部分：" + clean(event.reply)
+            return text
+        case ResultUnknown():
+            target = f"「{clean(event.name)}」" if event.name else "本批"
+            text = f"{target}{clean(event.stage)}结果未知，未重发，请核对明道云与存档后人工处理。"
+            return text + (f"\n{clean(event.detail)}" if event.detail else "")
+        case WrongWriteHalt():
+            return (f"「{clean(event.name)}」回读与写入不一致（{'、'.join(map(clean, event.mismatched))}），"
+                    f"已停写：本批余项与后续申请一律不建，请人工核对：{event.url}")
+        case TestOrder():
+            name = clean(event.name)
+            if not event.created:
+                return f"测试单「{name}」未建成：{clean(event.reason)}"
+            text = f"测试单「{name}」已建：{event.url}"
+            if event.deleted is True:
+                return text + "；已删除，回读确认记录不存在。"
+            if event.deleted is False:
+                return text + f"；删除未成功（{clean(event.reason)}），单据保留新建状态，由人工处理。"
+            return text + "；尚未删除。"
+        case NotApproved():
+            return f"收到回复，未判为同意，未建单：{clean(event.reason)}"
+        case ReadFailing():
+            return f"收信邮箱自 {clean(event.since)}（UTC）起连续读取失败已超过 1 小时，恢复后再提示。"
+        case ReadRecovered():
+            return f"收信邮箱读取已恢复（{clean(event.since)} 至 {clean(event.until)}，UTC）。"
+        case UidValidityChanged():
+            return ("收信邮箱编号有效期已变化，已只读重建头部索引。" if event.rebuilt
+                    else "收信邮箱编号有效期已变化，头部索引重建未完成，暂停处理新回复。")
+        case ParseLimitExceeded():
+            return f"{clean(event.day)}（UTC）解析次数已达当日上限 {event.limit} 次，今日其余申请暂不解析。"
+    raise TypeError("未登记的群汇报事件")
+
+
+def format_drill_report(report: DrillReport, clean: Callable[[str], str]) -> str:
+    """单封演练报告 Markdown，写私有目录，不发群。"""
+    lines = ["# 演练报告（演练，未写入）", "", f"- 国家：{clean(report.country)}"]
+    if report.attachments_unresolved:
+        lines.append("- 附件未解析")
+    notes = _notes(report, clean)
+    if notes:
+        lines += [""] + notes
+    lines += ["", "## 回复新写部分", "", clean(report.reply), ""]
+    for number, item in enumerate(report.items, 1):
+        lines += [f"## 政策 {number}：{clean(item.name)}", "",
+                  f"- 判定：{'可建' if item.buildable else '不建：' + clean(item.reason)}", "", "| 字段 | 拟写入值 |",
+                  "| --- | --- |"]
+        lines += [f"| {clean(k)} | {clean(v).replace('|', '｜').replace(chr(10), ' ')} |" for k, v in item.values]
+        if item.checks:
+            lines += ["", "只读核对：", ""] + [f"- {clean(k)}：{clean(v)}" for k, v in item.checks]
+        lines.append("")
+    return "\n".join(lines)
+
+
+# ---- 发送 ----
+
+class Reporter:
+    """announce 复用现有飞书文本发送通道（如 sdk._Transport.announce）。
+    遮盖与出口比对都由 config（私有配置）与 sensitive_values（受信登记值，如会话 cookie）在内部构造。"""
+
+    def __init__(self, announce: Callable[[str], object], configurator: tuple[str, str], config,
+                 sensitive_values: Sequence[str] = ()):
+        if config is None:
+            raise ValueError("群汇报须提供私有配置")
+        self.announce = announce
+        self.configurator = configurator          # (open_id, 显示名)
+        self.config = config
+        self.sensitive_values = tuple(sensitive_values)
+        self.guard: OutletGuard = outlet_guard(config, self.sensitive_values)
+
+    def clean(self, text: str) -> str:
+        return redact_text(str(text), config=self.config, sensitive_values=self.sensitive_values)
+
+    def text(self, text: str) -> str:
+        """群消息用：先遮盖，再按 cards.mention 的做法转义，来自申请的文字触发不了 @。"""
+        return escape(self.clean(text), quote=False)
+
+    def drill_report(self, report: DrillReport) -> str | None:
+        """逐封私有报告文本；命中出口比对时返回 None（不写）。"""
+        text = format_drill_report(report, self.clean)
+        if self.guard.blocked(text):
+            _LOG.error("report_outlet_blocked kind=DrillReport")
+            return None
+        return text
+
+    def report(self, event: GroupEvent) -> SendResult:
+        """返回 unknown 时消息可能已投递，调用方不得补发；failed 只在通道确证未交出（NotDelivered）时返回。"""
+        text = format_message(event, self.text)
+        if isinstance(event, _NEEDS_PERSON):
+            text = mention(*self.configurator) + " " + text
+        if self.guard.blocked(text):
+            _LOG.error("report_outlet_blocked kind=%s", type(event).__name__)
+            return "blocked"
+        try:
+            self.announce(text)
+        except NotDelivered:
+            _LOG.error("report_send_failed kind=%s", type(event).__name__)
+            return "failed"
+        except Exception as exc:
+            # 已交给通道：不能证明未投递，按结果未知处理，不重试、不补发。
+            _LOG.error("report_send_unknown kind=%s error=%s", type(event).__name__, type(exc).__name__)
+            return "unknown"
+        return "sent"

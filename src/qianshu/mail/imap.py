@@ -9,6 +9,9 @@ from contextlib import contextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
 
 SUMMARY = "HEADER.FIELDS (FROM SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES)"
+# 060 头部索引（#221）：按 UID 区间只取这几项头部，不用服务器 SEARCH。
+INDEX_FIELDS = "HEADER.FIELDS (MESSAGE-ID IN-REPLY-TO REFERENCES FROM DATE)"
+INDEX_BATCH = 500
 _BODY_QUERY = re.compile(
     r"\(BODY\.PEEK\[(?:HEADER|TEXT|[1-9]\d*(?:\.[1-9]\d*)*(?:\.MIME)?)\]\)",
     re.ASCII,
@@ -168,7 +171,51 @@ class ReadOnlyMailbox:
         return tuple(sorted({_number(uid) for uid in uids}))
 
     def snapshot(self, folder):
-        exists = self.select(folder)
+        return self._snapshot(self.select(folder))
+
+    def examine_snapshot(self, encoded_folder: str) -> tuple[int, int, int]:
+        """按已编码的文件夹名只读打开，返回 (UIDVALIDITY, UIDNEXT, 邮件数)。"""
+        return self._snapshot(self._examine(encoded_folder))
+
+    def header_range(self, first: int, last: int) -> list[tuple[int, bytes]]:
+        """按 UID 闭区间只读取索引头部（BODY.PEEK），不改已读位、不用 SEARCH。
+
+        区间内不存在的 UID 服务器不返回；返回值按 UID 升序。
+        """
+        if not 1 <= first <= last <= 0xffffffff:
+            raise MailError("IMAP 头部区间无效。")
+        query = f"(UID BODY.PEEK[{INDEX_FIELDS}])"
+        data = self._checked(self._connection.uid, "FETCH", f"{first}:{last}", query)
+        head = re.compile(
+            rb"([0-9]+) \((?:UID ([0-9]+) )?BODY\[HEADER\.FIELDS \([^\]]*\)\] ", re.I)
+        tail = re.compile(rb"(?: UID ([0-9]+))?\)", re.I)
+        rows: dict[int, bytes] = {}
+        index = 0
+        while index < len(data):
+            part = data[index]
+            if part in (None, b"", b")"):
+                index += 1
+                continue
+            if not isinstance(part, tuple):
+                raise MailError("头部响应形状无效。")
+            prefix, raw = _literal(part)
+            match = head.fullmatch(prefix)
+            after = data[index + 1] if index + 1 < len(data) else None
+            ending = tail.fullmatch(after) if isinstance(after, bytes) else None
+            if match is None or ending is None:
+                raise MailError("头部响应形状无效。")
+            _number(match[1])
+            values = [v for v in (match[2], ending[1]) if v]
+            if len(values) != 1:
+                raise MailError("头部响应缺少 UID。")
+            uid = _number(values[0])
+            if not first <= uid <= last or uid in rows:
+                raise MailError("头部响应 UID 越界或重复。")
+            rows[uid] = raw
+            index += 2
+        return sorted(rows.items())
+
+    def _snapshot(self, exists):
         def number(key):
             try:
                 name, values = self._connection.response(key)
