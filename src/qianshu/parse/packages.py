@@ -134,9 +134,20 @@ _PLATFORM_SPLIT = re.compile(r"\s*(?:/|&|、|和|and|,|，|\+)\s*")
 _WORD = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]+(?![A-Za-z0-9])")
 
 
-def platforms_mentioned(text: str, prefixes: set[str]) -> set[str]:
-    """原文中作为独立词出现的本公司平台前缀（「XA_Gold」里的 XA 也算），不论用什么连接方式。"""
-    return {word.casefold() for word in _WORD.findall(text) if word.casefold() in prefixes}
+_PARALLEL_GROUP = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]+(?:\s*(?:/|&|、|,|，|\+|和|及|与|and)\s*[A-Za-z]+)+(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def platforms_mentioned(text: str, known: set[str]) -> set[str]:
+    """原文中写出的平台前缀。known 为全部公司销售品名首段的并集；作为独立词出现即算
+    （「XA_Gold」里的 XA 也算），与已知前缀并列写出的词（如 XA/XB 里表外的 XA）也算。"""
+    found = {word.casefold() for word in _WORD.findall(text) if word.casefold() in known}
+    for match in _PARALLEL_GROUP.finditer(text):
+        tokens = {token.casefold() for token in re.split(r"\s*(?:/|&|、|,|，|\+|和|及|与|\band\b)\s*",
+                                                          match.group(0), flags=re.IGNORECASE) if token}
+        if tokens & known:
+            found |= tokens
+    return found
 
 
 def tier_wording(name: str | None) -> bool:
@@ -243,8 +254,11 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
         return pending("package_tier_pending", unlooked_up=True)
     prefixes = company_prefixes(rows)
     text = "\n".join([policy_text, *(quote.text for quote in result.evidence)])
-    if len(platforms_mentioned(text, prefixes)) >= 2:
-        # 收敛线（#221 S-1-6 第四轮）：多平台写法不再展开放行，整项待核，申请所列行保留供人工查看。
+    known = prefixes | company_prefixes(levels_snapshot().offers)
+    mentioned = platforms_mentioned(text, known)
+    if len(mentioned) >= 2 or mentioned - prefixes:
+        # 收敛线（#221 S-1-6 第四、五轮）：前缀按全部公司并集统计；出现两个及以上平台，
+        # 或写出的平台不在本公司销售品表里，整项待核，申请所列行保留供人工查看。
         return pending("package_multi_platform", unlooked_up=True)
     for row in result.value:
         if not _quoted_name(row.current_package, result.evidence, prefixes):

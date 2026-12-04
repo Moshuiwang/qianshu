@@ -63,8 +63,11 @@ def scenario(kind, **offer_fields):
     if kind == "特价优惠":
         rows.update(amount_mode=field("自定义", terms), recharge_amount=field(40, terms),
                     watch_days=field({"quantity": 2, "unit": "月"}, terms))
+    elif kind == "升级权益":
+        # 升级权益的赠送时长引文须独立于充值时长引文（#221 S-1-6 第五轮），两段都取自同一句条款原文。
+        rows.update(recharge_days=field(30, "充一个月占位甲包"), gift_days=field(7, "送七天占位乙包"))
     else:
-        rows.update(recharge_days=field(30, terms), gift_days=field(30 if kind == "赠送时长" else 7, terms))
+        rows.update(recharge_days=field(30, terms), gift_days=field(30, terms))
     rows.update(offer_fields)
     body = "\n".join(dict.fromkeys(text for row in rows.values() for text in row["evidence"]))
     return body, fixed_reply(body, [rows])
