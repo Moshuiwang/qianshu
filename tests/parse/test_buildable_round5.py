@@ -83,3 +83,25 @@ def test_separate_gift_quote_resolves():
     body, reply = scenario(
         "升级权益", recharge_days=field(30, "充一个月占位甲包"), gift_days=field(7, "送七天占位乙包"))
     assert run(body, reply, offers=levels()).gift_days.value == 7
+
+
+# ---------- 第六轮：平台集合只取销售品表平台字段，普通包名首段不算平台 ----------
+
+def ordinary_word_companies():
+    """本公司只有 DTH 平台；另两家公司的包名首段是普通词（平台字段为 DTH、DTT）。"""
+    rows = [
+        "OFFER,0001,占位公司甲,b1,DTH_Gold,基本,否,,DTH,1,在售,2000-01-01,2100-01-01",
+        "OFFER,0001,占位公司甲,c1,DTH_Gold_copy,附属,是,b1,DTH,1,在售,2000-01-01,2100-01-01",
+        "OFFER,0002,占位公司乙,b2,Super_Plus,基本,否,,DTH,1,在售,2000-01-01,2100-01-01",
+        "OFFER,0003,占位公司丙,b3,Nova_Max,基本,否,,DTT,1,在售,2000-01-01,2100-01-01",
+    ]
+    return decode_package_levels((HEADER + "\n".join(rows) + "\n").encode())
+
+
+def test_ordinary_first_words_are_not_platforms():
+    # 回归：第五轮按全部公司名称首段并集统计时，super、nova 被当成平台，205 条重放可建数归零。
+    body, reply = scenario(
+        "赠送时长", user_scope=field("占位用户", "适用占位用户", "Super 与 Nova 包用户另行通知"),
+        packages=field([dict(current_package="DTH_Gold", gift_package=None)], "DTH_Gold 包用户"))
+    draft = run(body, reply, offers=ordinary_word_companies())
+    assert [(r.current_package, r.gift_package) for r in draft.packages.value] == [("DTH_Gold", "DTH_Gold_copy")]

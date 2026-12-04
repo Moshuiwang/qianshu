@@ -139,7 +139,7 @@ _PARALLEL_GROUP = re.compile(
 
 
 def platforms_mentioned(text: str, known: set[str]) -> set[str]:
-    """原文中写出的平台前缀。known 为全部公司销售品名首段的并集；作为独立词出现即算
+    """原文中写出的平台前缀。known 为销售品表平台字段的全表取值；作为独立词出现即算
     （「XA_Gold」里的 XA 也算），与已知前缀并列写出的词（如 XA/XB 里表外的 XA）也算。"""
     found = {word.casefold() for word in _WORD.findall(text) if word.casefold() in known}
     for match in _PARALLEL_GROUP.finditer(text):
@@ -158,6 +158,11 @@ def tier_wording(name: str | None) -> bool:
 def company_prefixes(rows: tuple[Offer, ...]) -> set[str]:
     """本公司销售品名首段（下划线前）即平台前缀，不用全局平台表。"""
     return {row.name.split("_", 1)[0].casefold() for row in rows if "_" in row.name}
+
+
+def platform_values(rows: tuple[Offer, ...]) -> set[str]:
+    """销售品表「平台」字段的取值（小写，去空）。"""
+    return {row.platform.strip().casefold() for row in rows if row.platform and row.platform.strip()}
 
 
 def platform_of(offer: Offer) -> str | None:
@@ -254,11 +259,14 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
         return pending("package_tier_pending", unlooked_up=True)
     prefixes = company_prefixes(rows)
     text = "\n".join([policy_text, *(quote.text for quote in result.evidence)])
-    known = prefixes | company_prefixes(levels_snapshot().offers)
+    # 平台集合只取私有销售品表「平台」字段（offer_level_type）的全表取值，不用名称首段：
+    # 很多包名首段是普通词，按首段统计会把它们当成平台（第六轮）。
+    known = platform_values(levels_snapshot().offers)
     mentioned = platforms_mentioned(text, known)
-    if len(mentioned) >= 2 or mentioned - prefixes:
-        # 收敛线（#221 S-1-6 第四、五轮）：前缀按全部公司并集统计；出现两个及以上平台，
-        # 或写出的平台不在本公司销售品表里，整项待核，申请所列行保留供人工查看。
+    own = platform_values(rows) | prefixes
+    if len(mentioned) >= 2 or mentioned - own:
+        # 收敛线（#221 S-1-6 第四至六轮）：出现两个及以上平台，或写出的平台不在本公司销售品表里，
+        # 整项待核，申请所列行保留供人工查看。
         return pending("package_multi_platform", unlooked_up=True)
     for row in result.value:
         if not _quoted_name(row.current_package, result.evidence, prefixes):
