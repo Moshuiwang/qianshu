@@ -31,6 +31,7 @@ from .ports import (
     ArchiveBatch, ArchiveOutcome, Built, Comparison, Created, DailyParseLimit, Deleted, DrillSummary, Failed,
     FieldComparison, Link, LoginDown, MailboxRebuilt, Match, Mismatch, Mode, NotApproved, NotBuilt, NotFound, Parsed,
     Plan, RoundsFailing, RoundsRecovered, SenderParseFailing,
+    MINGDAO_BLOCKED, MINGDAO_BUILDABLE, MINGDAO_NOT_RUN, SIDE_MINGDAO, SIDE_PARSE,
     PlanItem, ReadFailing, ReadRecovered, ResultUnknown, StopWrite, TagInfo, TestDeleteResult, Unknown, name_key,
     shift_to_today,
 )
@@ -122,9 +123,9 @@ def _ctime(value: Any) -> datetime | None:
         return None
 
 
-def _tag_end(result: Any) -> date | None:
+def _tag_end(item: Any) -> date | None:
     """Flow 现查标签成功时带回的结束日期，取最晚一条（与 pipeline `_facts` 同口径）；拿不到返回 None。"""
-    ends = getattr(getattr(result, "item", None), "tag_ends", ()) or ()
+    ends = getattr(item, "tag_ends", ()) or ()
     try:
         dates = [date.fromisoformat(str(end)[:10]) for _, end in ends]
     except (TypeError, ValueError):
@@ -132,48 +133,76 @@ def _tag_end(result: Any) -> date | None:
     return max(dates) if dates else None
 
 
-def _recheck_r8(policy: Any, result: Any, today: date) -> Any:
-    """审核 #1：真实管线解析时没有标签日期（tag_dates={}），定向政策一律带「标签最晚结束日期尚未确认」。
-    明道云现查标签成功后，用现查到的结束日期重新校验；现查失败或拿不到日期即保留原结论（照旧拦）。"""
-    from .. import validate as V
+def _recheck_r8(item: Any) -> str | None:
+    """R8 只由明道云侧判定（0.6.3 F1）：带用户标签的条目，用 Flow 现查到的标签结束日期核对拟写入的政策结束日期。
+    现查结果里拿不到标签结束日期即不建（「R8 标签结束日期查不到」），标签结束日期早于政策结束日期即不建。
+    解析侧不再产出「标签最晚结束日期尚未确认」占位；这里是 Flow 现查（web_tags 已判 R8）之后的再次核对，
+    替换的 tag_lookup 不带回日期时同样拦下，不因此放宽。"""
+    from ..mingdao import flow as F
 
-    try:
-        unknown = any(e.rule == "R8" and e.field == "end_date" and e.reason == V.R8_TAG_DATE_UNKNOWN
-                      for e in policy.parsing_errors())
-    except Exception:
-        return policy
-    latest = _tag_end(result) if unknown else None
+    values = getattr(item, "values", None) or {}
+    if not (values.get("user_tags") or getattr(item, "tags", ())):
+        return None
+    latest = _tag_end(item)
     if latest is None:
-        return policy
+        return F.R8_TAG_END_UNKNOWN
     try:
-        _, rechecked = V.validate_draft(policy.draft, today=today, facts=V.ValidationFacts(latest_tag_end_date=latest))
-        return replace(policy, validation=rechecked)
-    except Exception:
-        return policy
+        end = date.fromisoformat(str(values.get("end_date"))[:10])
+    except (TypeError, ValueError):
+        return F.R8_TAG_END_UNKNOWN
+    return F.R8_TAG_END_EARLIER if end > latest else None
 
 
-def _precheck(ref: Any, mode: Mode, result: Any = None, today: date | None = None) -> str | None:
+_CODE = re.compile(r"[A-Za-z0-9_]{1,64}")
+WHOLE_FIELD = "*"
+
+
+def _issue_codes(ref: Any, field: str) -> list[str]:
+    """待确认字段的解析 issue 码（固定代码，不含原文）；取不到时记 uncertain。"""
+    results = getattr(getattr(ref, "parsed", None), "field_results", None) or {}
+    result = results.get(field) if isinstance(results, Mapping) else None
+    codes = [code for code in getattr(result, "issues", ()) or () if isinstance(code, str) and _CODE.fullmatch(code)]
+    return codes or ["uncertain"]
+
+
+def _precheck(ref: Any, mode: Mode) -> tuple[str | None, tuple[tuple[str, str], ...]]:
     """pipeline 校验结果（与 050 出卡同口径）：校验未完成、解析错误或待确认字段即不建。测试档目标是历史申请，
     校验以真实当天判日期会全部过期，故测试档只用 Flow 的建单门禁（R1 按原始日期、R8 按平移后日期）。
-    R8 的标签日期按 Flow 现查结果重判（审核 #1）。"""
+    返回（给人看的原因，解析侧 (字段名, issue 码) 列表）；R8 标签结束日期不在这里判（0.6.3 F1）。"""
     if mode is Mode.TEST:
-        return None
+        return None, ()
     policy = getattr(ref, "policy", None)
     if policy is None or not hasattr(policy, "validation"):
-        return None
+        return None, ()
     if policy.validation is None:
-        return "校验未完成，字段不全或不确定"
-    if today is not None:
-        policy = _recheck_r8(policy, result, today)
+        return "校验未完成，字段不全或不确定", ((WHOLE_FIELD, "validation_incomplete"),)
     try:
-        errors = [e.field for e in policy.parsing_errors()]
+        errors = [(e.field, e.rule) for e in policy.parsing_errors()]
         uncertain = list(policy.draft.uncertain_fields())
     except Exception:
-        return "校验结果无法读取，字段不全或不确定"
-    fields = list(dict.fromkeys(errors + uncertain))
+        return "校验结果无法读取，字段不全或不确定", ((WHOLE_FIELD, "validation_unreadable"),)
+    pairs = [(str(field), str(rule) if _CODE.fullmatch(str(rule)) else "rule") for field, rule in errors]
+    pairs += [(field, code) for field in uncertain for code in _issue_codes(ref, field)]
+    fields = list(dict.fromkeys(field for field, _ in pairs))
     if fields:
-        return "字段不全或不确定：" + "、".join(fields)
-    return None
+        return "字段不全或不确定：" + "、".join(fields), tuple(dict.fromkeys(pairs))
+    return None, ()
+
+
+@dataclass(frozen=True)
+class _Layers:
+    """一条的分层原因（F2）：解析侧原因与码、明道云侧状态与原因、测试档口径可建。"""
+
+    parse_reason: str | None = None
+    parse_reasons: tuple[tuple[str, str], ...] = ()
+    mingdao_status: str = MINGDAO_NOT_RUN
+    mingdao_reason: str | None = None
+    buildable_test: bool = False
+
+    def side(self) -> str | None:
+        if self.parse_reason is not None:
+            return SIDE_PARSE
+        return SIDE_MINGDAO if self.mingdao_status == MINGDAO_BLOCKED else None
 
 
 class MingdaoAdapter:
@@ -196,48 +225,66 @@ class MingdaoAdapter:
         refs = list(drafts)
         exports = {id(getattr(r, "export", None)) for r in refs}
         if not refs or not all(isinstance(r, DraftRef) for r in refs) or len(exports) != 1:
-            return Plan(tuple(self._blocked(i, None, "解析结果结构异常，未建单") for i in range(len(refs))), country)
+            return Plan(tuple(self._blocked(i, None, "解析结果结构异常，未建单", layers=_Layers(
+                "解析结果结构异常，未建单", ((WHOLE_FIELD, "structure"),))) for i in range(len(refs))), country)
         export = refs[0].export
         originals = tuple(tuple(pair) for pair in original_dates)
         if mode is Mode.TEST:
             if len(originals) != len(refs) or any(not start or not end for start, end in originals):
-                return Plan(tuple(self._blocked(i, r, "测试单原始起止日期缺失，不能平移") for i, r in enumerate(refs)),
-                            country)
+                return Plan(tuple(self._blocked(i, r, "测试单原始起止日期缺失，不能平移", layers=_Layers(
+                    "测试单原始起止日期缺失，不能平移", ((WHOLE_FIELD, "original_dates"),)))
+                    for i, r in enumerate(refs)), country)
             # 以最早的原始开始日期为判定基准：R1 不改写任何一条，之后逐条整体平移到真实当天（G622）。
             basis = min(date.fromisoformat(start) for start, _ in originals)
         else:
             basis = today
-        with self._clock(basis), self._shift_hook(mode, originals, today), self._drill_dedupe(mode):
+        with (self._clock(basis), self._shift_hook(mode, originals, today), self._drill_dedupe(mode),
+              self._explore_unverified(mode)):
             results = list(self.flow.plan(export, MODE_NAMES[mode], country))
         if len(results) != len(refs):
-            return Plan(tuple(self._blocked(i, r, "建单判定条数与草稿不一致，未建单") for i, r in enumerate(refs)),
-                        country)
+            return Plan(tuple(self._blocked(i, r, "建单判定条数与草稿不一致，未建单", layers=_Layers(
+                *_precheck(r, mode), mingdao_status=MINGDAO_BLOCKED, mingdao_reason="建单判定条数与草稿不一致，未建单"))
+                for i, r in enumerate(refs)), country)
         items = []
         for index, (ref, result) in enumerate(zip(refs, results, strict=True)):
-            blocked = _precheck(ref, mode, result, basis)
-            if isinstance(result, F.Buildable) and blocked is None:
-                items.append(self._buildable(index, ref, result, mode, country, today, originals))
+            # F2：两侧原因都留痕；最终原因仍是解析侧优先（群汇报归类口径不变）。
+            parse_reason, parse_codes = _precheck(ref, mode)
+            if isinstance(result, F.Buildable):
+                flow_reason = _recheck_r8(result.item)
+                test_ok = flow_reason is None
             else:
-                reason = blocked or getattr(result, "reason", "建单判定结果无法识别")
-                if blocked is None and mode is not Mode.DRYRUN and reason == DUPLICATE_REASON:
+                flow_reason = getattr(result, "reason", None) or "建单判定结果无法识别"
+                explored = getattr(result, "test_item", None)
+                test_ok = explored is not None and _recheck_r8(explored) is None
+            layers = _Layers(parse_reason, parse_codes, MINGDAO_BLOCKED if flow_reason else MINGDAO_BUILDABLE,
+                             flow_reason, buildable_test=parse_reason is None and test_ok)
+            if isinstance(result, F.Buildable) and flow_reason is None and parse_reason is None:
+                items.append(self._buildable(index, ref, result, mode, country, today, originals, layers))
+            else:
+                reason = parse_reason or flow_reason
+                if parse_reason is None and mode is not Mode.DRYRUN and reason == DUPLICATE_REASON:
                     # Flow 把同名查重放在最后：命中即其他条件都已满足；主路按 duplicate 判不建。
-                    items.append(self._blocked(index, ref, reason, result, buildable=True, duplicate=True))
+                    items.append(self._blocked(index, ref, reason, result, buildable=True, duplicate=True,
+                                               layers=replace(layers, buildable_test=True)))
                 else:
-                    items.append(self._blocked(index, ref, reason, result))
+                    items.append(self._blocked(index, ref, reason, result, layers=layers))
         return Plan(tuple(items), country)
 
-    def _blocked(self, index, ref, reason, result=None, *, buildable=False, duplicate=False) -> PlanItem:
+    def _blocked(self, index, ref, reason, result=None, *, buildable=False, duplicate=False,
+                 layers: _Layers | None = None) -> PlanItem:
         policy = getattr(ref, "policy", None)
         draft = getattr(policy, "draft", None)
         name = getattr(result, "name", None) or _field(draft, "policy_name") or f"条目 {index + 1}"
+        layers = layers or _Layers(mingdao_status=MINGDAO_BLOCKED, mingdao_reason=reason)
         return PlanItem(
             key=str(index), name=name, country=None, policy_type=_field(draft, "policy_type"),
             benefit_type=_field(draft, "benefit_type"), values={}, buildable=buildable, duplicate=duplicate,
             reason_code=None if buildable else reason, reason=None if buildable else reason,
             payload=Payload(None, ref), existing_same_tag=tuple(tuple(e) for e in getattr(result, "existing", ())),
-            draft_index=index)
+            draft_index=index, parse_reasons=layers.parse_reasons, mingdao_status=layers.mingdao_status,
+            mingdao_reason=layers.mingdao_reason, reason_side=layers.side(), buildable_test=layers.buildable_test)
 
-    def _buildable(self, index, ref, result, mode, country, today, originals) -> PlanItem:
+    def _buildable(self, index, ref, result, mode, country, today, originals, layers: _Layers) -> PlanItem:
         item = result.item
         shift = start = end = None
         if mode is Mode.TEST:
@@ -245,7 +292,9 @@ class MingdaoAdapter:
             new_start, new_end, shift = shift_to_today(start, end, today)
             # Flow 已在全部现查之前换成平移后的日期（审核 #2）；拟写入值不是平移后日期即不建。
             if item.values.get("start_date") != new_start or item.values.get("end_date") != new_end:
-                return self._blocked(index, ref, "测试单日期未按平移后日期判定，未建单")
+                reason = "测试单日期未按平移后日期判定，未建单"
+                return self._blocked(index, ref, reason, layers=replace(
+                    layers, mingdao_status=MINGDAO_BLOCKED, mingdao_reason=reason, buildable_test=False))
         values = {k: v for k, v in item.values.items()}
         if mode is not Mode.DRYRUN:
             values.update({_WRITTEN: [dict(cell) for cell in item.controls], _TAGS: [list(t) for t in item.tags],
@@ -258,7 +307,8 @@ class MingdaoAdapter:
             tags=tuple(TagInfo(name, _ctime(created)) for name, created in item.tag_created),
             shift_days=shift, original_start=start, original_end=end,
             existing_same_tag=tuple(tuple(e) for e in result.existing_same_tag), draft_index=index,
-            adjustments=tuple(getattr(item, "adjustments", ()) or ()))
+            adjustments=tuple(getattr(item, "adjustments", ()) or ()), parse_reasons=layers.parse_reasons,
+            mingdao_status=MINGDAO_BUILDABLE, buildable_test=True)
 
     @contextmanager
     def _clock(self, day: date):
@@ -291,6 +341,19 @@ class MingdaoAdapter:
             yield
         finally:
             self.flow.shift_dates = original
+
+    @contextmanager
+    def _explore_unverified(self, mode: Mode):
+        """演练档（0.6.3 F3）：组合未验证的条目仍判不建，但 Flow 继续照查其余门禁，带回测试档口径的判定。"""
+        if mode is not Mode.DRYRUN:
+            yield
+            return
+        original = getattr(self.flow, "explore_unverified", False)
+        self.flow.explore_unverified = True
+        try:
+            yield
+        finally:
+            self.flow.explore_unverified = original
 
     @contextmanager
     def _drill_dedupe(self, mode: Mode):
@@ -544,7 +607,7 @@ _CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("停写中", ("停写",)),
     ("跨国", ("跨国", "跨公司", "与整封不一致", "国家不明")),
     ("公司不确定", ("公司不确定",)),
-    ("缺标签", ("缺标签", "_image 影子", "标签不唯一", "缺标签结束日期")),
+    ("缺标签", ("缺标签", "_image 影子", "标签不唯一", "缺标签结束日期", "标签结束日期查不到")),
     ("平台已有同名", ("平台已有同名",)),
     ("申请内重名", ("同一申请内有重名", "申请内有重名")),
     ("组合未验证", ("尚未经真实回读验证", "组合")),
@@ -597,7 +660,8 @@ def drill_summary(stats: Mapping[str, Any]) -> R.DrillSummary:
         by_country=tuple((country, b["buildable"], b["items"]) for country, b in stats.get("by_country", {}).items()),
         by_combo=tuple(combos), block_reasons=tuple(reasons.items()),
         cap_reached=bool(stats.get("limit_reached")), remaining=int(stats.get("remaining", 0)),
-        preface=str(stats.get("preface") or ""))
+        preface=str(stats.get("preface") or ""),
+        buildable_test=int(stats.get("totals", {}).get("buildable_test", 0)))
 
 
 def _iso(moment: datetime) -> str:

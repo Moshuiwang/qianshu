@@ -23,6 +23,9 @@ class ValidationFacts:
     latest_tag_end_date: date | None = None
     shadow_activity: bool = False
     explicit_mutual_exclusion_opt_out: bool = False
+    # 060 主路（Trace #221 0.6.3 F1）：标签结束日期由明道云侧现查后判 R8，解析侧不再产出「尚未确认」占位。
+    # 只在 060 装配处打开；其他入口（050 试运行、离线评估）保持默认，行为不变。
+    tag_end_checked_downstream: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,7 +113,7 @@ def _required_fields(draft: PolicyDraft, errors: list[Finding]) -> None:
         errors.append(Finding("R5", "packages", "请申请人补充各行的当前节目包。"))
 
 
-# 标签最晚结束日期未提供时的 R8 结论；060 主路在明道云现查到标签结束日期后据此重判（S-1-4 审核 #1）。
+# 标签最晚结束日期未提供时的 R8 结论（050 试运行等入口）；060 主路改由明道云侧现查判 R8，不产出这一条（0.6.3 F1）。
 R8_TAG_DATE_UNKNOWN = "标签最晚结束日期尚未确认，请申请人补充。"
 
 
@@ -139,7 +142,8 @@ def _validate_tags(
 
     latest_end = facts.latest_tag_end_date
     if latest_end is None:
-        errors.append(Finding("R8", "end_date", R8_TAG_DATE_UNKNOWN))
+        if not facts.tag_end_checked_downstream:
+            errors.append(Finding("R8", "end_date", R8_TAG_DATE_UNKNOWN))
     elif end is not None and end > latest_end:
         errors.append(Finding(
             "R8", "end_date", "政策结束日期晚于标签最晚结束日期，请申请人确认。",

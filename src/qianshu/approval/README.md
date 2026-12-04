@@ -29,8 +29,10 @@
 
 适配层（`adapters.py`）：`ExportParser` 把整封解析结果打包成 Flow 的 export；`MingdaoAdapter` 把 Flow 结果映射成
 `PlanItem`（演练档同名命中只作对照；测试档由 Flow 在 order_fields 之后、任何依赖生效日的现查之前整体平移到今天，
-资费、标签 R8、同标签查重都按平移后日期；正式 / 演练档的解析校验没有标签日期，R8「标签最晚结束日期尚未确认」
-改用 Flow 现查到的标签结束日期重判，拿不到日期照旧拦），`create` 先绑定存档链接，
+资费、标签 R8、同标签查重都按平移后日期；R8 标签结束日期只由明道云侧判定（0.6.3 F1）：060 装配处给解析管线打开
+`tag_end_checked_downstream`，解析侧不再产出「标签最晚结束日期尚未确认」占位（050 试运行、离线评估等其他入口不变）；
+带用户标签的条目用 Flow 现查到的标签结束日期核对，拿不到即不建「R8 标签结束日期查不到」，早于政策结束日期即不建
+「R8 标签结束日期早于政策结束」），`create` 先绑定存档链接，
 重启后凭台账 `values` 与 `approval_url` 还原拟写入值回读，还原不了返回 Failed；`ArchiveAdapter` → `feishu.archive.publish`；
 `ReportAdapter` → `feishu.report.Reporter`，演练汇总的不建原因按 `block_category` 归到 `report.BLOCK_REASONS`。
 @ 配置负责人按产品文档 6.5：正式档建单结果（建成、未建）、同意回复无法处理（整封不建、未判为同意）、存档失败或结果未知、
@@ -86,7 +88,11 @@
 | `policy_type` / `benefit_type` | str \| null | 政策类型、优惠类型 |
 | `buildable` | bool | 除「平台已有同名」外的建单条件是否全部满足 |
 | `duplicate` | bool | 平台已有同名记录（回放中即人工配置的对照记录，不算拦截） |
-| `reason_code` / `reason` | str \| null | 不建原因码与原因文字（buildable=false 时） |
+| `reason_code` / `reason` | str \| null | 不建原因码与原因文字（buildable=false 时）；两侧都有原因时取解析侧（群汇报归类口径不变） |
+| `parse_reasons` | list | 0.6.3 F2：解析侧原因 `{field, code}`；`code` 为校验规则号（R5、R8……）或解析 issue 码（取不到记 `uncertain`）；整封类问题 `field` 为 `*`。只有字段名与代码，不含原文 |
+| `mingdao` | object | 0.6.3 F2：明道云侧 `{status, reason}`；`status` 为 `buildable` / `blocked` / `not_run`（明道云侧未运行，如解析结果结构异常），`reason` 为明道云侧不建原因 |
+| `reason_side` | str \| null | 0.6.3 F2：最终采用哪一侧的原因：`parse` / `mingdao`；可建时为 null |
+| `buildable_test` | bool | 0.6.3 F3：测试档口径可建（不查已验证组合清单，其余门禁照查）；可建条目必为 true。演练档组合未验证的条目由 Flow 继续照查其余门禁（`Flow.explore_unverified`），仍判不建 |
 | `category` | str \| null | 不建原因归类：`needs_applicant`（需申请人补充，如「公司不确定：需申请人补充」）/ `needs_configurer`（需配置人先建，如「缺标签：需配置人先建」）/ `other`；可建时为 null |
 | `missing` | list[str] | 缺的前置 |
 | `tags` | list | 每个标签 `{name, created_at, status}`：`created_at` 为标签行创建时间（UTC ISO，查不到为 null）；`status` 为 `available`（早于同意回复时间，同意时刻可查到）/ `missing`（当时缺标签）/ `unknown`（回复时间未知） |
@@ -101,6 +107,8 @@
 
 ### `summary.json`（`qianshu.drill-summary.v1`，每轮覆盖写；回放结束时同内容作为「演练汇总」事件发群一次）
 
+群里的演练汇总在首行之后加一行「测试档口径可建 N 条」（取 `totals.buildable_test`，0.6.3 F3）；不建原因归类（`report.BLOCK_REASONS`）不变。
+
 | 字段 | 说明 |
 | --- | --- |
 | `generated_at` | UTC ISO 时刻 |
@@ -108,11 +116,11 @@
 | `window_days` / `replay_limit` | 本轮参数 |
 | `replies` | 回复计数，按逻辑回复（同一 Message-ID 的多份副本算一封）：`logical`（逻辑回复数）、`extra_copies`（多出的副本份数，另列）、`approved`（判同意数）、`unmatched`（判为同意但对不上原申请）、`not_approved`（全部未判同意，含下两项）、`whitelist_missed`（提到「同意」但白名单未命中）、`cut_uncertain`（新写部分切不准）、`not_owner`、`not_unique`（收件箱同一 Message-ID 多份）、`unreadable`（读不出）、`missing_target` |
 | `applications` | `parsed`（完成）、`failed`（按 status 计数）、`interrupted`（已占用但中途中断，不重跑） |
-| `totals` | 全部条目合计（S-1-4）：`{items, buildable（可建数）, blocked, reasons{原因码: 计数}}` |
+| `totals` | 全部条目合计（S-1-4）：`{items, buildable（可建数）, buildable_test（测试档口径可建数，0.6.3 F3）, blocked, reasons{原因码: 计数}, parse_reasons{"字段:码": 次数}, mingdao_reasons{明道云侧原因或「明道云侧未运行」: 条数}, reason_sides{parse, mingdao}}`（后三项 0.6.3 F2；`parse_reasons` 按条目内每个字段码计次，`reason_sides` 只计不建条目） |
 | `same_tag` | G626：`{blocked, renewal, overlap, undetermined}`，正式档会被同标签门禁拦下的条数（演练档 plan 不拦，按 existing_same_tag 计），其中续期 / 重叠 / 无法判定 |
 | `limit_reached` / `remaining` | 是否达到回放上限、剩余未跑封数；达到时另有 `note`：「已达回放上限，余 N 封未跑」 |
 | `preface` | 仅配置了 `QIANSHU_APPROVAL_DRILL_PREFACE` 时出现，原文；群里演练汇总的第一行 |
-| `by_country` / `by_combo` / `by_company` | 键为国家（缺省「国家不明」）/「政策类型 × 优惠类型」/ 公司（缺省「公司不明」）；值为 `{items, buildable, blocked, rate, compared, compared_with_diff, names_compared, names_matched, name_match_rate, reasons{原因码: 计数}, categories{needs_applicant, needs_configurer, other}, tags_total, tags_available, tags_unknown, tag_rate}`；`rate` = buildable / items，对照（duplicate）条目不计入 blocked；`tag_rate` = tags_available / (tags_total − tags_unknown)，即「同意时刻标签可查率」；`name_match_rate` = names_matched / names_compared（G624，按公司看 `by_company`） |
+| `by_country` / `by_combo` / `by_company` | 键为国家（缺省「国家不明」）/「政策类型 × 优惠类型」/ 公司（缺省「公司不明」）；值为 `{items, buildable, buildable_test, blocked, rate, compared, compared_with_diff, names_compared, names_matched, name_match_rate, reasons{原因码: 计数}, categories{needs_applicant, needs_configurer, other}, tags_total, tags_available, tags_unknown, tag_rate, parse_reasons, mingdao_reasons, reason_sides}`（新增项口径同 `totals`）；`rate` = buildable / items，对照（duplicate）条目不计入 blocked；`tag_rate` = tags_available / (tags_total − tags_unknown)，即「同意时刻标签可查率」；`name_match_rate` = names_matched / names_compared（G624，按公司看 `by_company`） |
 
 ## 台账（sqlite，approval 独占）
 
@@ -154,7 +162,9 @@
   含 RFC 2231 分段编码），正文读取与附件判定共用；带文件名的文本段按附件处理。
 - 单封确定读不出（MIME 解析失败等）：按 Message-ID 登记「邮件读不出，交人工」，提示一次后继续；单封头部解析出错按 UID 登记
   「头部读不出，交人工」，提示一次后跳过、水位照常推进；连接层失败整轮重试。
-- 台账带 schema 版本号（`PRAGMA user_version`，当前 4）；旧版本或无版本号的台账拒绝启动（「台账版本不符，请换新路径」），不做迁移。
+- 台账带 schema 版本号（`PRAGMA user_version`，当前 5）；旧版本或无版本号的台账拒绝启动（「台账版本不符，请换新路径」），不做迁移。
+  5（0.6.3）：`replay_item` 增加 `parse_reasons`（json，字段名与码）、`mingdao_status`、`mingdao_reason`、`reason_side`、
+  `buildable_test`。0.6.2 及以前的 4 版台账不迁移：部署改用新台账路径，旧台账留作只读备查。
 - 测试档原始起止日期按条目序号（`PlanItem.draft_index`）逐条核对。
 - 收尾（第三轮 E 项）：每批先登记全部条目名；不建的条目逐条公告后登记为已公告（先报后记，中断时宁可重报）。
   重启后只在仍有条目既无发送记录、也未公告时补报「重启前本批未处理完」。

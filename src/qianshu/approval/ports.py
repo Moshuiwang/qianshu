@@ -47,6 +47,9 @@ class ParserPort(Protocol):
 NEEDS_APPLICANT = "needs_applicant"    # 例：「公司不确定：需申请人补充」
 NEEDS_CONFIGURER = "needs_configurer"  # 例：「缺标签：需配置人先建」
 OTHER_REASON = "other"
+# 0.6.3 F2：明道云侧判定状态与最终采用的原因一侧。
+MINGDAO_BUILDABLE, MINGDAO_BLOCKED, MINGDAO_NOT_RUN = "buildable", "blocked", "not_run"
+SIDE_PARSE, SIDE_MINGDAO = "parse", "mingdao"
 
 
 def reason_category(*texts: str | None) -> str:
@@ -113,6 +116,16 @@ class PlanItem:
     approval_url: str | None = None
     # 建单侧给出的「自动调整」（如「互斥组按默认填是」），建成汇报照列（产品文档 6.5、R7）。
     adjustments: tuple[str, ...] = ()
+    # 0.6.3 F2：拦截原因分层留痕（只放原因码、字段名，不放原文）。
+    # parse_reasons：解析侧 (字段名, issue 码)，校验错误的码为规则号（R5、R8……），待确认字段的码为解析 issue 码；
+    # mingdao_status：明道云侧 buildable / blocked / not_run（未运行）；mingdao_reason：明道云侧不建原因；
+    # reason_side：最终采用哪一侧的原因（parse / mingdao），可建时为 None。
+    parse_reasons: tuple[tuple[str, str], ...] = ()
+    mingdao_status: str = MINGDAO_NOT_RUN
+    mingdao_reason: str | None = None
+    reason_side: str | None = None
+    # 0.6.3 F3：测试档口径可建（不查已验证组合清单，其余门禁照查）；buildable=True 时必为 True。
+    buildable_test: bool = False
 
 
 def shift_to_today(start: str, end: str | None, today: date) -> tuple[str, str | None, int]:

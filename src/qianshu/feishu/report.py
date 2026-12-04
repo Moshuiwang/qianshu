@@ -78,6 +78,8 @@ class DrillSummary:
     cap_reached: bool
     remaining: int
     preface: str = ""
+    # 0.6.3 F3：测试档口径可建数（不查已验证组合清单，其余门禁照查）；None 时不显示。
+    buildable_test: int | None = None
 
 
 @dataclass(frozen=True)
@@ -253,6 +255,8 @@ def _body(event, clean):
         case DrillSummary():
             parts = [event.preface] if event.preface else []
             parts += [f"演练汇总（演练，未写入）：回放 {event.replayed} 封，对应不上 {event.unmatched} 封。"]
+            if event.buildable_test is not None:
+                parts.append(f"测试档口径可建 {event.buildable_test} 条")
             parts.append("按国家可建率：\n" + (_bullet(
                 f"{clean(c)}：{_rate(ok, n)}" for c, ok, n in event.by_country) or "- 无"))
             parts.append("按政策类型 × 优惠类型可建率：\n" + (_bullet(
