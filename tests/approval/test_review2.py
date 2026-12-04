@@ -48,15 +48,16 @@ def test_html_quote_start_counts_as_marker():
     ("<div>同意</div><p>原文没有标记</p>", "认不准"),   # 第三轮 B：无标记无引文
     ("<script>同意</script>", "认不准"),
 ])
-def test_html_prefix_mismatch_is_uncut(html, reason):
+def test_html_ignored_when_plain_present(html, reason):
+    # 0.6.3 J1（G673）：撤掉 HTML 与纯文本一致性比对；有纯文本段时 HTML 段不参与判定（原期望 reason 不再适用）。
     verdict = judge_reply((("text/plain", "同意" + DIV), ("text/html", html)))
-    assert not verdict.approved and reason in verdict.reason
+    assert verdict.approved, verdict.reason
 
 
 def test_plain_agree_html_conditional_only_in_html():
-    """#2：纯文本写同意、HTML 写「金额核实后才同意」→ 不放行。"""
+    """#2 原为不放行；0.6.3 J1（G673）：有纯文本段时只按纯文本判，HTML 段只写的条件不再拦。"""
     verdict = judge_reply((("text/plain", "同意" + DIV), ("text/html", _html("金额核实后才同意"))))
-    assert not verdict.approved
+    assert verdict.approved
 
 
 # ---------- #1 台账版本 ----------

@@ -109,7 +109,7 @@ def test_65_reply_unprocessable_mentions(e2e, mode):
 
 def test_65_reply_not_approved_mentions(e2e):
     e2e.application("<a1@example.org>", [Spec("XA_gold", **FUTURE)])
-    e2e.mail.reply("<r1@example.com>", "<a1@example.org>", "同意，但请先核对")
+    e2e.mail.reply("<r1@example.com>", "<a1@example.org>", "暂不同意")  # G673：「同意，但…」改判同意
     e2e.run()
     assert _only(e2e, "未判为同意").startswith(AT)
 
