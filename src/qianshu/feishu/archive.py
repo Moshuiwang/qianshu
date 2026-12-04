@@ -57,6 +57,12 @@ class ArchivePolicy:
     kind: str
     # 同条政策中同一标签的五类证据保持一组；无标签的公开政策用明确为空的原文。
     groups: tuple[dict[str, SourceExcerpt], ...]
+    # 0.6.4.2（G693）：本条有列值由解析结果填写（或填「见原文」）。这类摘录 start 为 None，不按原文坐标核对，
+    # 仍按自由文本遮盖并过出口比对；存档里该条标注 DERIVED_NOTE。
+    derived: bool = False
+
+
+DERIVED_NOTE = "本条列值由解析结果填写，请以原文为准"
 
 
 @dataclass(frozen=True, repr=False)
@@ -284,11 +290,17 @@ def _compose(batch, config, registered, marker):
                 raise ValueError
             for field in _FIELDS:
                 quote = evidence[field]
-                if (type(quote.start) is not int or quote.start < 0 or not quote.text.strip()
+                if not isinstance(quote.text, str) or not quote.text.strip():
+                    raise ValueError
+                if quote.start is None and policy.derived is True:
+                    quotes.append(redact.display(quote.text))
+                elif (type(quote.start) is not int or quote.start < 0
                         or not batch.body.startswith(quote.text, quote.start)):
                     raise ValueError
-                quotes.append(redact.display(quote.text, quote.start))
-                layout.append(f"政策 {number} · 标签 {group} · {field}　")
+                else:
+                    quotes.append(redact.display(quote.text, quote.start))
+                note = f"（{DERIVED_NOTE}）" if policy.derived is True else ""
+                layout.append(f"政策 {number}{note} · 标签 {group} · {field}　")
     # 保留坐标保护，并在全部摘录拼合后再查登记片段。来源为已知凭据的短引文也遮蔽。
     quotes = ["[已脱敏]" if any(q in s for s in literals) else q for q in quotes]
     safe = list(redact.free_texts(quotes))
@@ -299,7 +311,7 @@ def _compose(batch, config, registered, marker):
         raise ValueError
     blocks = []
     for label, value in zip(layout, safe, strict=True):
-        line = label + value
+        line = label + " ".join(value.splitlines())   # 续行并入上一列后按一行写
         blocks.extend(line[i:i+1000] for i in range(0, len(line), 1000))
     day = batch.utc_date.strftime("%Y%m%d")
     title = marker + "申请存档 " + day

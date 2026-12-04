@@ -412,8 +412,9 @@ def test_application_headers_masked_before_parse(world):
     assert "@" not in text and "名单甲" in text and "正文" in text  # G635：只遮地址，显示名保留
 
 
-@pytest.mark.parametrize("result, why", [(Failed("合成失败"), "【测试】存档失败，本批不建"),
-                                         (Unknown("超时"), "【测试】存档结果未知，本批不建")])
+@pytest.mark.parametrize("result, why", [(Failed("prepare:outlet"), "【测试】存档失败，本批不建（prepare:outlet）"),
+                                         (Unknown("create:unconfirmed"), "【测试】存档结果未知，本批不建（create:unconfirmed）"),
+                                         (Failed("合成失败"), "【测试】存档失败，本批不建（unspecified）")])
 def test_test_mode_archive_failure_blocks_create(world, result, why):
     """反向：测试档存档失败或未知 → create 0 次，额度不占用。"""
     world.mode, world.targets = "test", ("<rep1@example.com>",)

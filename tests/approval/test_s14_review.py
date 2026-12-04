@@ -8,7 +8,7 @@ from threading import Event
 
 import pytest
 from approval_fakes import T0
-from e2e_fakes import CONFIGURATOR, E2E, Spec
+from e2e_fakes import COOKIE, CONFIGURATOR, E2E, Spec
 
 from qianshu.approval import service as S
 from qianshu.approval.adapters import ArchiveAdapter, ReportAdapter, record_url_factory
@@ -119,28 +119,157 @@ def test_g690_r8_reasons_need_configurer(reason):
     assert reason_category(reason) == NEEDS_CONFIGURER
 
 
-# ---------------------------------------------------------------- 4. 存档五列遇多行即失败
+# ---------------------------------------------------------------- 4. 存档五列：0.6.4.2（G693）续行并入、取不到时降级
 
-def test_archive_multiline_column_fails_whole_batch(e2e):
+def _compose(batch, test=False):
+    from qianshu.feishu.archive import _compose
+    return _compose(batch, Config({}), (COOKIE,), "【测试】" if test else "")
+
+
+def test_archive_multiline_column_merges_into_previous(e2e):
+    """原「多行即整批失败」改为：续行并入上一列，照常存档、建单。"""
     text = ("合成申请\n政策 1\n活动周期：2026-12-20 至 2027-01-20\n每个标签的用户数：100\n"
             "政策内容：充值 30 天送 3 天\n仅限首次充值\n使用场景：合成场景\n标签名称：XA_gold\n")
     e2e.pipeline.specs[text] = [Spec("XA_gold", **FUTURE)]
     e2e.mail.application("<a1@example.org>", text)
     e2e.mail.reply("<r1@example.com>", "<a1@example.org>")
     e2e.run()
-    assert e2e.publish.calls == [] and e2e.flow.count("create") == 0
-    [message] = e2e.messages("存档失败，本批不建")
-    assert message.startswith(AT)
+    [(batch, _)] = e2e.publish.calls
+    [policy] = batch.policies
+    quote = policy.groups[0]["政策内容"]
+    assert quote.text == "充值 30 天送 3 天\n仅限首次充值" and text.startswith(quote.text, quote.start)
+    assert policy.derived is False
+    _, blocks, _ = _compose(batch)
+    assert any("政策内容　充值 30 天送 3 天 仅限首次充值" in block for block in blocks)
+    assert e2e.flow.count("create") == 1 and not e2e.messages("存档失败")
 
 
-def test_archive_trailing_line_after_last_column_fails(e2e):
+def test_archive_trailing_line_after_last_column_merges(e2e):
     text = ("合成申请\n政策 1\n活动周期：2026-12-20 至 2027-01-20\n每个标签的用户数：100\n"
             "政策内容：充值 30 天送 3 天\n使用场景：合成场景\n标签名称：XA_gold\n仅限首次充值\n")
     e2e.pipeline.specs[text] = [Spec("XA_gold", **FUTURE)]
     e2e.mail.application("<a1@example.org>", text)
     e2e.mail.reply("<r1@example.com>", "<a1@example.org>")
     e2e.run()
-    assert e2e.flow.count("create") == 0 and e2e.messages("存档失败，本批不建")
+    [(batch, _)] = e2e.publish.calls
+    assert batch.policies[0].groups[0]["标签名称"].text == "XA_gold\n仅限首次充值"
+    assert e2e.flow.count("create") == 1 and not e2e.messages("存档失败")
+
+
+def test_archive_missing_column_filled_see_source(e2e):
+    text = ("合成申请\n政策 1\n活动周期：2026-12-20 至 2027-01-20\n"
+            "政策内容：充值 30 天送 3 天\n使用场景：合成场景\n标签名称：XA_gold\n")
+    e2e.pipeline.specs[text] = [Spec("XA_gold", **FUTURE)]
+    e2e.mail.application("<a1@example.org>", text)
+    e2e.mail.reply("<r1@example.com>", "<a1@example.org>")
+    e2e.run()
+    [(batch, _)] = e2e.publish.calls
+    [policy] = batch.policies
+    assert policy.derived is True and policy.groups[0]["每个标签的用户数"].text == "见原文"
+    _, blocks, _ = _compose(batch)
+    assert any("本条列值由解析结果填写，请以原文为准" in block for block in blocks)
+    assert e2e.flow.count("create") == 1
+
+
+def _no_span(monkeypatch, **fields):
+    import e2e_fakes
+
+    from qianshu.draft import DraftField
+    init = e2e_fakes._Draft.__init__
+
+    def patched(self, index, spec, body):
+        init(self, index, spec, body)
+        self.source_span = None          # 政策主段不在 body 源里（真实邮件复现：6 条全为 None）
+        for name, value in fields.items():
+            setattr(self, name, DraftField(value=value))
+    monkeypatch.setattr(e2e_fakes._Draft, "__init__", patched)
+
+
+def test_archive_span_none_falls_back_to_parsed_fields(e2e, monkeypatch):
+    _no_span(monkeypatch, user_tags=["XA_gold"], policy_name="甲国-合成政策")
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    e2e.run()
+    [(batch, _)] = e2e.publish.calls
+    [policy] = batch.policies
+    group = policy.groups[0]
+    assert policy.derived is True and policy.kind == "定向政策"
+    assert group["活动周期"].text == "2026-12-20 至 2027-01-20" and group["活动周期"].start is None
+    assert group["标签名称"].text == "XA_gold" and group["政策内容"].text == "甲国-合成政策"
+    assert group["每个标签的用户数"].text == "见原文" and group["使用场景"].text == "见原文"
+    assert batch.body.startswith("合成申请")                       # 存档正文仍是整封申请原文
+    _, blocks, _ = _compose(batch)
+    assert all("（本条列值由解析结果填写，请以原文为准）" in block for block in blocks)
+    assert e2e.flow.count("create") == 1 and not e2e.messages("存档失败")
+
+
+def test_archive_fallback_values_still_masked_and_guarded(e2e, monkeypatch):
+    """降级填的值照旧过遮盖与出口比对：含登记凭据值时出口比对拦下，不发请求。"""
+    from qianshu.feishu import archive as A
+    _no_span(monkeypatch, policy_name=f"合成-{COOKIE}", user_scope="联系 someone@example.org")
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    e2e.run()
+    [(batch, _)] = e2e.publish.calls
+    _, blocks, _ = _compose(batch)
+    assert "someone@example.org" not in "".join(blocks)
+    sent = []
+    result = A.publish(batch, False, config=Config({}), sensitive_values=(COOKIE,),
+                       transport=type("T", (), {"request": lambda *a, **k: sent.append(a)})())
+    assert sent == [] and isinstance(result, A.Failed) and result.stage == "prepare"
+
+
+def test_archive_test_mode_fallback_builds_one_and_deletes(e2e, monkeypatch):
+    """测试档端到端：存档降级 → 建 1 张【测试】单 → 回读一致 → 删除。"""
+    _no_span(monkeypatch, user_tags=["XA_gold"])
+    e2e.mode, e2e.targets, e2e.live_since = "test", ("<r1@example.com>",), None
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    e2e.run(times=2)
+    [(batch, test)] = e2e.publish.calls
+    assert test is True and batch.policies[0].derived is True
+    title, _, _ = _compose(batch, test=True)
+    assert title.startswith("【测试】")
+    creates = [call for call in e2e.flow.calls if call[0] == "create"]
+    assert len(creates) == 1 and creates[0][1].startswith("【测试】")
+    assert e2e.flow.count("delete") == 1 and e2e.flow.records == {}
+    assert e2e.messages("已删除，回读确认记录不存在") and not e2e.messages("存档失败")
+    assert e2e.ledger.stop_active() is None
+
+
+def test_archive_adapter_empty_refs_fails_with_code():
+    """refs 为空仍 Failed（不发请求），短码 material_refs；Flow 据此写日志并附在群消息后（见下两例）。"""
+    from qianshu.approval.flow import archive_code
+    from qianshu.approval.ports import ArchiveBatch, Failed
+    calls = []
+    adapter = ArchiveAdapter(Config({}), publish=lambda *a, **k: calls.append(a))
+    batch = ArchiveBatch(application_id="<a1@example.org>", application_text="合成申请", authored_reply="同意", items=())
+    result = adapter.publish(batch, True)
+    assert result == Failed("material_refs") and calls == [] and archive_code(result.reason) == "material_refs"
+
+
+def test_archive_failure_logs_code_and_message_carries_it(e2e, caplog):
+    import logging
+
+    from qianshu.feishu import archive as A
+    e2e.publish.result = A.Failed("prepare", "outlet")
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    with caplog.at_level(logging.WARNING, logger="qianshu.approval.flow"):
+        e2e.run()
+    assert "approval_archive outcome=failed stage_reason=prepare:outlet" in caplog.text
+    assert e2e.flow.count("create") == 0
+    [message] = e2e.messages("存档失败，本批不建（prepare:outlet）")
+    assert message.startswith(AT)
+
+
+def test_archive_unknown_logs_code(e2e, caplog):
+    import logging
+
+    from qianshu.feishu import archive as A
+    e2e.publish.result = A.Unknown("details", "unconfirmed：已有写入，不得重做")
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    with caplog.at_level(logging.WARNING, logger="qianshu.approval.flow"):
+        e2e.run()
+    assert "approval_archive outcome=unknown stage_reason=details:unconfirmed\n" in caplog.text + "\n"
+    assert "已有写入" not in caplog.text and e2e.flow.count("create") == 0
+    assert e2e.messages("存档结果未知，本批不建（details:unconfirmed）")
 
 
 # ---------------------------------------------------------------- 5. 登录态过期
@@ -340,3 +469,20 @@ def test_g682_login_down_send_failure_logged_reported_0(e2e, caplog):
         e2e.run()
     assert "approval_login_down reported=0" in caplog.text
     assert e2e.ledger.has_notice(f"login-down:{e2e.clock().date().isoformat()}")
+
+
+def test_archive_adapter_own_failure_logs_code(e2e, monkeypatch, caplog):
+    """适配层自己产生的 Failed（material_*）也写固定短码日志，群消息附同一短码。"""
+    import logging
+
+    from qianshu.approval import adapters
+
+    def boom(parsed, body):
+        raise RuntimeError
+    monkeypatch.setattr(adapters, "archive_policy", boom)
+    _live(e2e, Spec("XA_gold", **FUTURE))
+    with caplog.at_level(logging.WARNING, logger="qianshu.approval.flow"):
+        e2e.run()
+    assert "approval_archive outcome=failed stage_reason=material_columns" in caplog.text
+    assert e2e.publish.calls == [] and e2e.flow.count("create") == 0
+    assert e2e.messages("存档失败，本批不建（material_columns）")
