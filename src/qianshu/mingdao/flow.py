@@ -1072,7 +1072,8 @@ class Lookup:
             entry = None
         if entry is not None and entry[2]:
             _LOG.info("mingdao_cache table=%s result=hit", table)
-            return entry[0], (f"标签按本地缓存（{entry[1]:%Y-%m-%d}）" if table == "tag" else None)
+            # 审核 P0：三张表命中缓存都写进自动调整，便于人工核对（资费、公司中途换行时看得出按缓存判定）。
+            return entry[0], f"{CACHE_TABLE_NAMES[table]}按本地缓存（{entry[1]:%Y-%m-%d} 抓取）"
         try:
             rows = self.web.rows(table, keyword, equals=equals)
         except Exception:

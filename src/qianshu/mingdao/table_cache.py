@@ -9,6 +9,7 @@
 """
 
 import json
+import logging
 import os
 import tempfile
 import time
@@ -19,6 +20,7 @@ TABLES = ("company", "tag", "tariff")
 DEFAULT_DIR = Path(".private/mingdao-cache")
 DEFAULT_TTL_HOURS = {"tariff": 24, "company": 24 * 7, "tag": 24}
 SCHEMA = "qianshu-mingdao-cache/1"
+_LOG = logging.getLogger(__name__)
 
 
 def _key(keyword, equals):
@@ -36,11 +38,23 @@ class TableCache:
         self.clock = clock
 
     @classmethod
-    def from_config(cls, flow_config, *, clock=time.time):
-        """`flow.web.cache_dir`（缺省 .private/mingdao-cache）与 `flow.web.cache_ttl_hours.<table>`。"""
+    def from_config(cls, flow_config, *, clock=time.time, root=None):
+        """`flow.web.cache_dir`（缺省 .private/mingdao-cache）与 `flow.web.cache_ttl_hours.<table>`。
+        目录解析后须在运行目录（`root`，缺省当前目录）的 `.private/` 之内，否则不启用缓存：返回 None 并记
+        `mingdao_cache_disabled reason=path`，之后每次照查网页。"""
         web = flow_config.get("web") if isinstance(flow_config, dict) else None
         web = web if isinstance(web, dict) else {}
-        return cls(web.get("cache_dir") or DEFAULT_DIR, web.get("cache_ttl_hours"), clock=clock)
+        base = Path(root) if root is not None else Path.cwd()
+        try:
+            directory = (base / Path(web.get("cache_dir") or DEFAULT_DIR)).resolve()
+            allowed = (base / ".private").resolve()
+            inside = directory != allowed and directory.is_relative_to(allowed)
+        except (OSError, TypeError, ValueError, RuntimeError):
+            inside = False
+        if not inside:
+            _LOG.warning("mingdao_cache_disabled reason=path")
+            return None
+        return cls(directory, web.get("cache_ttl_hours"), clock=clock)
 
     def _path(self, table):
         if table not in TABLES:

@@ -9,7 +9,7 @@ import pytest
 from qianshu.mingdao import flow as F
 from qianshu.mingdao import table_cache as C
 from qianshu.mingdao import web_read as W
-from test_flow import COMPANY_A, TAG_ID, env, web  # noqa: F401  （夹具复用）
+from test_flow import COMPANY_A, TAG_ID, TARIFF_ID, env, tariff_env, web  # noqa: F401  （夹具复用）
 
 DAY = 86400
 
@@ -58,7 +58,7 @@ def test_miss_writes_back_then_hit_without_web(env, cached):  # noqa: F811
     cells = {c["controlId"]: c["value"] for c in second.item.controls}
     assert json.loads(cells["c_tags"]) == [{"sid": TAG_ID}]
     today = datetime.fromtimestamp(cached[1][0], UTC).date().isoformat()
-    assert f"标签按本地缓存（{today}）" in second.item.adjustments
+    assert {f"标签表按本地缓存（{today} 抓取）", f"公司表按本地缓存（{today} 抓取）"} <= set(second.item.adjustments)
 
 
 def test_expired_requeries_per_table_ttl(env, cached):  # noqa: F811
@@ -73,11 +73,66 @@ def test_expired_requeries_per_table_ttl(env, cached):  # noqa: F811
 
 
 def test_ttl_override_from_private_config(tmp_path):
-    cache = C.TableCache.from_config({"web": {"cache_dir": str(tmp_path), "cache_ttl_hours": {"tag": 0.5}}})
-    assert cache.directory == tmp_path and cache.ttl == {"tag": 1800, "company": 7 * DAY, "tariff": DAY}
-    assert C.TableCache.from_config({"web": {}}).directory == C.DEFAULT_DIR
+    target = tmp_path / ".private" / "cache-x"
+    cache = C.TableCache.from_config({"web": {"cache_dir": str(target), "cache_ttl_hours": {"tag": 0.5}}},
+                                     root=tmp_path)
+    assert cache.directory == target.resolve() and cache.ttl == {"tag": 1800, "company": 7 * DAY, "tariff": DAY}
+    default = C.TableCache.from_config({"web": {}}, root=tmp_path)
+    assert default.directory == (tmp_path / C.DEFAULT_DIR).resolve()
     with pytest.raises(ValueError):
         C.TableCache(tmp_path, {"tag": "1"})
+
+
+@pytest.mark.parametrize("directory", ["cache", "cache/", ".private/../cache", ".private", "/tmp/mingdao-cache"])
+def test_cache_dir_outside_private_disables_cache(tmp_path, caplog, directory):
+    with caplog.at_level(logging.WARNING, logger=C.__name__):
+        assert C.TableCache.from_config({"web": {"cache_dir": directory}}, root=tmp_path) is None
+    assert [r.getMessage() for r in caplog.records] == ["mingdao_cache_disabled reason=path"]
+    assert not (tmp_path / "cache").exists()
+
+
+def test_disabled_cache_falls_back_to_live_web(env, tmp_path):  # noqa: F811
+    cache = C.TableCache.from_config({"web": {"cache_dir": "cache/"}}, root=tmp_path)
+    for _ in range(2):
+        env.web.calls.clear()
+        result = env.make(web=env.web.reader(), cache=cache).plan(env.export(), "正式", COMPANY_A)[0]
+        assert isinstance(result, F.Buildable), result
+        assert table_calls(env.web, "tag") and table_calls(env.web, "company")   # 每次照查网页
+        assert not any("本地缓存" in a for a in result.item.adjustments)
+    assert not (tmp_path / "cache").exists()
+
+
+def test_tariff_hit_writes_adjustment(tariff_env, tmp_path):  # noqa: F811
+    clock = datetime.now(UTC).timestamp()
+    cache = C.TableCache(tmp_path / ".private" / "mingdao-cache", clock=lambda: clock)
+
+    def plan():
+        results = tariff_env.make(web=tariff_env.web.reader(), cache=cache).plan(tariff_env.export(), "正式", COMPANY_A)
+        assert len(results) == 1 and isinstance(results[0], F.Buildable), results
+        return results[0].item
+
+    first = plan()
+    assert not any("资费表按本地缓存" in a for a in first.adjustments)
+    tariff_env.web.calls.clear()
+    second = plan()
+    today = datetime.fromtimestamp(clock, UTC).date().isoformat()
+    assert f"资费表按本地缓存（{today} 抓取）" in second.adjustments
+    assert not table_calls(tariff_env.web, "tariff")
+    cells = {c["controlId"]: c["value"] for c in second.controls}
+    assert json.loads(cells["c_tariff"]) == [{"sid": TARIFF_ID}]
+
+
+def test_company_hit_writes_adjustment(env, cached):  # noqa: F811
+    _, clock, plan, _ = cached
+    fetched = datetime.fromtimestamp(clock[0], UTC).date().isoformat()
+    assert isinstance(plan(), F.Buildable)
+    clock[0] += 2 * DAY   # 标签已过期、照查网页；公司（7 天）仍命中
+    env.web.bodies.clear()
+    result = plan()
+    assert isinstance(result, F.Buildable), result
+    assert f"公司表按本地缓存（{fetched} 抓取）" in result.item.adjustments
+    assert not any(a.startswith("标签表按本地缓存") for a in result.item.adjustments)
+    assert "C1" not in queried(env.web)
 
 
 def test_empty_result_never_a_hit(env, cached):  # noqa: F811
@@ -89,7 +144,7 @@ def test_empty_result_never_a_hit(env, cached):  # noqa: F811
     result = plan()
     assert isinstance(result, F.Buildable), result
     assert table_calls(env.web, "tag")
-    assert not any("本地缓存" in a for a in result.item.adjustments)
+    assert not any(a.startswith("标签表按本地缓存") for a in result.item.adjustments)   # 标签是网页现查所得
 
 
 def test_web_failure_uses_stale_cache_with_adjustment(env, cached):  # noqa: F811
