@@ -104,10 +104,6 @@ class Skip:
     reason: str
     # 同标签查重拦下时带回现有同标签政策：((记录 ID, 开始日期, 结束日期), ...)，日期读不到为 None（G626，供判续期）。
     existing: tuple = ()
-    # 0.6.3 F3：演练档在「组合未验证」之后继续照查其余门禁（Flow.explore_unverified）。test_item 为其余门禁
-    # 全部通过时的拟写入条目（测试档口径可建，仍不建）；test_reason 为其余门禁里第一条不通过的原因。
-    test_item: object = None
-    test_reason: str | None = None
 
 
 class SameTag(O.Stop):
@@ -198,10 +194,6 @@ class Flow:
         # 测试单最终日期（S-1-4 审核 #2）：`shift_dates(index, start, end) -> (start, end)`；在 order_fields 之后、
         # 任何依赖生效日的现查（标签 R8、资费、同标签查重）之前替换起止日期，拟写入值同用新日期。None 表示不平移。
         self.shift_dates = None
-        # 0.6.3 F3：只由演练档临时打开。组合未在已验证清单时不立即停，继续照查其余门禁，结果仍判不建
-        # （原因照旧「该类型尚未经真实回读验证」），另带回「不查组合清单时」的判定供汇总测试档口径可建数。
-        self.explore_unverified = False
-        self._unverified: set = set()
         if web is not None:
             columns = {"company": ("name_cn", "code", "id", "country_id"), "tag": ("name", "end"),
                        "tariff": ("company", "package", "price_plan", "unit", "version", "start", "end")}
@@ -305,7 +297,6 @@ class Flow:
                 if names[index] and names.count(names[index]) > 1:
                     results.append(Skip(index, policy_id, name, "同一申请内有重名条目，这几条都不建"))
                     continue
-                self._unverified.discard(index)
                 try:
                     item = self._plan_one(lookup, drafts, index, policy_id, mode, company)
                 except O.OutletConflict:
@@ -319,13 +310,6 @@ class Flow:
                     results.append(Skip(index, policy_id, name, "判定时读取或解析未确认，未建单"))
                 else:
                     results.append(Buildable(item, item.existing_same_tag))
-                if index in self._unverified:
-                    # 组合未验证照旧不建；其余门禁的结论只作测试档口径（F3）。
-                    self._unverified.discard(index)
-                    explored = results[-1]
-                    results[-1] = Skip(index, policy_id, name, UNVERIFIED_COMBINATION,
-                                       test_item=explored.item if isinstance(explored, Buildable) else None,
-                                       test_reason=None if isinstance(explored, Buildable) else explored.reason)
         if mode == "测试":
             seen = False
             for position, result in enumerate(results):
@@ -335,6 +319,35 @@ class Flow:
                         results[position] = Skip(item.index, item.policy_id, item.name, "测试档每次至多建 1 张")
                     seen = True
         return results
+
+    def history_values(self, export, index, company, fields):
+        """0.6.4 模型补全的输入（只读）：同公司 + 同政策类型 + 同优惠类型 + 「配置完成」最近一条历史政策里，
+        待补字段的显示值；另带 #225 清单本公司本组合的条目。取不到的字段不出现；任何读取问题都返回空。"""
+        if self.web is None or not O.receipt(company):
+            return {}, {}
+        rows = export.get("drafts") if isinstance(export, dict) else None
+        draft = rows[index] if isinstance(rows, list) and 0 <= index < len(rows) else {}
+        values = {name: (draft.get(name) or {}).get("value") for name in ("company", "policy_type", "benefit_type")}
+        if not all(isinstance(v, str) and v for v in values.values()):
+            return {}, {}
+        controls, flow = self.draft_controls, self.flow
+        with self._client() as client:
+            lookup = Lookup(self._api(client), self.config, self.web)
+            context = lookup.company(company, flow.get("company_names", {}).get(company, company), values["company"],
+                                     controls["company"], flow["history"])
+            defaults = checklist_items(self.checklist, context.company_id, values["policy_type"],
+                                       values["benefit_type"])
+            template_id = self.template_rule(lookup, context, values, controls)
+        row = next((r for r in context.rows if r.get("rowId") == template_id), None) if template_id else None
+        found = {}
+        for name in fields:
+            control = controls.get(name)
+            if row is None or control is None or control not in row:
+                continue
+            value = _text(row.get(control))
+            if isinstance(value, str) and value:
+                found[name] = value
+        return found, defaults
 
     def _plan_one(self, lookup, export, index, policy_id, mode, company):
         config, fields, controls, flow = self.config, self.config["fields"], self.draft_controls, self.flow
@@ -350,10 +363,7 @@ class Flow:
             values["start_date"], values["end_date"] = self.shift_dates(index, values["start_date"], values["end_date"])
         if mode == "测试" and not values["policy_name"].startswith(TEST_PREFIX):
             values["policy_name"] = TEST_PREFIX + values["policy_name"]
-        if mode != "测试" and [values["policy_type"], values["benefit_type"]] not in flow.get("verified_combinations", []):
-            if not (mode == "演练" and self.explore_unverified):
-                raise O.Stop(UNVERIFIED_COMBINATION)
-            self._unverified.add(index)
+        # 0.6.4（G673）：已验证组合清单取消，正式档与测试档都不查；私有配置里的 verified_combinations 仍可保留，不再读取。
         O.x5_projection(values, config, inactive)  # 未登记控件的优惠字段在此停下
 
         # 本公司 / 本条前置：公司、标签、资费经网页只读现查（S-0-6）；照抄来源、节目包、同标签查重取政策表同公司历史。

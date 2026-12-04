@@ -42,6 +42,39 @@ class ParserPort(Protocol):
         """today 为本次判定的「今天」（G622）：演练档取同意回复发送时刻的 UTC 日期，测试 / 正式档取真实当天。"""
 
 
+# ---------- 模型补全（0.6.4，G673 / G676） ----------
+
+@dataclass(frozen=True)
+class FillRequest:
+    """一条不可建条目的补全请求。text 为已遮盖地址的申请原文；fields 为本条现有字段值；missing 为待补字段；
+    history 为同公司历史政策的对应字段值（明道云现查）；defaults 为 #225 清单里本公司、本组合的条目。"""
+
+    key: str
+    text: str
+    fields: Mapping[str, Any]
+    missing: tuple[str, ...]
+    history: Mapping[str, Any] = None  # type: ignore[assignment]
+    defaults: Mapping[str, Any] = None  # type: ignore[assignment]
+    candidates: Mapping[str, Any] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        for name in ("history", "defaults", "candidates"):
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, {})
+
+
+@dataclass(frozen=True)
+class Filled:
+    """补全结果：字段名 → (值, 一句依据)。补不出的字段不出现。"""
+
+    values: Mapping[str, tuple[Any, str]]
+
+
+class FillPort(Protocol):
+    def fill(self, request: FillRequest) -> "Filled | Failed | Unknown":
+        """调用模型补全；失败返回 Failed / Unknown（主路按「解析失败、交人工」处理）。"""
+
+
 # ---------- 明道云（S-1-2） ----------
 
 NEEDS_APPLICANT = "needs_applicant"    # 例：「公司不确定：需申请人补充」

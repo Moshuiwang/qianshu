@@ -243,6 +243,12 @@ class Ledger:
         return self.db.execute("SELECT COUNT(*) FROM header_index WHERE folder=? AND message_id=?",
                                (folder, message_id)).fetchone()[0]
 
+    def count_parse(self, now: datetime) -> None:
+        """模型补全调用计入当日解析上限（0.6.4，G673）。"""
+        with self.tx() as db:
+            day = now.date().isoformat()
+            db.execute("INSERT INTO parse_count VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET count=count+1", (day,))
+
     def parses_on(self, day: str) -> int:
         row = self.db.execute("SELECT count FROM parse_count WHERE day=?", (day,)).fetchone()
         return row[0] if row else 0

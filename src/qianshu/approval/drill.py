@@ -179,6 +179,8 @@ def _replay_one(engine: Engine, app_id: str, reply: Mapping[str, Any], text: str
             record.update(status="parse_failed", failure=parsed.failure or "没有解析出政策")
         else:
             plan = engine.plan(parsed, today)
+            # 0.6.4：演练档同样走模型补全，看放宽后的可建数（演练写入仍为 0）。
+            parsed, plan = engine.fill(text, parsed, plan, today)
             if plan is None:
                 record.update(status="plan_failed", failure="建单前置核对异常")
             else:
@@ -244,6 +246,7 @@ def _item(engine: Engine, item: PlanItem, approved_at: datetime | None = None) -
                   "created_at": tag.created_at.isoformat() if tag.created_at else None,
                   "status": _tag_status(tag.created_at, approved_at)} for tag in item.tags],
         "values": dict(item.values),
+        "adjustments": list(item.adjustments),
         "comparison": None,
         "name_check": None,
     }

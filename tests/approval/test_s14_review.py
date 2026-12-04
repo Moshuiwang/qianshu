@@ -173,19 +173,20 @@ def test_degraded_message_rechecked_and_keeps_no_credential():
     assert secret not in message and message.startswith(AT) and R.fingerprint("rid") in message
 
 
-# ---------------------------------------------------------------- 7. 群汇报不带审批原文
+# ---------------------------------------------------------------- 7. 群汇报附新写部分（0.6.4 起改口径）
+# 0.6.4（编排者追加项 2，依据 AGENTS.md「新写部分附在群汇报里由人工在提交前核对」）：原审核 #7「不带审批原文」撤销，
+# 判为同意的汇报在「邮件审批：已判同意」后附新写部分（遮盖邮箱地址，再过出口比对）。
 
 @pytest.mark.parametrize("path", ["built", "unbuilt"])
-def test_group_messages_never_carry_approval_text(e2e, path):
+def test_group_messages_append_authored_after_approved_line(e2e, path):
     if path == "unbuilt":
         e2e.flow.missing.add("甲国")
     _live(e2e, Spec("XA_gold", **FUTURE), reply="张总好，同意，谢谢")
     e2e.run()
-    assert e2e.sent
-    assert not [text for text in e2e.sent if "张总" in text]
     needle = "已建单 1 条" if path == "built" else "本公司缺该类型历史政策"
     [message] = e2e.messages(needle)
-    assert "邮件审批：已判同意" in message
+    assert "邮件审批：已判同意\n回复新写部分：" in message
+    assert "邮件审批：已判同意\n回复新写部分：张总好，同意，谢谢\n" in message + "\n"
 
 
 # ---------------------------------------------------------------- 8. 连续 3 轮非邮件异常

@@ -220,8 +220,9 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     session = MingdaoSession(mingdao_config.parent / "mingdao-state.json", mingdao["create"]["session_cookie"])
     options = (Path(O.__file__).resolve().parents[3] / "rules" / "parse-options.tsv").read_bytes()
     web = W.from_config(mingdao["flow"], session.token, relogin=session.relogin)
+    # 0.6.4：#225 清单（私有，缺失或读不懂时按无清单处理）接入明道云侧，作模型补全的默认值来源。
     flow = F.Flow(mingdao, official_token=token, official_app_id=app, login_token=session.token,
-                  options_data=options, web=web)
+                  options_data=options, web=web, checklist=load_checklist(business))
     secrets = [sensitive_values(business, token, app)]
     model = configured_model(load_model_config(env_file=env_file, config=config))
 
@@ -252,8 +253,41 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     ledger = Ledger(settings.state_path)
     engine = Engine(settings, ledger, open_mail=open_mail, parser=ExportParser(make_pipeline),
                     mingdao=MingdaoAdapter(flow), archive=archive,
-                    reporter=ReportAdapter(reporter, record_url_factory(config), settings.mode))
+                    reporter=ReportAdapter(reporter, record_url_factory(config), settings.mode),
+                    filler=build_filler(config))
     return engine, ledger
+
+
+CHECKLIST_KEY = "QIANSHU_CHECKLIST_PATH"
+DEFAULT_CHECKLIST = Path(".private/country-playbook/checklist.json")
+FILL_PROMPT_KEY = "QIANSHU_FILL_PROMPT_PATH"
+
+
+def load_checklist(business: Mapping[str, str]) -> Any:
+    """#225 清单（schema qianshu-country-checklist/2）；路径取业务私有配置 QIANSHU_CHECKLIST_PATH，缺省为
+    运行目录下 .private/country-playbook/checklist.json。读不到或不是 JSON 时返回 None（按无清单处理）。"""
+    import json
+
+    path = Path(business.get(CHECKLIST_KEY) or DEFAULT_CHECKLIST)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _LOG.warning("approval_checklist_unavailable count=1")
+        return None
+
+
+def build_filler(config: Mapping[str, str]) -> Any:
+    """0.6.4 模型补全：沿用解析的主用模型配置；提示取私有 QIANSHU_FILL_PROMPT_PATH，缺省用 rules/fill-prompt.md。
+    装配失败时不补全（相关条目照旧交人工），只记一条告警。"""
+    from .fill import ModelFiller, anthropic_call, load_prompt
+
+    try:
+        private = config.get(FILL_PROMPT_KEY)
+        system = load_prompt(_ROOT / "rules", Path(private) if private else None)
+        return ModelFiller(anthropic_call(config), system)
+    except Exception as error:
+        _LOG.warning("approval_filler_unavailable error=%s", type(error).__name__)
+        return None
 
 
 def refresh_outlets(holder: list, values: tuple[str, ...], reporter: Any, archive: Any) -> None:

@@ -414,7 +414,6 @@ def test_plan_buildable_values_and_read_only(env):
 
 
 @pytest.mark.parametrize(("change", "reason"), [
-    ("unverified", "该类型尚未经真实回读验证"),
     ("mutex_no", "互斥组须为是"),
     ("public", "政策类型与用户标签不一致"),
     ("trigger_yes", "触发次数、多买多送或生效倍数须人工确认"),
@@ -435,9 +434,7 @@ def test_each_skip_reason(env, change, reason):
     server, cfg = env.server, env.config
     kwargs = {}
     company = COMPANY_A
-    if change == "unverified":
-        cfg["flow"]["verified_combinations"] = []
-    elif change == "mutex_no":
+    if change == "mutex_no":
         kwargs["maintain_mutual_exclusion_group"] = "否"
     elif change == "public":
         kwargs["policy_type"] = "公开政策"
@@ -535,7 +532,8 @@ def test_web_tariff_written_with_amount_mode(tariff_env):
 
 def test_test_mode_skips_combination_list_and_prefixes_name(env):
     env.config["flow"]["verified_combinations"] = []
-    assert isinstance(only(env.make().plan(env.export(), "正式", COMPANY_A)), F.Skip)
+    # 0.6.4（G673）：正式档也不再查已验证组合清单。
+    assert isinstance(only(env.make().plan(env.export(), "正式", COMPANY_A)), F.Buildable)
     item = built(env, mode="测试")
     assert item.name == "【测试】合成政策甲" and item.is_test
     cells = {c["controlId"]: c["value"] for c in item.controls}
@@ -1356,30 +1354,12 @@ def test_s14r_create_reads_session_at_send_time(env):
 
 # ---------------------------------------------------------------- 0.6.3 F1 / F3（Trace #221）
 
-def test_063_unverified_combination_explored_only_in_drill(env):
-    """F3：演练档打开 explore_unverified 时，组合未验证照旧不建（原因不变），另带回其余门禁全部通过的测试档口径条目。"""
+def test_064_no_combination_gate_in_any_mode(env):
+    """0.6.4（G673）：已验证组合清单取消，演练 / 测试 / 正式档都不因组合未登记而拦。"""
     env.config["flow"]["verified_combinations"] = []
-    flow = env.make()
-    flow.explore_unverified = True
-    result = only(flow.plan(env.export(), "演练", COMPANY_A))
-    assert isinstance(result, F.Skip) and result.reason == F.UNVERIFIED_COMBINATION == "该类型尚未经真实回读验证"
-    assert isinstance(result.test_item, F.Item) and result.test_reason is None
-    # 正式档与未打开时不继续查：立即停在组合门，不带测试档口径。
-    for mode, explore in (("正式", True), ("演练", False)):
-        flow = env.make()
-        flow.explore_unverified = explore
-        result = only(flow.plan(env.export(), mode, COMPANY_A))
-        assert result.reason == F.UNVERIFIED_COMBINATION and result.test_item is None and result.test_reason is None
-
-
-def test_063_unverified_combination_explored_other_gate_fails(env):
-    env.config["flow"]["verified_combinations"] = []
-    env.web.tables["tag"][0]["f_tag_name"] = "合成标签 "      # 逐字不同即查不到
-    flow = env.make()
-    flow.explore_unverified = True
-    result = only(flow.plan(env.export(), "演练", COMPANY_A))
-    assert result.reason == F.UNVERIFIED_COMBINATION and result.test_item is None
-    assert result.test_reason == "缺标签：需配置人先建"
+    for mode in ("演练", "测试", "正式"):
+        result = only(env.make().plan(env.export(), mode, COMPANY_A))
+        assert isinstance(result, F.Buildable), (mode, getattr(result, "reason", None))
 
 
 def test_063_web_tag_r8_reasons_carry_r8(env, web):
@@ -1387,3 +1367,48 @@ def test_063_web_tag_r8_reasons_carry_r8(env, web):
     assert web_plan(env, web).reason == F.R8_TAG_END_UNKNOWN == "R8 标签结束日期查不到"
     web.tables["tag"][0]["f_tag_end"] = env.today.isoformat()
     assert web_plan(env, web).reason == F.R8_TAG_END_EARLIER == "R8 标签结束日期早于政策结束"
+
+
+# ---------------------------------------------------------------- 0.6.4 模型补全（Trace #221，G673）
+
+def _model_filled(export, name, value):
+    from qianshu.approval.fill import model_fill_row
+    model_fill_row(export["drafts"][0], name, value, "合成依据")
+    return export
+
+
+def test_064_model_filled_field_passes_order_evidence(env):
+    """模型补全的字段没有原文引文，order_evidence 认「模型补全」来源；其余门禁照查。"""
+    item = built(env, export=_model_filled(env.export(), "gift_days", 7))
+    cells = {c["controlId"]: c["value"] for c in item.controls}
+    assert item.values["gift_days"] == 7 and cells["c_gift"] == "7"
+    # 原文来源但无引文的同一字段仍被拦（不是放宽了证据核对本身）。
+    export = env.export()
+    export["drafts"][0]["field_results"]["gift_days"]["evidence"] = []
+    assert "缺少可核证据" in only(env.make().plan(export, "正式", COMPANY_A)).reason
+
+
+def test_064_model_filled_mutex_no_still_blocked_by_r7(env):
+    result = only(env.make().plan(_model_filled(env.export(), "maintain_mutual_exclusion_group", "否"), "正式",
+                                  COMPANY_A))
+    assert isinstance(result, F.Skip) and "互斥组须为是" in result.reason
+
+
+def test_064_model_filled_name_still_deduped(env):
+    export = _model_filled(env.export(), "gift_days", 7)
+    flow = env.make()
+    hits = flow._api
+    flow._api = lambda client: type("A", (), {"__getattr__": lambda self, n: getattr(hits(client), n),
+                                              "find": lambda self, v, **k: ["dup-row"]})()
+    result = only(flow.plan(export, "正式", COMPANY_A))
+    assert isinstance(result, F.Skip) and "平台已有同名记录" in result.reason
+
+
+def test_064_history_values_from_latest_same_type_done(env):
+    flow = env.make(checklist={"schema": F.CHECKLIST_SCHEMA, "countries": [
+        {"key": "101", "items": {"cancel_on_downgrade": {"default": "否"}}}]})
+    history, defaults = flow.history_values(env.export(), 0, COMPANY_A,
+                                            ("cancel_on_downgrade", "user_scope", "packages"))
+    assert history == {"cancel_on_downgrade": "历史", "user_scope": "历史用户范围"}
+    assert defaults == {"cancel_on_downgrade": {"default": "否"}}
+    assert env.server.counts["write"] == 0

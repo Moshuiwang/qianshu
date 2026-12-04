@@ -92,7 +92,8 @@
 | `parse_reasons` | list | 0.6.3 F2：解析侧原因 `{field, code}`；`code` 为校验规则号（R5、R8……）或解析 issue 码（取不到记 `uncertain`）；整封类问题 `field` 为 `*`。只有字段名与代码，不含原文 |
 | `mingdao` | object | 0.6.3 F2：明道云侧 `{status, reason}`；`status` 为 `buildable` / `blocked` / `not_run`（明道云侧未运行，如解析结果结构异常），`reason` 为明道云侧不建原因 |
 | `reason_side` | str \| null | 0.6.3 F2：最终采用哪一侧的原因：`parse` / `mingdao`；可建时为 null |
-| `buildable_test` | bool | 0.6.3 F3：测试档口径可建（不查已验证组合清单，其余门禁照查）；可建条目必为 true。演练档组合未验证的条目由 Flow 继续照查其余门禁（`Flow.explore_unverified`），仍判不建 |
+| `buildable_test` | bool | 0.6.3 F3 引入；0.6.4 起已验证组合清单取消（G673），与 `buildable` 同值，保留字段不改汇总结构 |
+| `adjustments` | list | 0.6.4：建单侧「自动调整」，含模型补全项「字段名：值（依据：…）」（只有依据，不含申请原文）；补全后的条目已重走解析校验与明道云侧全部门禁 |
 | `category` | str \| null | 不建原因归类：`needs_applicant`（需申请人补充，如「公司不确定：需申请人补充」）/ `needs_configurer`（需配置人先建，如「缺标签：需配置人先建」）/ `other`；可建时为 null |
 | `missing` | list[str] | 缺的前置 |
 | `tags` | list | 每个标签 `{name, created_at, status}`：`created_at` 为标签行创建时间（UTC ISO，查不到为 null）；`status` 为 `available`（早于同意回复时间，同意时刻可查到）/ `missing`（当时缺标签）/ `unknown`（回复时间未知） |

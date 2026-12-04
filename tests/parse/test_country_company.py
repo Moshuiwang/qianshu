@@ -162,3 +162,34 @@ def test_invalid_unwritten_statement_cannot_select_default(name):
     draft, = _parse(body, reply)
     assert draft.field_results["company"].needs_confirmation
     assert draft.company.value is None
+
+
+# ---------------------------------------------------------------- 0.6.4 F7（Trace #221）
+
+F7_TABLE = HEADER + "布隆迪\t自营\t14\t占位自营公司\n布隆迪\t合资\t38\t占位合资公司\n布隆迪\t\t03\t占位默认公司\n"
+
+
+def test_f7_company_name_in_signature_is_not_explicit_subject():
+    """签名档里的公司名（不在对照表）原先当明示主体、交确认；现按原文未写，取该国默认公司。"""
+    body = "布隆迪 合成活动\n充值送天数\n\nBest regards\n张三\n占位外部公司\n"
+    reply = fixed_reply(body, [{"country": _field("布隆迪", "布隆迪"), "company": _field("占位外部公司", "占位外部公司")}])
+    draft, = _parse(body, reply, F7_TABLE)
+    assert draft.company.value == "占位默认公司"
+    assert draft.field_results["company"].rule == "R10.default_company"
+
+
+def test_f7_company_name_in_body_still_not_defaulted():
+    body = "布隆迪 占位外部公司 合成活动\n\nBest regards\n张三\n"
+    reply = fixed_reply(body, [{"country": _field("布隆迪", "布隆迪"), "company": _field("占位外部公司", "占位外部公司")}])
+    draft, = _parse(body, reply, F7_TABLE)
+    # 正文里的明示主体照旧：对照表无命中即交确认（不取默认公司）。
+    assert draft.company.value is None and draft.field_results["company"].needs_confirmation
+
+
+@pytest.mark.parametrize(("subject", "expected"), [("自营公司", "占位自营公司"), ("合资公司", "占位合资公司")])
+def test_f7_g633_alias_subject_resolves(subject, expected):
+    body = f"布隆迪 {subject} 合成活动"
+    reply = fixed_reply(body, [{"country": _field("布隆迪", "布隆迪"), "company": _field(subject, subject)}])
+    draft, = _parse(body, reply, F7_TABLE)
+    assert draft.company.value == expected
+    assert draft.field_results["company"].rule == "R10.alias"
