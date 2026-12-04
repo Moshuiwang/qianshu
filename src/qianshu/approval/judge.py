@@ -5,7 +5,7 @@ import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
-from ..mail.message import authored_reply
+from ..mail.message import _ATTRIBUTION, authored_reply
 
 AGREE = "同意"
 # 附录 A1 的 9 个词，加编排者裁定补充的 3 个（只会让判为同意的变少）。
@@ -105,6 +105,7 @@ class _VisibleText(HTMLParser):
         self.style = 0
         self.quoted = False
         self.suspicious = False
+        self.first_quote: int | None = None  # 第一个顶层 blockquote 开始时 lines 的下标
 
     def _break(self) -> None:
         if self.lines[-1]:
@@ -125,6 +126,8 @@ class _VisibleText(HTMLParser):
         self._attrs(attrs)
         if tag == "blockquote":
             self._break()
+            if not self.quote and self.first_quote is None:
+                self.first_quote = len(self.lines) - 1
             self.quote += 1
             self.quoted = True
         elif tag in _BLOCK_TAGS:
@@ -161,6 +164,24 @@ class _VisibleText(HTMLParser):
             self.lines[-1] += data
 
 
+def _quote_header_index(parser: _VisibleText) -> int | None:
+    """0.6.3：第一个 blockquote 之前紧贴的那行引文头（「某某 <地址> 于 … 写道:」）的下标，没有则 None。
+
+    三条同时成立才算：是 blockquote 之前最后一行非空可见文字；与 blockquote 之间没有其他非空可见文字；
+    整行完全匹配纯文本侧的引文头规则 _ATTRIBUTION。另加一条只收紧的限制：行内含「同意」不算引文头。
+    """
+    if parser.first_quote is None:
+        return None
+    for index in range(parser.first_quote - 1, -1, -1):
+        flat = unicodedata.normalize("NFKC", parser.lines[index]).strip()
+        if not flat:
+            continue
+        if _ATTRIBUTION.fullmatch(flat) and AGREE not in _normalized(flat):
+            return index
+        return None
+    return None
+
+
 def _html_authored(content: str) -> str | None:
     """HTML 段引文以外的可见文字（原邮件分隔行之前）。认不准时返回 None。
 
@@ -175,8 +196,11 @@ def _html_authored(content: str) -> str | None:
         return None
     if parser.suspicious or parser.skip:
         return None  # 隐藏位置有内容，或 script / style 未闭合（可能吞掉正文与标记）
+    header = _quote_header_index(parser)
     kept, marker = [], False
-    for line in parser.lines:
+    for index, line in enumerate(parser.lines):
+        if index == header:
+            continue
         flat = unicodedata.normalize("NFKC", line).strip()
         if _HTML_DIVIDER.fullmatch(flat):
             marker = True
