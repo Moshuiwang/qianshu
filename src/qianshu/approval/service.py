@@ -218,6 +218,7 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     from ..feishu.settings import load_settings
     from ..mingdao import create_order as O
     from ..mingdao import flow as F
+    from ..mingdao import table_cache
     from ..mingdao import web_read as W
     from ..parse.model import configured_model, load_model_config
     from ..pipeline import Pipeline
@@ -237,9 +238,11 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     options = (Path(O.__file__).resolve().parents[3] / "rules" / "parse-options.tsv").read_bytes()
     web = W.from_config(mingdao["flow"], session.token, relogin=session.relogin)
     # 0.6.4：#225 清单（私有，缺失或读不懂时按无清单处理）接入明道云侧，作模型补全的默认值来源。
+    # 0.6.5（G680）：公司、资费、标签表先查本地缓存（flow.web.cache_dir，缺省运行目录下 .private/mingdao-cache）。
+    cache = table_cache.TableCache.from_config(mingdao["flow"])
     flow = F.Flow(mingdao, official_token=token, official_app_id=app, login_token=session.token,
                   options_data=options, web=web, checklist=load_checklist(business),
-                  shadow_tags=load_private_json(business, SHADOW_KEY, DEFAULT_SHADOW))
+                  shadow_tags=load_private_json(business, SHADOW_KEY, DEFAULT_SHADOW), cache=cache)
     secrets = [sensitive_values(business, token, app)]
     model = configured_model(load_model_config(env_file=env_file, config=config))
 

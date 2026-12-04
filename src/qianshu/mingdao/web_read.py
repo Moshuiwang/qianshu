@@ -16,6 +16,7 @@ ALLOWED = frozenset({INFO, ROWS})
 TABLES = ("company", "tag", "tariff")
 PAGE_SIZE = 200
 PAGE_LIMIT = 100
+CACHE_KEYS = frozenset({"cache_dir", "cache_ttl_hours"})
 
 
 class Refused(O.Stop):
@@ -133,7 +134,8 @@ class WebReader:
 def from_config(flow_config, token, *, relogin=None, transport=None):
     """按私有配置 `flow.web` 构造只读客户端：三张表各登记 worksheet_id、app_id、view_id 与列（列只供 flow 使用）。"""
     web = flow_config.get("web") if isinstance(flow_config, dict) else None
-    O.require(isinstance(web, dict) and set(web) == set(TABLES), "网页只读表配置无效")
+    # 0.6.5：`cache_dir`、`cache_ttl_hours` 是本地缓存设置（table_cache），不是表。
+    O.require(isinstance(web, dict) and set(web) - CACHE_KEYS == set(TABLES), "网页只读表配置无效")
     tables = {name: {k: spec[k] for k in ("worksheet_id", "app_id", "view_id") if k in spec}
-              for name, spec in web.items()}
+              for name, spec in web.items() if name in TABLES}
     return WebReader(tables, token, relogin=relogin, transport=transport)
