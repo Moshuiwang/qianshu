@@ -108,13 +108,6 @@ def test_offer_applicability_validation_assembly_and_card(kind, expected, inappl
     )
     draft = parsed(body, reply)
     _, validation = validate_draft(draft, today=TODAY, facts=FACTS)
-    if kind == "升级权益":
-        # 升级权益赠送天数一律人工核对（#221 S-1-6 第七轮，按收敛线关闭），只此一项拦建单。
-        assert {error.field for error in validation.errors} == {"gift_days"}
-        assert draft.field_results["gift_days"].issues[-1] == "upgrade_gift_days_manual"
-        assert "赠送天数 · 待确认" in card_text(body, reply)
-        draft.gift_days = type(draft.gift_days)(value=7, evidence=draft.gift_days.evidence)
-        _, validation = validate_draft(draft, today=TODAY, facts=FACTS)
     assert validation.can_create
     values = assemble_offer_fields(draft, today=TODAY, facts=FACTS, catalog=CATALOG)
     assert {key: values[key] for key in expected} == expected
@@ -124,7 +117,7 @@ def test_offer_applicability_validation_assembly_and_card(kind, expected, inappl
     assert values["penalty_days"] == 30
     assert draft.packages.value[0].gift_package == "占位乙包_copy"
     content = card_text(body, reply)
-    assert ("解析完成，待群卡片同意" in content) is (kind != "升级权益")
+    assert "解析完成，待群卡片同意" in content
     assert "优惠类型\n值　" + kind in content
     assert "自动调整\n优惠后是否升包按默认填恢复原包" in content
     assert "自动调整\n获得优惠后不允许换包按默认填是" in content
@@ -135,7 +128,7 @@ def test_offer_applicability_validation_assembly_and_card(kind, expected, inappl
         assert "充值天数\n值　" not in content
         assert "仅首充日享受" not in content
     else:
-        assert "赠送天数 · 待确认" in content
+        assert "赠送天数\n值　7" in content
         assert "指定金额方式" not in content
 
 
@@ -260,7 +253,7 @@ def test_defaults_require_verified_absence_for_each_field(status):
         if status == "原文未写":
             finding["value"] = "指定节目包" if name == "after_offer" else "否"
     draft = parsed(body, reply)
-    assert set(draft.uncertain_fields()) == {*names, "gift_days"}  # 升级权益赠送天数一律人工核对
+    assert set(draft.uncertain_fields()) == set(names)
     for name in names:
         result = draft.field_results[name]
         assert result.statement.status == status
@@ -409,15 +402,15 @@ def test_optional_offer_field_failure_stays_local(name, shape):
     draft = parsed(body, reply)
     if name == "penalty_days" and shape in ("missing", "null"):
         # G623：罚停天数漏报按原文未写处理，留空、不拦截。
-        assert draft.uncertain_fields() == ["gift_days"] and draft.penalty_days.value is None
+        assert not draft.uncertain_fields() and draft.penalty_days.value is None
         statement = draft.field_results[name].statement
         assert (statement.status, statement.reason_code) == (StatementStatus.UNWRITTEN, "field_not_reported")
         return
     applicable = {"after_offer", "forbid_package_change", "penalty_days"}
     expected = set() if shape == "missing" and name not in applicable else {name}
-    assert set(draft.uncertain_fields()) == expected | {"gift_days"}  # 升级权益赠送天数一律人工核对
+    assert set(draft.uncertain_fields()) == expected
     assert draft.field_results[name].statement.status is StatementStatus.UNSUPPORTED
-    assert draft.gift_days.value is None
+    assert draft.gift_days.value == 7
 
 
 @pytest.mark.parametrize("name", ["tariff_multiplier", "recharge_days"])
@@ -483,7 +476,7 @@ def test_incomplete_absence_declaration_cannot_enable_default(missing):
     body, reply = scenario("升级权益")
     del reply["policies"][0]["fields"]["after_offer"][missing]
     draft = parsed(body, reply)
-    assert set(draft.uncertain_fields()) == {"after_offer", "gift_days"}  # 升级权益赠送天数一律人工核对
+    assert draft.uncertain_fields() == ["after_offer"]
     assert draft.field_results["after_offer"].source is None
     assert draft.after_offer.value is None
 
@@ -539,13 +532,12 @@ def test_omission_uses_offer_matrix_for_validation_and_card(kind, inactive, acti
     body, reply = scenario(kind, cancel_on_downgrade=field("是", "降包取消"))
     fields = reply["policies"][0]["fields"]
     del fields[inactive]
-    manual = {"gift_days"} if kind == "升级权益" else set()  # 升级权益赠送天数一律人工核对（第七轮）
     draft = parsed(body, reply)
-    assert {error.field for error in validate_draft(draft, today=TODAY, facts=FACTS)[1].errors} == manual
+    assert validate_draft(draft, today=TODAY, facts=FACTS)[1].can_create
     assert OFFER_FIELD_LABELS[inactive] not in card_text(body, reply)
     del fields[active]
     draft = parsed(body, reply)
-    assert {error.field for error in validate_draft(draft, today=TODAY, facts=FACTS)[1].errors} == {active} | manual
+    assert {error.field for error in validate_draft(draft, today=TODAY, facts=FACTS)[1].errors} == {active}
     assert OFFER_FIELD_LABELS[active] + " · 待确认" in card_text(body, reply)
 
 

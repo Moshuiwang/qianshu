@@ -1,5 +1,6 @@
 """优惠类型、时长格式与业务默认值。"""
 
+import re
 from dataclasses import dataclass, replace
 from datetime import date
 from fractions import Fraction
@@ -49,6 +50,7 @@ DEFAULT_HINTS = {
 }
 NAME_FROM_TAG_HINT = "政策名取自标签"
 UPGRADE_COVERS_RECHARGE = "upgrade_covers_recharge"
+_WRITTEN_DURATION = re.compile(r"[0-9０-９一二两三四五六七八九十百半]+\s*个?\s*(?:天|日|周|星期|月|年|小时)")
 PENALTY_OMITTED_HINT = "罚停天数原文未写，按留空处理"
 ADJUSTMENT_HINTS = {
     _MONTH_HINT, _DOWNGRADE_HINT, *DEFAULT_HINTS.values(),
@@ -61,7 +63,7 @@ CONFIRMATION_REASONS = {
     "tariff_amount_pending": "须核对关联资费及资费倍数后才能确认充值金额。",
     "tariff_amount_mismatch": "正文金额与资费乘倍数向下取整的结果不一致。",
     "after_offer_package_lookup_unresolved": "到期目标包无法在受信表中唯一确认。",
-    "upgrade_gift_days_manual": "升级权益的赠送天数一律人工核对（按收敛线关闭）。",
+    "upgrade_gift_not_separate": "升级权益的赠送时长须有独立于充值时长的原文明示，请人工核对。",
     "upgrade_gift_unconfirmed": "升级权益的赠送天数原文没有明示，不按「升级覆盖整个充值期」取充值天数，请人工核对。",
 }
 
@@ -276,12 +278,19 @@ def apply_benefit_rules(
         hints.append(PENALTY_OMITTED_HINT)
 
     gift = results["gift_days"]
-    if kind == "升级权益":
-        # Q3 按收敛线关闭（第二次，#221 S-1-6 第七轮）：升级权益的赠送天数一律人工核对，
-        # 不论模型报的原因码与引文。其他优惠类型不受影响。
-        results["gift_days"] = issue(replace(gift, value=None, has_value=False, source=None), "upgrade_gift_days_manual")
-    elif verified_value(gift) and gift.statement.reason_code == UPGRADE_COVERS_RECHARGE:
+    if verified_value(gift) and gift.statement.reason_code == UPGRADE_COVERS_RECHARGE:
+        # Q3 按收敛线关闭（#221 S-1-6 第四轮）：「升级覆盖整个充值期」不再取充值天数，
+        # 升级权益赠送天数没有明示时一律待核。
         results["gift_days"] = issue(gift, "upgrade_gift_unconfirmed")
+    elif kind == "升级权益" and verified_value(gift):
+        # 第五轮：赠送时长引文不得与充值时长引文同一处或重叠；与充值时长相等时，
+        # 赠送时长引文须另写明时长。否则待核。
+        recharge = results["recharge_days"]
+        shared = any(g.span.source_id == r.span.source_id and g.span.start < r.span.end and r.span.start < g.span.end
+                     for g in gift.evidence for r in recharge.evidence)
+        equal = verified_value(recharge) and recharge.value == gift.value
+        if shared or (equal and not any(_WRITTEN_DURATION.search(quote.text) for quote in gift.evidence)):
+            results["gift_days"] = issue(gift, "upgrade_gift_not_separate")
 
     amount_mode = _checked_value(results, "amount_mode")
     after_offer = _checked_value(results, "after_offer")

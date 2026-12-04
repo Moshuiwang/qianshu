@@ -160,7 +160,7 @@ def test_alias_v3_resolves_unmatched_short_name(tmp_path):
     # 别名只用于归一与剥一段前缀都无命中的简称；当前已有多个候选时不用别名解歧义（见 test_buildable_fixes）。
     aliases = write_aliases(tmp_path, alias_document([alias_entry("G1", "XB_Gold")]))
     body, reply = package_case("赠送时长", [("g1", None)], ["g1 包用户"])
-    draft = run(body, reply, offers=levels("XB_Gold", "XB_Silver"), aliases=aliases)  # 单一平台公司（第七轮）
+    draft = run(body, reply, offers=levels("XA_Gold", "XB_Gold"), aliases=aliases)
     assert draft.packages.value[0].current_package == "XB_Gold"
     assert "简称 g1 按别名表取 XB_Gold" in draft.hints and ROWS_HINT.format(1) in draft.hints
 
@@ -221,7 +221,7 @@ def test_alias_only_applies_to_current_package_position(tmp_path):
     aliases = write_aliases(tmp_path, alias_document([alias_entry("g1", "XB_Gold")]))
     # 当前包位置：按别名取包。
     body, reply = package_case("升级权益", [("g1", "XB_Silver")], ["g1 包用户升 XB_Silver"])
-    draft = run(body, reply, offers=levels("XB_Gold", "XB_Silver"), aliases=aliases)  # 单一平台公司（第七轮）
+    draft = run(body, reply, offers=levels("XA_Gold", "XB_Gold", "XB_Silver"), aliases=aliases)
     assert [(r.current_package, r.gift_package) for r in draft.packages.value] == [("XB_Gold", "XB_Silver_copy")]
     # 升级目标位置：别名不适用，待核。
     body, reply = package_case("升级权益", [("XB_Silver", "g1")], ["XB_Silver 包用户升 g1"])

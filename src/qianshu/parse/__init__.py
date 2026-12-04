@@ -46,7 +46,6 @@ _CONFIRM = {
     "gift_package_conflict": "赠送时长的受赠目标与当前包冲突。",
     "gift_platform_mismatch": "受赠包与当前包不在同一平台，请核对节目包行。",
     "package_tiers_unresolved": "节目包含档位写法，整项待核；已查实的行仅供查阅。",
-    "package_company_multi_platform": "该公司在售基本包不止一个平台或平台未标，节目包须人工逐行核对（按收敛线关闭）。",
     "package_multi_platform": "本条原文出现两个及以上平台，节目包须人工逐行核对（并列平台展开已按收敛线关闭）。",
     "gift_package_required": "请补充活动期间的受赠基本包。",
     "policy_name_conflict": "原文政策名称与唯一的用户标签冲突。",
