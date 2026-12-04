@@ -3,6 +3,8 @@
 import sqlite3
 from datetime import timedelta
 
+import re
+
 import pytest
 from email import message_from_string, policy
 from approval_fakes import T0, World, item
@@ -135,14 +137,8 @@ def test_bad_header_is_skipped_and_watermark_advances(world):
 # ---------- #6 HTML 表格头：单元格换行出现的空行 ----------
 
 def test_redact_table_cells_split_by_blank_lines():
-    text = ("请审批\n\n发件人：\n\n合成甲\n\n收件人：\n\n合成乙\n\n合成丙\n\n抄送：\n\n合成丁\n\n"
-            "主题：\n\n合成申请\n\n正文第一段")
-    from qianshu.approval.redact import redact
-    result = redact(text)
-    out = result.text
-    assert "正文第一段" in out
-    # 第三轮 C 项：不确定的正文整封交人工、不出站（不解析、不存档、不汇报），遮盖结果仅供核对
-    assert result.uncertain  # 第三轮 C 项：字段值为空且下一行是空行，判不确定（整封交人工）
+    _intact("请审批\n\n发件人：\n\n合成甲\n\n收件人：\n\n合成乙\n\n合成丙\n\n抄送：\n\n合成丁\n\n"
+            "主题：\n\n合成申请\n\n正文第一段")  # G635：正文完整，无地址可遮
 
 
 # ---------- #7 没有分隔就判切不准 ----------
@@ -195,26 +191,19 @@ def test_mode_constant():
     assert Mode.TEST.value == "test" and Built
 
 
-# ---------- #11 遮盖边界不确定：整封交人工 ----------
+# ---------- #11 → G635：头块边界不再判定，正文完整进入解析 ----------
 
 @pytest.mark.parametrize("body", [
     "请审批\n---- 转发邮件 ----\n发件人：合成甲\n收件人：合成乙\n主题：合成申请\n政策正文紧接在头部后面",
     "请审批\nFrom: 2026-01-01 起执行的合成政策\n充值三十天送三天",
+    "请审批\n---- 转发邮件 ----\n发件人：合成甲 <a@example.org>\n收件人：合成乙；\n    合成丙\n主题：合成\n\n正文",
 ])
-def test_uncertain_redaction_goes_manual(world, body):
+def test_body_reaches_parser_intact(world, body):
     world.mail.application("<app1@example.org>", text=body)
     world.mail.reply("<rep1@example.com>", "<app1@example.org>")
     world.run()
-    assert world.parser.calls == [] and world.mingdao.count("create") == 0
-    assert world.reporter.of(NotBuilt)[0].reasons[0][1] == "遮盖边界不确定，交人工"
-
-
-def test_certain_redaction_still_parses(world):
-    body = "请审批\n---- 转发邮件 ----\n发件人：合成甲 <a@example.org>\n收件人：合成乙；\n    合成丙\n主题：合成\n\n正文"
-    world.mail.application("<app1@example.org>", text=body)
-    world.mail.reply("<rep1@example.com>", "<app1@example.org>")
-    world.run()
-    assert len(world.parser.calls) == 1 and "合成丙" not in world.parser.calls[0]
+    [parsed] = world.parser.calls
+    assert parsed == _intact(body)
 
 
 # ---------- #12 带文件名的文本段按附件处理 ----------
@@ -255,3 +244,12 @@ def test_recovery_does_not_report_partial_when_batch_complete(world):
 def _plain_mime(section):
     """合成段头：普通正文段（无文件名）。"""
     return message_from_string("Content-Type: text/plain; charset=utf-8\n\n", policy=policy.default)
+
+
+def _intact(body):
+    """G635 回归：只遮邮箱地址，其余正文（含显示名、短句、名单续行）一字不改。"""
+    from qianshu.approval.redact import EMAIL_MASK, redact
+    out = redact(body)
+    assert "@" not in out
+    assert out.split(EMAIL_MASK) == re.split(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", body)
+    return out

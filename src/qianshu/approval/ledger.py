@@ -335,7 +335,7 @@ class Ledger:
         """计入回放上限的申请数：读不出、带附件、切不准等未调用解析的不计。"""
         return self.db.execute(
             "SELECT COUNT(*) FROM replay_app WHERE status NOT IN "
-            "('unreadable', 'attachments', 'no_separation', 'redact_uncertain', 'no_body', 'no_reply_time')").fetchone()[0]
+            "('unreadable', 'attachments', 'no_separation', 'no_body', 'no_reply_time')").fetchone()[0]
 
     def finish_replay(self, application_id: str, status: str, country: str | None, failure: str | None,
                       items: list[tuple]) -> None:

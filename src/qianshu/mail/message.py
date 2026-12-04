@@ -242,16 +242,17 @@ def _plain_text(kind: str, content: str) -> str:
     return parser.get_text()
 
 
-def is_body_text(mime: EmailMessage) -> bool:
-    """正文用的文本段：text/plain 或 text/html、非附件、无文件名（get_filename 能还原 RFC 2231 分段编码）。
+def is_attachment(mime: EmailMessage) -> bool:
+    """该段（含 multipart 容器）标了 attachment 或带文件名（get_filename 能还原 RFC 2231 分段编码）。"""
+    return mime.get_content_disposition() not in {None, "inline"} or mime.get_filename() is not None
 
-    正文读取与 060 附件判定共用这一个判定（#221 第三轮 D 项）。
+
+def is_body_text(mime: EmailMessage) -> bool:
+    """正文用的文本段：text/plain 或 text/html，且不是附件。
+
+    正文读取与 060 附件判定共用这一个判定（#221 第三轮 D 项；第四轮起容器节点用 is_attachment）。
     """
-    return (
-        mime.get_content_type() in {"text/plain", "text/html"}
-        and mime.get_content_disposition() in {None, "inline"}
-        and mime.get_filename() is None
-    )
+    return mime.get_content_type() in {"text/plain", "text/html"} and not is_attachment(mime)
 
 
 def body_parts(mailbox: ReadOnlyMailbox, uid: int, raw_headers: bytes) -> tuple[tuple[str, str], ...]:

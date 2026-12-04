@@ -2,12 +2,13 @@
 
 from email import message_from_string, policy
 
+import re
+
 import pytest
 from approval_fakes import World, item
 
 from qianshu.approval.judge import judge_reply
 from qianshu.approval.ports import Built, Mismatch, NotBuilt
-from qianshu.approval.redact import redact
 
 D = "---- 回复的原邮件 ----"
 PLAIN = f"同意\n{D}\n合成原文"
@@ -44,7 +45,7 @@ def test_html_whitelist_rejects(html):
 
 
 @pytest.mark.parametrize("html", [
-    f"<html><head><title>合成主题</title><style>p{{}}</style></head><body><div class='x' data-a='1' style='c'>同意"
+    f"<html><head><title></title><style>p{{}}</style></head><body><div class='x' data-a='1' style='c'>同意"
     f"</div>{QUOTE}</body></html>",
     "<div>同意</div><blockquote>合成原文 是否同意</blockquote>",
     f"<div>同意<!--不同意--></div><script>不同意</script>{QUOTE}",                # 注释、script 剔除
@@ -55,31 +56,24 @@ def test_html_whitelist_accepts(html):
     assert verdict.approved, verdict.reason
 
 
-# ---------- C：遮盖白名单 ----------
+# ---------- C → G635：原遮盖白名单用例改为回归（正文完整，地址已遮） ----------
 
 NAMES = ", ".join(f"Example Team {i}" for i in range(8))
 
 
 @pytest.mark.parametrize("body", [
-    "请审批\n收件人：合成配置组\n仅限新用户\n\n政策名称：十二月优惠",                      # astra
-    f"请审批\n抄送：\n\n{NAMES}\n\n主题：续期\n\n政策正文",                              # astra：值空 + 空行
-    "发件人：合成甲\n主题：申请\n收件人：合成乙\n甲国充值30元送3天\n\n其他内容：x",      # Fable
-    "发件人：合成甲\n收件人：合成乙\n主题：申请\n各位好，申请如下\n政策一：充值送3天",    # Fable：头后无空行
+    "请审批\n收件人：合成配置组\n仅限新用户\n\n政策名称：十二月优惠",
+    f"请审批\n抄送：\n\n{NAMES}\n\n主题：续期\n\n政策正文",
+    "发件人：合成甲\n主题：申请\n收件人：合成乙\n甲国充值30元送3天\n\n其他内容：x",
+    "发件人：合成甲\n收件人：合成乙\n主题：申请\n各位好，申请如下\n政策一：充值送3天",
     "---- 转发的原邮件 ----\n| 发件人 | 合成甲 |\n| 收件人 | 合成乙 |\n合成丙\n\n| 主题 | 申请 |\n\n正文",
     "| 收件人 | 合成乙 |\n\n合成丙\n\n| 主题 | 申请 |\n\n正文",
     "请审批\n收件人：合成乙\n各位好，申请…\n\n正文",
+    "请审批\n发件人：合成甲 <a@example.org>\n发送时间：2026-01-01\n收件人：合成乙；\n 合成丙\n"
+    "抄送：合成丁\n主题：申请\n\n各位好，政策一：充值送3天",
 ])
-def test_redaction_whitelist_marks_uncertain(body):
-    assert redact(body).uncertain
-
-
-def test_redaction_standard_block_is_certain():
-    body = ("请审批\n发件人：合成甲 <a@example.org>\n发送时间：2026-01-01\n收件人：合成乙；\n 合成丙\n"
-            "抄送：合成丁\n主题：申请\n\n各位好，政策一：充值送3天")
-    result = redact(body)
-    assert not result.uncertain
-    assert not any(n in result.text for n in ("合成甲", "合成乙", "合成丙", "合成丁"))
-    assert "各位好，政策一：充值送3天" in result.text and "主题：申请" in result.text
+def test_redaction_regression_body_intact(body):
+    _intact(body)
 
 
 # ---------- D：附件文件名用标准库解析 ----------
@@ -162,7 +156,7 @@ def test_whitelist_uncertain(text):
     assert judge_text(text)[0] is False
 
 
-@pytest.mark.parametrize("text", ["同意", "同意。", "同意，谢谢", "合成总，您好！同意，辛苦了", "Hi, 同意 谢谢"])
+@pytest.mark.parametrize("text", ["同意", "同意。", "同意，谢谢", "甲总，您好，同意，辛苦了", "Hi, 同意 谢谢"])
 def test_whitelist_agree(text):
     assert judge_text(text)[0] is True
 
@@ -172,37 +166,27 @@ def test_whitelist_applies_to_reply():
     assert judge_reply((("text/plain", f"同意，谢谢\n{D}\n合成原文"),)).approved
 
 
-# ---------- C：标准顺序头块以主题行收尾（编排者裁定、G632） ----------
+# ---------- C 主题收尾 → G635：逻辑已删，原正反例改为回归 ----------
 
 STD = "请审批\n---- 转发的原邮件 ----\n发件人：合成甲 <a@example.org>\n发送时间：2026-01-01\n收件人：合成乙；合成丙\n"
 
 
-def test_standard_block_subject_ends_header():
-    result = redact(STD + "抄送：合成丁\n主题：合成申请\n各位好：\n政策一：充值送3天")
-    assert not result.uncertain, result.reason
-    assert "各位好：\n政策一：充值送3天" in result.text
-    assert not any(n in result.text for n in ("合成甲", "合成乙", "合成丙", "合成丁"))
-
-
-@pytest.mark.parametrize("tail, reason", [
-    ("主题：合成申请\n合成戊；合成己\n正文", "after_subject"),          # 主题后紧接人名串
-    ("主题：合成申请\n合成戊 <e@example.org>\n正文", "after_subject"),  # 主题后紧接地址
-    ("主题：合成申请\n抄送：\n正文", "after_subject"),                  # 主题后紧接空值字段
-    ("主题：合成申请\n\n正文一段\n发件人：合成庚\n正文", "header_in_body"),  # 正文里又出现邮件头
-    ("主题：合成申请\n\n正文一段\nSent: 2026-01-02\n正文", "header_in_body"),
+@pytest.mark.parametrize("tail", [
+    "抄送：合成丁\n主题：合成申请\n各位好：\n政策一：充值送3天",
+    "主题：合成申请\n合成戊；合成己\n正文",
+    "主题：合成申请\n合成戊 <e@example.org>\n正文",
+    "主题：合成申请\n抄送：\n正文",
+    "主题：合成申请\n\n正文一段\n发件人：合成庚\n正文",
+    "主题：合成申请\n\n正文一段\nSent: 2026-01-02\n正文",
 ])
-def test_standard_block_negative(tail, reason):
-    result = redact(STD + tail)
-    assert result.uncertain and result.reason == reason
+def test_subject_cases_regression(tail):
+    _intact(STD + tail)
 
 
-def test_shuffled_order_still_uncertain():
-    body = "发件人：合成甲\n收件人：合成乙\n发送时间：2026-01-01\n主题：合成申请\n各位好：\n正文"
-    assert redact(body).uncertain
-
-
-def test_header_after_divider_in_body_is_allowed():
-    body = (STD + "主题：合成申请\n\n正文一段\n\n---- 转发的原邮件 ----\n发件人：合成庚\n发送时间：2026-01-01\n"
-            "收件人：合成辛\n主题：更早\n更早的正文")
-    assert not redact(body).uncertain
-
+def _intact(body):
+    """G635 回归：只遮邮箱地址，其余正文（含显示名、短句、名单续行）一字不改。"""
+    from qianshu.approval.redact import EMAIL_MASK, redact
+    out = redact(body)
+    assert "@" not in out
+    assert out.split(EMAIL_MASK) == re.split(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", body)
+    return out

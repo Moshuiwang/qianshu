@@ -39,7 +39,6 @@ NOT_UNIQUE = "申请邮件不唯一，交人工"
 ORPHAN = "申请已占用但未完成：需人工核对"
 PARTIAL = "重启前本批未处理完，未发出的条目需人工核对"
 NO_SEPARATION = "新写部分与原文之间没有分隔，切不准，交人工"
-REDACT_UNCERTAIN = "遮盖边界不确定，交人工"
 PENDING_GUARDIAN = "pending_guardian"  # 测试单回读不一致：保留不删，待守望者核对
 
 
@@ -242,10 +241,7 @@ class Engine:
             self.report(NotApproved(reply, NO_SEPARATION))
             self.ledger.mark_reply(scope, reply, "no_separation", self.now())
             return
-        redacted = redact(raw)
-        if redacted.uncertain:
-            return stop(REDACT_UNCERTAIN, "redact_uncertain", app_id)
-        text = redacted.text
+        text = redact(raw)
         # 之后不再读邮箱：占用申请、计数解析在同一事务里先落盘。
         self.ledger.claim_application(scope, app_id, reply, self.now(), authored)
         today = self.now().date()  # 测试 / 正式档以真实当天为基准（G622）

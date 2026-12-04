@@ -4,6 +4,8 @@ import json
 from datetime import date, timedelta
 from pathlib import Path
 
+import re
+
 import pytest
 from email import message_from_string, policy
 from approval_fakes import OWNER, T0, World, item
@@ -277,30 +279,15 @@ def test_connection_failure_still_retries_whole_round(world):
 
 # ---------- 8. 遮盖：表格头、无发件人起头、只剩显示名的续行 ----------
 
-def test_redact_table_style_headers():
-    from qianshu.approval.redact import redact_quoted_headers
-    text = ("---- 回复的原邮件 ----\n| 发件人 | 合成甲 <a@example.org> |\n| 发送时间 | 2026-12-01 |\n"
-            "| 收件人 | 合成乙 <b@example.org> |\n| 抄送 | 合成丙; 合成丁 |\n| 主题 | 合成申请 |\n\n正文保留")
-    out = redact_quoted_headers(text)
-    assert not any(name in out for name in ("合成甲", "合成乙", "合成丙", "合成丁", "@"))
-    assert "| 主题 | 合成申请 |" in out and "正文保留" in out
-
-
-def test_redact_recipient_lines_and_name_only_continuations():
-    from qianshu.approval.redact import redact_quoted_headers
-    text = ("请审批\n收件人：合成乙\n抄送：合成丙\n    合成丁\n    合成戊\n主题：合成\n\n正文保留")
-    out = redact_quoted_headers(text)
-    assert not any(name in out for name in ("合成乙", "合成丙", "合成丁", "合成戊"))
-    assert "正文保留" in out and "主题：合成" in out
-
-
-def test_redact_uncertain_block_masks_whole_block():
-    from qianshu.approval.redact import redact_quoted_headers
-    from qianshu.approval.redact import redact
-    result = redact("From: 合成甲\n合成乙 合成丙\n奇怪的一行\n\n正文保留")
-    out = result.text
-    assert "合成乙" not in out and "奇怪的一行" not in out and "正文保留" in out
-    assert result.uncertain  # 空行后像显示名又回不到字段：边界不确定，整封交人工
+@pytest.mark.parametrize("text", [
+    "---- 回复的原邮件 ----\n| 发件人 | 合成甲 <a@example.org> |\n| 发送时间 | 2026-12-01 |\n"
+    "| 收件人 | 合成乙 <b@example.org> |\n| 抄送 | 合成丙; 合成丁 |\n| 主题 | 合成申请 |\n\n正文保留",
+    "请审批\n收件人：合成乙\n抄送：合成丙\n    合成丁\n    合成戊\n主题：合成\n\n正文保留",
+    "From: 合成甲\n合成乙 合成丙\n奇怪的一行\n\n正文保留",
+])
+def test_redact_only_addresses_regression(text):
+    """G635：原「遮显示名 / 判不确定」用例改为回归：正文完整，地址已遮。"""
+    _intact(text)
 
 
 # ---------- 9. 收件箱同一 Message-ID 多份不建 ----------
@@ -390,3 +377,12 @@ def test_drill_same_tag_block_and_renewal(tmp_path):
 def _plain_mime(section):
     """合成段头：普通正文段（无文件名）。"""
     return message_from_string("Content-Type: text/plain; charset=utf-8\n\n", policy=policy.default)
+
+
+def _intact(body):
+    """G635 回归：只遮邮箱地址，其余正文（含显示名、短句、名单续行）一字不改。"""
+    from qianshu.approval.redact import EMAIL_MASK, redact
+    out = redact(body)
+    assert "@" not in out
+    assert out.split(EMAIL_MASK) == re.split(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", body)
+    return out

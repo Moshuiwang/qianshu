@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from ..mail.imap import INDEX_BATCH, MailError, MailUnavailable, ReadOnlyMailbox, _encoded_mailbox_name, connect
-from ..mail.message import body_parts, headers, in_reply_to, is_body_text, message_id, sender, sent_at
+from ..mail.message import body_parts, headers, in_reply_to, is_attachment, is_body_text, message_id, sender, sent_at
 from .ledger import HeaderRow, Ledger
 from .ports import MailboxRebuilt, MailReader, NotBuilt
 
@@ -103,11 +103,25 @@ def unparsed_parts(node: list, read_mime: Callable[[str], object]) -> tuple[tupl
             found.append(("unknown", 0))
             return
         if isinstance(part[0], list):
-            for index, child in enumerate(part, 1):
-                if isinstance(child, list):
-                    walk(child, f"{section}.{index}" if section else str(index))
-                else:
+            children = []
+            for child in part:
+                if not isinstance(child, list):
                     break
+                children.append(child)
+            subtype = _text(part[len(children)]) if len(part) > len(children) else ""
+            # multipart 扩展字段：参数、Content-Disposition、语言、位置（第四轮：容器节点也查）。
+            disposition = part[len(children) + 2] if len(part) > len(children) + 2 else None
+            marked = isinstance(disposition, list) and disposition and isinstance(disposition[0], bytes) and (
+                disposition[0].upper() == b"ATTACHMENT"
+                or (len(disposition) > 1 and isinstance(disposition[1], list)
+                    and any(isinstance(key, bytes) and key.upper().startswith(b"FILENAME")
+                            for key in disposition[1][::2])))
+            if marked or (section and is_attachment(read_mime(section))):
+                # 容器标了附件或带文件名：整棵子树按附件。
+                found.append((f"multipart/{subtype}", 0))
+                return
+            for index, child in enumerate(children, 1):
+                walk(child, f"{section}.{index}" if section else str(index))
             return
         kind = f"{_text(part[0])}/{_text(part[1]) if len(part) > 1 else ''}"
         try:

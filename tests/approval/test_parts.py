@@ -2,6 +2,8 @@
 
 from datetime import datetime, timezone
 
+import re
+
 import pytest
 
 from qianshu.approval.judge import judge_reply, judge_text
@@ -219,20 +221,26 @@ def test_pipeline_parser_failures():
 
 # ---------- 遮盖 ----------
 
-def test_forwarded_header_block_is_masked():
-    from qianshu.approval.redact import redact_quoted_headers
+def test_forwarded_header_block_keeps_text_masks_addresses():
     text = ("请领导审批\n---- 转发邮件 ----\n发件人：合成申请人 <a.person@example.org>\n"
             "发送时间：2026-12-01 10:00\n收件人：甲 <x@example.org>; 乙 <y@example.org>;\n"
             "    丙 <z@example.org>; 丁 <w@example.org>\n抄送：合成名单一, 合成名单二\n主题：合成政策申请\n\n"
             "政策正文：充值 30 天送 3 天，联系 info@example.org")
-    out = redact_quoted_headers(text)
-    assert "@" not in out and "合成申请人" not in out and "合成名单一" not in out and "丙" not in out
-    assert "主题：合成政策申请" in out and "发送时间：2026-12-01 10:00" in out
-    assert "政策正文：充值 30 天送 3 天" in out
-    assert redact_quoted_headers("To all users: 充值送天数") == "To all users: 充值送天数"
+    out = _intact(text)
+    assert "合成申请人 <[邮箱已遮盖]>" in out and "政策正文：充值 30 天送 3 天" in out
+    assert _intact("To all users: 充值送天数") == "To all users: 充值送天数"
 
 
 def test_shift_to_today_keeps_duration():
     from qianshu.approval.ports import shift_to_today
     start, end, days = shift_to_today("2026-06-01", "2026-06-30", datetime(2026, 12, 10).date())
     assert (start, end, days) == ("2026-12-10", "2027-01-08", 192)
+
+
+def _intact(body):
+    """G635 回归：只遮邮箱地址，其余正文（含显示名、短句、名单续行）一字不改。"""
+    from qianshu.approval.redact import EMAIL_MASK, redact
+    out = redact(body)
+    assert "@" not in out
+    assert out.split(EMAIL_MASK) == re.split(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", body)
+    return out

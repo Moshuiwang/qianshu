@@ -122,11 +122,7 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
         if contains_original(tuple(json.loads(reply["authored_json"] or "[]")), raw):
             ledger.finish_replay(app_id, "no_separation", None, "新写部分与原文之间没有分隔", [])
             continue
-        redacted = redact(raw)
-        if redacted.uncertain:
-            ledger.finish_replay(app_id, "redact_uncertain", None, "遮盖边界不确定，交人工", [])
-            continue
-        _replay_one(engine, app_id, reply, redacted.text)
+        _replay_one(engine, app_id, reply, redact(raw))
     remaining = sum(1 for app_id in pending if ledger.replay_app(app_id) is None)
     if remaining and ledger.replay_parsed() >= settings.replay_limit:
         limit_reached = True

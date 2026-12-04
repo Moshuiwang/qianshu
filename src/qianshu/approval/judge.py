@@ -34,22 +34,31 @@ def _normalized(text: str) -> str:
     return "".join(unicodedata.normalize("NFKC", text).split())
 
 
-# G628 同意白名单：只认「同意」这一种表达（产品文档 6.1「明确有同意字样」）。
-# 去掉标点 / 空白、开头的称呼与问候、礼貌尾巴「谢谢」「辛苦」后，须严格等于「同意」。
-_SALUTATION = re.compile(r"^(?:[\u4e00-\u9fff]{1,3}(?:总|老师|经理)|您好|你好|大家好|各位好|各位|hi|hello|dear)")
-_POLITE = re.compile(r"谢谢|辛苦了|辛苦")
+# G628 同意白名单：只认「同意」这一种表达（产品文档 6.1「明确有同意字样」）。第四轮收紧：
+# - 称呼只认开头，且其后紧跟分隔符（，,：: 或换行），或先接「好」再接分隔符；称呼形态：单字姓 + 总 / 老师 / 经理、
+#   您 / 你 / 大家 / 各位、hi / hello / dear。「请王总同意」不算称呼。
+# - 只删白名单标点（，。,.!！~～、）与空白换行；其他任何符号（❌、×、emoji 等）都保留，结果即判不确定。
+# - 礼貌尾巴「谢谢」「辛苦（了）」只认在「同意」之后的结尾。
+_SALUTATION = re.compile(r"^\s*(?:[\u4e00-\u9fff](?:总|老师|经理)|您|你|大家|各位|hi|hello|dear)好?\s*[,:\n]")
+_ALLOWED_MARKS = re.compile(r"[,。.!~、\s]+")
+_POLITE_TAIL = re.compile(r"(?:谢谢|辛苦了|辛苦)$")
 NOT_ONLY_AGREE = "新写部分除「同意」外还有其他内容，判为不确定"
 
 
 def _whitelist_core(text: str) -> str:
-    flat = "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold()
-                   if not ch.isspace() and unicodedata.category(ch)[0] not in "PSZ")
+    flat = unicodedata.normalize("NFKC", text).casefold().strip()  # NFKC：全角，：！～ 转为 ,:!~
     while True:
         stripped = _SALUTATION.sub("", flat, count=1)
         if stripped == flat:
             break
         flat = stripped
-    return _POLITE.sub("", flat)
+    flat = _ALLOWED_MARKS.sub("", flat)
+    while flat != AGREE:
+        stripped = _POLITE_TAIL.sub("", flat)
+        if stripped == flat:
+            break
+        flat = stripped
+    return flat
 
 
 def judge_text(text: str) -> tuple[bool, str]:
@@ -74,6 +83,7 @@ _BLOCK_TAGS = {"address", "article", "aside", "blockquote", "br", "dd", "div", "
                "thead", "tr", "ul"}
 _SKIP_TAGS = {"script", "style"}
 _HIDDEN_ATTRS = {"alt", "title", "value", "placeholder", "aria-label"}
+_CSS_CONTENT = re.compile(r"content\s*:", re.IGNORECASE)
 _HTML_DIVIDER = re.compile(r"-{2,}\s*(?:回复的原邮件|转发的原邮件)\s*-{2,}")
 
 
@@ -82,8 +92,8 @@ class _VisibleText(HTMLParser):
 
     - script / style 内容与注释剔除；id / class / data-* / 陌生标签不拒绝。
     - blockquote 内为引文，不收；blockquote 结束后恢复的正文照收。
-    - 显式 <head> 之外（或 body 开始之后）的 head / title 内容、alt / title / value 等属性有非空内容：
-      记为 suspicious（切不准）。
+    - head / title 里有任何非空白文字（第四轮：不论是否显式 <head>）、style 里出现 CSS `content:`、
+      alt / title / value 等属性有非空内容：记为 suspicious（切不准）。
     """
 
     def __init__(self) -> None:
@@ -92,9 +102,7 @@ class _VisibleText(HTMLParser):
         self.skip = 0
         self.quote = 0
         self.hidden = 0
-        self.head = False  # 位于显式 <head> 元素内（且 body 尚未开始）
-        self.hidden_ok = False
-        self.in_body = False
+        self.style = 0
         self.quoted = False
         self.suspicious = False
 
@@ -107,17 +115,11 @@ class _VisibleText(HTMLParser):
             self.suspicious = True
 
     def handle_starttag(self, tag, attrs):
-        if tag == "body":
-            self.in_body = True
         if tag in _SKIP_TAGS:
             self.skip += 1
+            self.style += tag == "style"
             return
         if tag in ("head", "title"):
-            if tag == "head" and not self.in_body:
-                self.head = True
-            if self.hidden == 0:
-                # 只有显式 <head> 里、body 开始前的 head / title 内容算不可见；其余位置有内容即判可疑。
-                self.hidden_ok = self.head and not self.in_body
             self.hidden += 1
             return
         self._attrs(attrs)
@@ -136,10 +138,10 @@ class _VisibleText(HTMLParser):
     def handle_endtag(self, tag):
         if tag in _SKIP_TAGS:
             self.skip = max(0, self.skip - 1)
+            if tag == "style":
+                self.style = max(0, self.style - 1)
         elif tag in ("head", "title"):
             self.hidden = max(0, self.hidden - 1)
-            if tag == "head":
-                self.head = False
         elif tag == "blockquote":
             self._break()
             self.quote = max(0, self.quote - 1)
@@ -148,13 +150,13 @@ class _VisibleText(HTMLParser):
 
     def handle_data(self, data):
         if self.skip:
+            if self.style and _CSS_CONTENT.search(data):
+                self.suspicious = True  # CSS content 可在页面上生成文字
             return
         if self.hidden:
-            if not self.hidden_ok and data.strip():
+            if data.strip():
                 self.suspicious = True
             return
-        if data.strip():
-            self.in_body = True
         if not self.quote:
             self.lines[-1] += data
 
@@ -202,13 +204,16 @@ def _html_matches(authored: str, content: str) -> tuple[bool, str]:
 def judge_reply(parts: tuple[tuple[str, str], ...]) -> Verdict:
     """以纯文本段为准切新写部分并按关键词判定；HTML 段做白名单核对（第三轮 B 项）：
     引文以外的全部可见文字须与纯文本新写部分一致。任一段切不准、不一致、含否定 / 疑问 / 条件说法，
-    都不算同意。没有纯文本段时才按 HTML 结构切分。"""
+    都不算同意。只有 HTML、没有纯文本段时一律切不准（第四轮）。"""
     raw_mentions = any(AGREE in _normalized(content) for _, content in parts)
     if not parts:
         return Verdict(False, "回复没有可读正文", None, raw_mentions)
     plain = [content for kind, content in parts if kind == "text/plain"]
     html = [content for kind, content in parts if kind == "text/html"]
-    sources = [("text/plain", content) for content in plain] if plain else [("text/html", c) for c in html]
+    if not plain:
+        # 第四轮：只有 HTML、没有纯文本段的回复一律切不准，交人工（不再走 HTML 严格切分）。
+        return Verdict(False, "只有 HTML 段、没有纯文本段，切不准，交人工", None, raw_mentions)
+    sources = [("text/plain", content) for content in plain]
     authored = []
     for kind, content in sources:
         text = authored_reply(kind, content, require_separator=True)

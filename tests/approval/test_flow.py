@@ -409,7 +409,7 @@ def test_application_headers_masked_before_parse(world):
     world.mail.reply("<rep1@example.com>", "<app1@example.org>")
     world.run()
     [text] = world.parser.calls
-    assert "@" not in text and "名单甲" not in text and "正文" in text
+    assert "@" not in text and "名单甲" in text and "正文" in text  # G635：只遮地址，显示名保留
 
 
 @pytest.mark.parametrize("result, why", [(Failed("合成失败"), "【测试】存档失败，本批不建"),
