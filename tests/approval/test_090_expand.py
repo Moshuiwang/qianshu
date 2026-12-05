@@ -522,3 +522,15 @@ def test_adapter_history_packages_only_forwards_read(tmp_path):
     assert adapter.history_packages(dataclasses.replace(item, payload=None), "甲国") is None
     assert [c[0] for c in flow.calls] == ["history_packages"]
     assert flow.forbidden == []
+
+
+def test_package_written_for_item_but_missing_from_rows_goes_to_manual():
+    """原文为本条写了另一个包（如充甲包、看乙包），解析只取了一行：模型列出缺的包即转人工，不按少写的行建。"""
+    text = "充值两个月 XA_Alpha，看两个月 XA_Beta。充一个月送一个月，充一周送一周。"
+    reply = {"policies": {"0": {"package_scope": _scope("none"), "missing_packages": ["XA_Alpha"],
+                                "tiers": [_tier(60, 60, "充值两个月 XA_Alpha，看两个月")]}}}
+    plan, _ = _guarded(text, [_item(0, ["XA_Beta"], 60, 60)], reply, _parsed(["XA_Beta"]))
+    assert plan.items[0].reason == G.LISTED_MISSING
+    reply["policies"]["0"]["missing_packages"] = []
+    plan, _ = _guarded(text, [_item(0, ["XA_Beta"], 60, 60)], reply, _parsed(["XA_Beta"]))
+    assert plan.items[0].buildable

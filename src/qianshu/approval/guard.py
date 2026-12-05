@@ -52,6 +52,7 @@ TIER_CONFLICT = "申请写明多档充值，档位互相矛盾或换算不成整
 TIER_SPLIT = "申请写明多档充值且不按比例，须每档一条政策，本条需人工拆分"
 TIER_MISMATCH = "申请写明多档充值，本条充值赠送天数与原文档位不一致，需人工核对"
 TIER_MULTIPLIER = "申请写明多档充值，本条倍数不是 1，不放宽入口限制，需人工核对"
+LISTED_MISSING = "申请含其他包也适用类或多档充值类写法，原文为本条写明的包未全部进入节目包行，需人工核对"
 EXPAND_REPLAN = "申请写明其他包也适用或多档充值，按展开结果重新核对未完成，需人工核对"
 FILL_MISMATCH = "补全的{label}与同一申请同类条目不一致，需人工确认"
 CODE_OTHER_PACKAGES = "other_packages_apply"
@@ -457,6 +458,10 @@ def evaluate(reply: Any, plan: Plan | None, parsed: Parsed | None, text: str,
         scope_ok = scope == "none" or (scope is not None and quoted(scope_entry.get("quote"), text))
         any_scope = any_scope or (scope_ok and scope != "none")
         tiers_ok, block, changes, expect, lines = _check_tiers(entry.get("tiers"), item, text)
+        missing = entry.get("missing_packages")
+        if block is None and isinstance(missing, list) and any(isinstance(m, str) and m.strip() for m in missing):
+            # 原文为本条写明、却不在本条节目包行里的包（模型列出）：少写行，转人工（合同 6.2「原文明确列出的包必须都在行里」）。
+            block = LISTED_MISSING
         if scope_ok and block is None:
             reason, more, wanted, extra = _check_packages(scope, entry.get("packages"), item, named,
                                                           (history or {}).get(index))
@@ -544,4 +549,4 @@ def blocked_reasons() -> Mapping[str, str]:
             "scope_manual": SCOPE_MANUAL, "expand_no_history": EXPAND_NO_HISTORY,
             "expand_out_of_bound": EXPAND_OUT_OF_BOUND, "expand_mismatch": EXPAND_MISMATCH,
             "tier_conflict": TIER_CONFLICT, "tier_split": TIER_SPLIT, "tier_mismatch": TIER_MISMATCH,
-            "tier_multiplier": TIER_MULTIPLIER, "expand_replan": EXPAND_REPLAN}
+            "tier_multiplier": TIER_MULTIPLIER, "expand_replan": EXPAND_REPLAN, "listed_missing": LISTED_MISSING}

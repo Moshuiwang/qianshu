@@ -45,6 +45,8 @@
 - 不要用「同平台全部在售包」或「同公司全部在售包」，不要把临时包、免费包等专用包算进来。
 - `basis` 填「原文所列」「本封点名并集」或「同公司同类型最近一条」。
 
+二之二、`missing_packages`：原文为本条写明（如充值的包、可看的包），却不在本条 `packages` 里的包，按原文写法逐个列出；没有就给空列表。`E1` 时只列展开后仍缺的包。
+
 三、`tiers`：本条政策适用的全部充值档，每档 `{"recharge_days": 整数, "gift_days": 整数, "quote": 原文引句}`：
 - 天数按 1 个月 = 30 天、1 周 = 7 天换算；「充 N 看 M」的赠送天数是 M 减 N。
 - `quote` 逐字摘抄写出这一档的原文句段，须同时写出充值时长和赠送时长（或总可看时长）。
@@ -55,4 +57,4 @@
 
 只输出一个 JSON 对象，不要输出其他文字：
 
-{"policies": {"条目号": {"package_scope": {"value": "E1", "quote": "原文引句"}, "packages": [{"current_package": "包名", "basis": "本封点名并集"}], "tiers": [{"recharge_days": 7, "gift_days": 7, "quote": "原文引句"}]}}}
+{"policies": {"条目号": {"package_scope": {"value": "E1", "quote": "原文引句"}, "packages": [{"current_package": "包名", "basis": "本封点名并集"}], "missing_packages": [], "tiers": [{"recharge_days": 7, "gift_days": 7, "quote": "原文引句"}]}}}
