@@ -46,6 +46,7 @@ NO_WEB = "网页只读客户端不可用"
 SAME_TAG = "平台已有同标签政策：需人工确认是否重复"
 CROSS_COUNTRY = "跨国或国家不明，整封不建"
 PACKAGES_UNCONFIRMED = "节目包读取未确认"
+SAME_TAG_UNCONFIRMED = "同标签查重未确认，未建单"
 HISTORY_UNPROVEN = "状态历史无法证明未提交"   # 0.6.4.3 起只作提示，不再拦删除；保留常量供台账旧行识别
 HISTORY_OTHER = "状态历史显示进过其他状态"
 LOGIN_EXPIRED = "明道云网页登录失效，重新登录一次后仍失效，本批不建"
@@ -739,6 +740,9 @@ class CompanyContext:
     rows: tuple           # 同公司历史政策列表行，按创建时间新到旧；已排除状态仍是「新建」的记录（#225）
     # 同公司全部政策（含「新建」），只用于同标签查重：机器人刚建、尚未提交的单也要拦住重复申请。
     all_rows: tuple = ()
+    # 0.7.0（#251）：同标签查重另按 official.search.view_ids 各视图读同公司政策（history 视图不含「新建」「待审批」）。
+    lookup_value: object = None       # 政策表查找字段「公司名称」的筛选值；None 时只看 all_rows（旧行为）
+    company_control: object = None    # 政策表「公司」关联控件
 
 
 def latest_same_type_done(lookup, context, values, controls):
@@ -958,6 +962,7 @@ class Lookup:
         self.api, self.config, self.web, self.cache = api, config, web, cache
         self._web_rows = {}
         self._history = {}
+        self._dedup = {}
         self._schema = None
         self._templates = {}
         self._relations = {}
@@ -1202,7 +1207,43 @@ class Lookup:
             # 0.6.4（G686）：历史政策的公司ID缺失、不唯一或与公司表不一致时，以公司表为准。
             _note(self, "公司ID取公司表值（历史政策公司ID缺失、不唯一或不一致）")
             written = company_id
-        return CompanyContext(name, sid, written, tuple(ordered), tuple(everything))
+        return CompanyContext(name, sid, written, tuple(ordered), tuple(everything), lookup_value, company_control)
+
+    def dedup_rows(self, context):
+        """0.7.0（#251）同标签查重用的同公司政策：history 视图所得的 all_rows，并上 official.search.view_ids
+        各视图按「公司名称」控件筛选所得（覆盖「新建」「待审批」等未终结状态），按 rowId 去重，再按公司关联只留本公司。
+        按公司缓存（与 _history 同口径）；任一视图读取失败、分页不全或公司关联读不到，即「同标签查重未确认」。"""
+        rows = {row["rowId"].lower(): row for row in context.all_rows or context.rows}
+        if context.lookup_value is None:
+            return list(rows.values())
+        history = self.config["flow"]["history"]
+        key = context.lookup_value
+        if key not in self._dedup:
+            fetched = []
+            try:
+                for view in self.config["official"]["search"]["view_ids"]:
+                    fetched.extend(self._list(view, history["company_name_control"], key))
+            except O.OutletConflict:
+                raise
+            except Exception:
+                raise Missing(SAME_TAG_UNCONFIRMED) from None
+            self._dedup[key] = fetched
+        for row in self._dedup[key]:
+            row_id = row.get("rowId")
+            if not O.receipt(row_id):
+                raise Missing(SAME_TAG_UNCONFIRMED)
+            if row_id.lower() in rows:
+                continue
+            try:
+                items = self.relation_items(row_id, row.get(context.company_control), context.company_control)
+            except O.OutletConflict:
+                raise
+            except Exception:
+                raise Missing(SAME_TAG_UNCONFIRMED) from None
+            if [s.lower() for s, _ in items] == [context.company.lower()]:
+                rows[row_id.lower()] = row
+        return list(rows.values())
+
     @staticmethod
     def _company_id(ordered, control):
         """「公司ID」只作待写入值：同公司（按公司关联判定）最近一条非空记录的值，且该公司下非空值唯一。
@@ -1276,7 +1317,7 @@ class Lookup:
         if not wanted:
             return []
         hits = []
-        for row in context.all_rows or context.rows:
+        for row in self.dedup_rows(context):
             value = row.get(control)
             if value in ("", 0, []):
                 continue
@@ -1289,7 +1330,7 @@ class Lookup:
             except O.OutletConflict:
                 raise
             except Exception:
-                raise Missing("同标签查重未确认，未建单") from None
+                raise Missing(SAME_TAG_UNCONFIRMED) from None
             if ids & wanted:
                 hits.append((row["rowId"], _day(row.get(start_control)), _day(row.get(end_control))))
         return hits

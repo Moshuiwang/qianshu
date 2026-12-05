@@ -183,6 +183,9 @@ class Server:
         self.tag_names = {TAG_ID: "合成标签"}
         self.logs = [self.log_entry("", "", "st_new", "新建")]
         self.on_logs = None         # 读状态历史时触发（模拟删前窗口内被人改动）
+        self.view_status = None     # {视图: {状态 key}}；None 时各视图都回全部同公司记录
+        self.fail_views = set()     # 按公司读政策时 503 的视图
+        self.list_views = []        # 按公司读政策的视图顺序（数请求次数）
 
     @staticmethod
     def log_entry(old_value, old_text, new_value, new_text):
@@ -210,7 +213,13 @@ class Server:
             body = json.loads(request.content)
             condition = body["filter"]["children"][0]
             if condition["field"] == "c_company_lookup":
-                rows = [self.public(r) for r in self.history if r["c_company_lookup"] == condition["value"]]
+                # 0.7.0（#251）：view_status 不为 None 时按视图只回登记状态的记录（模拟各视图按状态筛选）。
+                self.list_views.append(body["viewId"])
+                if body["viewId"] in self.fail_views:
+                    return httpx.Response(503, json={"success": False})
+                allowed = None if self.view_status is None else self.view_status.get(body["viewId"], set())
+                rows = [self.public(r) for r in self.history if r["c_company_lookup"] == condition["value"]
+                        and (allowed is None or r["c_status"][0]["key"] in allowed)]
                 return self.ok({"rows": rows, "total": len(rows)})
             assert condition["field"] == "c_name"
             if self.search_pages is not None:
