@@ -81,7 +81,8 @@ def _test_world(e2e, **flow):
         setattr(e2e.flow, key, value)
 
 
-def test_test_mode_builds_one_with_archive_link_then_deletes(e2e):
+def test_test_mode_builds_one_with_archive_link_then_manual_delete(e2e):
+    """0.7.0（G699）：测试单建成、回读一致后主路不调用删除；群里写「测试单请人工删除」（不 @），台账记待人工删除。"""
     _test_world(e2e)
     e2e.run(times=2)
     creates = [call for call in e2e.flow.calls if call[0] == "create"]
@@ -93,8 +94,11 @@ def test_test_mode_builds_one_with_archive_link_then_deletes(e2e):
     # 日期整体平移到今天起算（G622）；0.6.4.1（G690）测试档以平移后的开始日现查标签，结束日按标签结束日截断。
     today = e2e.clock().date()
     assert cells["c_start"] == today.isoformat() and e2e.flow.tag_ends[-1] == today.isoformat()
-    assert e2e.flow.count("delete") == 1 and e2e.flow.records == {}
-    assert e2e.messages("已删除，回读确认记录不存在")
+    assert e2e.flow.count("delete") == 0 and len(e2e.flow.records) == 1
+    [notice] = e2e.messages("测试单请人工删除")
+    assert "【测试】XA_gold" in notice and "<at " not in notice
+    assert not e2e.messages("已删除")
+    assert [(row["status"], row["test"]) for row in e2e.ledger.sends()] == [("manual_delete", 1)]
     assert e2e.messages("测试档每次至多建 1 张")
     assert e2e.pipeline.calls == 1                              # 只处理登记目标
     _no_submit(e2e)
@@ -112,13 +116,14 @@ def test_test_mode_readback_mismatch_keeps_record_and_stops(e2e):
     assert alert.startswith(f'<at user_id="{CONFIGURATOR[0]}">')
 
 
-def test_test_mode_delete_failure_not_retried_and_alerts(e2e):
+def test_test_mode_never_calls_delete_across_rounds(e2e):
+    """删除接口即使会失败也从不被主路调用（调用次数为 0），多轮后台账仍是待人工删除。"""
     _test_world(e2e, delete_fail=True)
     e2e.run(times=3)
-    assert e2e.flow.count("delete") == 1
-    assert e2e.messages("删除未成功")
+    assert e2e.flow.count("delete") == 0
+    assert not e2e.messages("删除未成功")
     [row] = e2e.ledger.sends()
-    assert row["status"] == "delete_failed"
+    assert row["status"] == "manual_delete"
 
 
 # ---------------------------------------------------------------- 正式档

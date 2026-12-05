@@ -51,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
             for row in ledger.sends():
                 if row["status"] == "pending_guardian":
                     print(f"待守望者核对：测试单 {row['name']}，记录 {row['record_id']}，不一致字段 {row['detail']}")
+                elif row["status"] == "manual_delete":
+                    print(f"待人工删除：测试单 {row['name']}，记录 {row['record_id']}")
     finally:
         ledger.close()
     return 0

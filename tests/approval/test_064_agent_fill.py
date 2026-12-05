@@ -249,7 +249,7 @@ def test_floor_test_mode_deletes_only_ledger_test_order(e2e):
     _live(e2e, Spec("XA_gold", uncertain=("gift_days",), **FUTURE))
     deletes = [c for c in e2e.flow.calls if c[0] == "delete"]
     sends = e2e.ledger.sends()
-    assert len(deletes) <= 1 and all(c[2].startswith(F.TEST_PREFIX) for c in deletes)
+    assert deletes == []                                         # 0.7.0（G699）：测试单人工删除，主路不调用删除
     assert all(row["test"] for row in sends)
 
 
@@ -291,7 +291,7 @@ def test_g684_structure_issues_do_not_block_test_mode(e2e):
     e2e.mode, e2e.targets, e2e.live_since = "test", ("<r1@example.com>",), None
     _live(e2e, Spec("XA_gold"))
     assert e2e.flow.count("create") == 1 and not e2e.messages("需人工核对全文")
-    [built] = [m for m in e2e.sent if "测试单" in m and "尚未删除" in m]
+    [built] = [m for m in e2e.sent if "测试单" in m and "测试单请人工删除" in m]
     assert not built.startswith("<at")      # 提示附在条目上，不额外 @
     assert "解析提示：结构存疑（码 main_overlap×2、unanchored×1），请人工提交前核对" in built
 
@@ -313,7 +313,7 @@ def test_g684_no_policies_still_reports_none_parsed(e2e):
 def test_g684_not_built_logged_with_code_and_recorded(e2e, caplog):
     with caplog.at_level("WARNING"):
         _live(e2e, Spec("XA_gold", uncertain=("gift_days",), **FUTURE))
-    assert "approval_not_built code=other:" in caplog.text
+    assert "approval_not_built code=needs_applicant:" in caplog.text   # 0.7.0：字段不全归「需申请人补充」
     assert "gift_days" not in "".join(r.getMessage() for r in caplog.records if "approval_not_built" in r.getMessage())
     [row] = e2e.ledger.not_built_log()
-    assert row["item"] == "XA_gold" and "gift_days" in row["reason"] and row["code"].startswith("other:")
+    assert row["item"] == "XA_gold" and "gift_days" in row["reason"] and row["code"].startswith("needs_applicant:")

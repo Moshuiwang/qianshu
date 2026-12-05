@@ -1,8 +1,8 @@
 """060 主路：由「已发送」同意回复驱动的单线程建单（Trace #221 §0、附录 A1–A3）。
 
 一轮 run_once：先收尾台账里未完成的申请 → 只读同步头部索引 → 按档位挑回复 → 关键词判同意 →
-找所回复的收件箱申请 → 解析 → plan → 演练（写入 0）/ 测试（至多 1 张，回读一致才删一次）/
-正式（存档后逐条串行建单）。
+找所回复的收件箱申请 → 解析 → plan → 演练（写入 0）/ 测试（至多 1 张，回读一致后台账记「待人工删除」，
+主路不调用删除，G699）/ 正式（存档后逐条串行建单）。
 """
 
 from __future__ import annotations
@@ -55,6 +55,8 @@ PARTIAL = "重启前本批未处理完，未发出的条目需人工核对"
 NO_SEPARATION = "新写部分与原文之间没有分隔，切不准，交人工"
 LOGIN_WAIT = "明道云登录失效，下一轮重试"
 PENDING_GUARDIAN = "pending_guardian"  # 测试单回读不一致：保留不删，待守望者核对
+# 0.7.0（G699）：测试单回读一致后不再由机器人删除，台账记「待人工删除」（status 为自由文本，不改表结构与 SCHEMA_VERSION）。
+MANUAL_DELETE = "manual_delete"
 # 静默失败检测（0.6.2，G659）：本轮新入索引至少这么多封、且解析不出发件人的超过一半，本轮不算读成功。
 SENDER_CHECK_MIN = 10
 SENDER_PARSE_NOTICE = "sender-parse-failing"
@@ -265,13 +267,13 @@ class Engine:
                 self.ledger.update_send(row["id"], "unknown", self.now(), detail="重启前结果未知")
                 self.report(ResultUnknown(row["application_id"], row["name"], self._lookup(item), authored))
             elif status == "created":
-                matched = self._readback(row["id"], row["application_id"], item, row["record_id"],
-                                         bool(row["test"]), authored)
-                if matched and row["test"]:
-                    self._delete_once(row["id"], item, row["record_id"])
+                # 回读一致时测试单记「待人工删除」（G699），不调用删除。
+                self._readback(row["id"], row["application_id"], item, row["record_id"], bool(row["test"]), authored)
             elif status == "match":
-                self._delete_once(row["id"], item, row["record_id"])
-            else:  # deleting：删除请求可能已发出，不重发
+                # 旧版本留下的「测试单回读一致、尚未删除」：改记待人工删除，不调用删除（G699）。建成汇报此前已发。
+                self.ledger.update_send(row["id"], MANUAL_DELETE, self.now())
+                _LOG.warning("approval_test_manual_delete send=%d from=match", row["id"])
+            else:  # deleting：旧版本的删除请求可能已发出，不重发
                 self.ledger.update_send(row["id"], "delete_unknown", self.now(), detail="重启前删除结果未知")
                 self.report(TestDeleteResult(row["name"], row["record_id"], "unknown", "重启前删除结果未知，不重发"))
         for app in self.ledger.unfinished_applications():
@@ -365,6 +367,17 @@ class Engine:
                 self.report(DailyParseLimit(day, self.settings.daily_parse_limit))
             return
         if reader.attachments("inbox", validity["inbox"], app_row.uid):
+            # 0.7.0（060 P2 隐私项）：此处提前返回跳过了原文比对；新写部分若粘贴了申请原文，或正文读不出无法比对，
+            # 群汇报不附新写部分（仍写「已判同意」）。连接层异常照常整轮重试。
+            try:
+                body = request_text(reader.body_parts("inbox", validity["inbox"], app_row.uid))
+                pasted = not body.strip() or contains_original(verdict.authored_parts, body)
+            except MailUnavailable:
+                raise
+            except MailError:
+                pasted = True
+            if pasted:
+                authored = ""
             return stop(ATTACHMENTS, "attachments", app_id)
         raw = request_text(reader.body_parts("inbox", validity["inbox"], app_row.uid))
         if not raw.strip():
@@ -507,7 +520,7 @@ class Engine:
         for item in plan.items:
             if not item.buildable:
                 reason = item.reason or item.reason_code or "不满足建单条件"
-                if reason_category(item.reason_code) != reason_category(reason):
+                if item.reason_code and reason_category(item.reason_code) != reason_category(reason):
                     reason = f"{item.reason_code}｜{reason}"
             elif item.duplicate:
                 reason = "平台已有同名记录"
@@ -584,7 +597,8 @@ class Engine:
         except Exception:
             check = Unknown("回读调用异常")
         if isinstance(check, Match):
-            self.ledger.update_send(send_id, "match", self.now())
+            # 测试单回读一致：台账记「待人工删除」，群汇报写「测试单请人工删除」（G699）；正式单记 match。
+            self.ledger.update_send(send_id, MANUAL_DELETE if test else "match", self.now())
             self.report(Built(app_id, item.name, record_id, test, authored,
                               item.shift_days, item.original_start, item.original_end, tuple(item.adjustments)))
             return True
@@ -633,24 +647,10 @@ class Engine:
             why += f"（{archive_code(published.reason)}）"
             reasons = [(item.name, why), *reasons]
         else:
-            created = self._create_one("test", reply, batch, item, True, published.url)
-            if created is not None and created[2]:
-                # 只有回读一致才删；不一致已保留并置停写位（审核 P1-6）。
-                self._delete_once(created[0], item, created[1])
+            # G699：建单、回读后主路不调用删除；回读一致记「待人工删除」，不一致保留并置停写位（审核 P1-6）。
+            self._create_one("test", reply, batch, item, True, published.url)
         if reasons:
             self._not_built(reply, batch, reasons)
-
-    def _delete_once(self, send_id: int, item: PlanItem, record_id: str) -> None:
-        # 先登记「删除已发出」，重启后见到这个状态不重发。
-        self.ledger.update_send(send_id, "deleting", self.now())
-        try:
-            result = self.mingdao.delete_test(record_id, item.name)
-        except Exception:
-            result = Unknown("删除调用异常")
-        outcome = {"Deleted": "deleted", "Failed": "failed"}.get(type(result).__name__, "unknown")
-        reason = getattr(result, "reason", "")
-        self.ledger.update_send(send_id, f"delete_{outcome}", self.now(), detail=reason or None)
-        self.report(TestDeleteResult(item.name, record_id, outcome, reason))
 
     # ---------- 正式档 ----------
     def _live(self, reply: str, batch: ArchiveBatch, plan: Plan, parsed: Parsed) -> None:

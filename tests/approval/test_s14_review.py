@@ -217,8 +217,8 @@ def test_archive_fallback_values_still_masked_and_guarded(e2e, monkeypatch):
     assert sent == [] and isinstance(result, A.Failed) and result.stage == "prepare"
 
 
-def test_archive_test_mode_fallback_builds_one_and_deletes(e2e, monkeypatch):
-    """测试档端到端：存档降级 → 建 1 张【测试】单 → 回读一致 → 删除。"""
+def test_archive_test_mode_fallback_builds_one_then_manual_delete(e2e, monkeypatch):
+    """测试档端到端：存档降级 → 建 1 张【测试】单 → 回读一致 → 待人工删除（0.7.0，G699，主路不删）。"""
     _no_span(monkeypatch, user_tags=["XA_gold"])
     e2e.mode, e2e.targets, e2e.live_since = "test", ("<r1@example.com>",), None
     _live(e2e, Spec("XA_gold", **FUTURE))
@@ -229,8 +229,8 @@ def test_archive_test_mode_fallback_builds_one_and_deletes(e2e, monkeypatch):
     assert title.startswith("【测试】")
     creates = [call for call in e2e.flow.calls if call[0] == "create"]
     assert len(creates) == 1 and creates[0][1].startswith("【测试】")
-    assert e2e.flow.count("delete") == 1 and e2e.flow.records == {}
-    assert e2e.messages("已删除，回读确认记录不存在") and not e2e.messages("存档失败")
+    assert e2e.flow.count("delete") == 0 and len(e2e.flow.records) == 1
+    assert e2e.messages("测试单请人工删除") and not e2e.messages("存档失败")
     assert e2e.ledger.stop_active() is None
 
 

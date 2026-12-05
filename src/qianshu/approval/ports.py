@@ -81,7 +81,21 @@ class FillPort(Protocol):
 
 NEEDS_APPLICANT = "needs_applicant"    # 例：「公司不确定：需申请人补充」
 NEEDS_CONFIGURER = "needs_configurer"  # 例：「缺标签：需配置人先建」
+# 0.7.0（Trace #251，E-3）：原先落进 other 的原因按处理人归到三个具名类别；other 只作未登记文本的兜底。
+RULE_BLOCKED = "rule_blocked"          # 例：「互斥组须为是，交人工确认」「测试档每次至多建 1 张」
+NEEDS_REVIEW = "needs_review"          # 例：「平台已有同名记录」「申请含附件 / 图片未解析，交人工」
+SYSTEM_ISSUE = "system_issue"          # 例：「存档失败，本批不建」「明道云登录失效，下一轮重试」
 OTHER_REASON = "other"
+# 群汇报分组文案（feishu.report 未建单消息按此分组；other 显示为「其他」）。
+CATEGORY_LABELS: Mapping[str, str] = {
+    NEEDS_APPLICANT: "需申请人补充",
+    NEEDS_CONFIGURER: "需配置人先建",
+    RULE_BLOCKED: "规则不放行，转人工",
+    NEEDS_REVIEW: "需人工核对",
+    SYSTEM_ISSUE: "运行异常，请守望者核对",
+    OTHER_REASON: "其他",
+}
+CATEGORIES = tuple(CATEGORY_LABELS)
 # 0.6.3 F2：明道云侧判定状态与最终采用的原因一侧。
 MINGDAO_BUILDABLE, MINGDAO_BLOCKED, MINGDAO_NOT_RUN = "buildable", "blocked", "not_run"
 SIDE_PARSE, SIDE_MINGDAO = "parse", "mingdao"
@@ -90,14 +104,48 @@ SIDE_PARSE, SIDE_MINGDAO = "parse", "mingdao"
 # 0.6.4.1（G690）：R8 类原因由配置人调标签结束日期处理（与 mingdao.flow 的原因文本一致）。
 _R8_REASONS = ("R8 标签结束日期早于政策结束", "R8 标签结束日期查不到", "测试档：标签已过期")
 
+# 按顺序取第一个命中的类别（原因文本均为代码里的固定文案，见 tests/approval/test_reason_category.py 的清单）。
+# 顺序要点：显式标注（需申请人补充 / 需配置人先建 / R8）最先；申请字段问题先于运行异常，使「……待确认（模型补全未补出，交人工）」
+# 仍归申请人；运行异常（含「未确认」「分页不完整」）先于重复类，使「同标签查重未确认」归运行异常。
+_CATEGORY_MARKS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (NEEDS_APPLICANT, ("需申请人补充",)),
+    (NEEDS_CONFIGURER, ("需配置人先建", *_R8_REASONS, "R8 标签结束日期无效")),
+    (NEEDS_CONFIGURER, (
+        "本国缺", "本公司缺", "本条缺节目包", "本公司在公司表中查不到", "本条资费行查不到或不唯一", "本条公司ID",
+        "照抄来源缺字段", "_image 影子版本", "不同用户标签对应同一条记录", "表单未登记资费关联字段", "资费表缺列",
+        "资费生效区间无法核对", "资费表公司关联无法核对", "无法核对优惠字段", "模板字段映射不唯一", "为子表",
+    )),
+    (NEEDS_APPLICANT, (
+        "跨国", "国家不明", "跨公司", "与整封不一致", "字段不全或不确定", "待确认", "待核", "须确认具体取值",
+        "草稿字段", "草稿缺少", "草稿用户", "草稿政策名称", "草稿开始日期", "草稿日期", "草稿充值", "草稿节目包",
+        "草稿取值结构", "缺少优惠字段", "优惠字段", "缺少可核证据", "用户标签为空", "节目包行重复",
+        "引文与明确归属声明矛盾", "缺少逐字标签引文",
+    )),
+    (RULE_BLOCKED, (
+        "互斥组", "触发次数", "生效倍数", "多买多送", "政策类型与用户标签不一致", "R1", "R7",
+        "测试档每次至多建", "测试档已建过", "测试单名称缺", "测试单日期", "测试单平移基准", "测试单原始起止日期",
+        "正式单不得", "正式单名称不得", "演练档不建单", "开始日期调整后晚于结束日期", "尚未经真实回读验证", "组合未验证", "指定升包任务",
+    )),
+    (SYSTEM_ISSUE, (
+        "停写", "存档", "登录失效", "网页只读", "异常", "未确认", "分页不完整", "凭据冲突", "解析上限", "模型补全",
+        "建单失败", "建单请求未发出", "建单结果未知", "建单判定", "解析结果", "解析草稿", "解析不完整", "无法读取",
+        "校验未完成", "关联列无法核对", "关联单元格格式无效", "关联计数", "官方接口", "请求与拟写入值不一致",
+        "标签行数不一致", "公司字段须为关联控件", "清单无效", "网页公式", "档位须为", "表列配置无效",
+        "任务审批链接", "待绑定本批存档链接", "私有配置无效", "格式无效",
+    )),
+    (NEEDS_REVIEW, (
+        "平台已有同名", "重名", "同标签", "已处理过", "申请邮件不唯一", "找不到所回复", "申请含附件", "邮件读不出",
+        "没有可读正文", "切不准", "没有分隔", "需人工核对", "没有解析出政策", "状态历史", "不满足建单条件", "需人工",
+    )),
+)
+
 
 def reason_category(*texts: str | None) -> str:
-    """把不建原因归类：需申请人补充 / 需配置人先建 / 其他（G620）。追问一律走群汇报。"""
+    """把不建原因归类（G620；0.7.0 增加规则不放行 / 需人工核对 / 运行异常三类）。追问一律走群汇报。"""
     joined = " ".join(text for text in texts if text)
-    if "需申请人补充" in joined:
-        return NEEDS_APPLICANT
-    if "需配置人先建" in joined or any(mark in joined for mark in _R8_REASONS):
-        return NEEDS_CONFIGURER
+    for category, marks in _CATEGORY_MARKS:
+        if any(mark in joined for mark in marks):
+            return category
     return OTHER_REASON
 
 
@@ -324,7 +372,8 @@ class NotBuilt:
     application_id: str | None
     reasons: tuple[tuple[str, str], ...]
     authored: str | None = None
-    # 与 reasons 一一对应：needs_applicant（需申请人补充）/ needs_configurer（需配置人先建）/ other。
+    # 与 reasons 一一对应：取值见 CATEGORIES（needs_applicant / needs_configurer / rule_blocked / needs_review /
+    # system_issue / other）。
     categories: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:

@@ -1,13 +1,17 @@
 """060 主路群汇报（Trace #221）。
 
 事件 → 中文群消息；按产品文档 6.5 的表 @ 配置负责人：本批建单结果（正式档）、同意回复无法处理、存档失败或结果未知、
-建单结果未知、写错停写；演练汇总、测试单建删结果、运行提示（解析上限、读邮箱失败与恢复、编号有效期变化）不 @。
-附带的回复新写部分与申请字段先走存档同一套遮盖，再整条按完整凭据值做出口比对，命中即不发、记日志。
+建单结果未知、写错停写；演练汇总、测试单建成结果（写「测试单请人工删除」，G699）、运行提示（解析上限、读邮箱失败与恢复、
+编号有效期变化）不 @。
+附带的回复新写部分、申请字段与「自动调整」（含模型补全值）先走存档同一套遮盖，再遮手机号与长编号并截断（0.7.0），
+最后整条按完整凭据值做出口比对：命中时能去掉链接的改发降级消息并附一句提示，否则不发；两种情况都记日志。
+未建单条目按 approval.ports.reason_category 分组（0.7.0）。
 演练（G602）：逐封报告只写私有目录（format_drill_report 返回 Markdown，不发群），群里只发一条演练汇总。
 """
 
 import hashlib
 import logging
+import re
 from dataclasses import replace
 from html import escape
 from collections.abc import Callable, Sequence
@@ -205,6 +209,44 @@ def needs_person(event) -> bool:
 
 APPROVED_LINE = "\n邮件审批：已判同意"
 OMITTED_ARCHIVE = "（链接含登记凭据，已省略，见台账）"
+# 0.7.0：出口比对拦下带链接的消息后改发降级消息时附在末尾的提示（群里此前看不到任何说明）。
+DEGRADED_NOTE = ("提示：出口比对命中登记凭据，本条的明道云链接与存档链接未能发出，已改为记录指纹；"
+                 "请守望者查运行日志（report_outlet_degraded）。")
+TEST_MANUAL_DELETE = "测试单请人工删除"
+
+# ---- 群汇报附带的自由文字：遮手机号与长编号、截断（0.7.0，060 P2 隐私项） ----
+
+NUMBER_MASK = "[号码已遮盖]"
+TRUNCATED = "…（已截断）"
+REPLY_LIMIT = 300        # 回复新写部分
+LINE_LIMIT = 160         # 「自动调整」每行、需补充字段的取值
+# 日期先保护起来不遮（2026-12-04、2026/12/04、2026年12月4日）。
+_DATE = re.compile(r"(?<!\d)\d{4}(?:[-/.]\d{1,2}[-/.]\d{1,2}|年\d{1,2}月\d{1,2}日?)(?!\d)")
+# 手机号与纯数字编号：至少 7 位数字，数字之间可夹至多 2 个空格、横线、点、括号（宁多遮）。
+_NUMBER = re.compile(r"\+?[(（]?\d(?:[\s\-.()（）]{0,2}\d){6,}")
+# 字母数字混合的长编号（客户号、智能卡号等）：一段连续字母数字（可含 _ - /）里有字母且至少 5 位数字。
+_CODE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9][A-Za-z0-9_\-/]{4,}(?![A-Za-z0-9])")
+
+
+def mask_numbers(text: str) -> str:
+    """遮盖手机号与长编号；日期保留。"""
+    kept: list[str] = []
+
+    def keep(match: re.Match) -> str:
+        kept.append(match.group(0))
+        return chr(0xE000 + len(kept) - 1)
+
+    text = _DATE.sub(keep, str(text))
+    text = _NUMBER.sub(NUMBER_MASK, text)
+    text = _CODE.sub(lambda m: NUMBER_MASK if sum(c.isdigit() for c in m.group(0)) >= 5
+                     and any(c.isalpha() for c in m.group(0)) else m.group(0), text)
+    return "".join(kept[ord(c) - 0xE000] if 0xE000 <= ord(c) < 0xE000 + len(kept) else c for c in text)
+
+
+def free_text(text: str, limit: int) -> str:
+    """群汇报附带的自由文字（已走存档遮盖之后）：遮手机号与长编号，再截断到 limit 个字符。"""
+    text = mask_numbers(text)
+    return text if len(text) <= limit else text[:limit].rstrip() + TRUNCATED
 
 
 def fingerprint(value: str) -> str:
@@ -236,18 +278,30 @@ def _bullet(lines):
     return "\n".join(f"- {line}" for line in lines)
 
 
-def _notes(event, clean, bullet="- "):
+def _notes(event, clean, bullet="- ", line=lambda text: text):
     lines = []
     if isinstance(event, BatchNotes) and event.shift_days is not None:
         lines.append(f"测试单：日期整体平移 {event.shift_days} 天（原始 {clean(event.original_start)}–{clean(event.original_end)}）")
     if isinstance(event, BatchNotes) and event.adjustments:
-        lines.append("自动调整：\n" + "\n".join(bullet + clean(a) for a in event.adjustments))
+        lines.append("自动调整：\n" + "\n".join(bullet + line(clean(a)) for a in event.adjustments))
     return lines
 
 
 def format_message(event, clean: Callable[[str], str]) -> str:
-    """群消息正文（不含 @）。clean 为遮盖函数，作用于申请来源的文字。"""
-    return "\n".join([_body(event, clean), *_notes(event, clean)])
+    """群消息正文（不含 @）。clean 为遮盖函数，作用于申请来源的文字；「自动调整」各行另遮号码并截断。"""
+    return "\n".join([_body(event, clean), *_notes(event, clean, line=lambda text: free_text(text, LINE_LIMIT))])
+
+
+def _unbuilt_lines(items, clean) -> str:
+    """未建单条目按不建原因归类分组（approval.ports.reason_category，0.7.0）。"""
+    from ..approval.ports import CATEGORIES, CATEGORY_LABELS, reason_category
+
+    groups: dict[str, list] = {}
+    for item in items:
+        groups.setdefault(reason_category(item.reason), []).append(item)
+    return "\n".join(f"【{CATEGORY_LABELS[category]}】\n" + _bullet(f"{clean(i.name)}：{clean(i.reason)}"
+                                                                for i in groups[category])
+                     for category in CATEGORIES if category in groups)
 
 
 def _body(event, clean):
@@ -274,15 +328,15 @@ def _body(event, clean):
                 f"{clean(i.name)}：{i.url}" for i in event.items)
             text += f"\n本批存档：{event.archive_url}" if event.archive_url else ""
             text += APPROVED_LINE if event.approved else ""
-            return text + ("\n回复新写部分：" + clean(event.reply) if event.reply else "")
+            return text + ("\n回复新写部分：" + free_text(clean(event.reply), REPLY_LIMIT) if event.reply else "")
         case Unbuilt():
-            text = f"未建单 {len(event.items)} 条：\n" + _bullet(
-                f"{clean(i.name)}：{clean(i.reason)}" for i in event.items)
+            text = f"未建单 {len(event.items)} 条：\n" + _unbuilt_lines(event.items, clean)
             if event.fields:
-                text += "\n需补充或核对的字段：\n" + _bullet(f"{clean(k)}：{clean(v)}" for k, v in event.fields)
+                text += "\n需补充或核对的字段：\n" + _bullet(
+                    f"{clean(k)}：{free_text(clean(v), LINE_LIMIT)}" for k, v in event.fields)
             text += APPROVED_LINE if event.approved else ""
             if event.reply:
-                text += "\n回复新写部分：" + clean(event.reply)
+                text += "\n回复新写部分：" + free_text(clean(event.reply), REPLY_LIMIT)
             return text
         case ResultUnknown():
             target = f"「{clean(event.name)}」" if event.name else "本批"
@@ -300,7 +354,8 @@ def _body(event, clean):
                 return text + "；已删除，回读确认记录不存在。"
             if event.deleted is False:
                 return text + f"；删除未成功（{clean(event.reason)}），单据保留新建状态，由人工处理。"
-            return text + "；尚未删除。"
+            # 0.7.0（G699）：主路不再删除测试单，台账记「待人工删除」；测试单汇报不 @。
+            return text + f"；{TEST_MANUAL_DELETE}（机器人不删除，台账记待人工删除）。"
         case NotApproved():
             return f"收到回复，未判为同意，未建单：{clean(event.reason)}"
         case ReadFailing():
@@ -380,16 +435,32 @@ class Reporter:
         text = format_message(event, self.text)
         return mention(*self.configurator) + " " + text if needs_person(event) else text
 
+    def _link_hits(self, event) -> tuple[str, ...]:
+        """降级时哪些链接字段单独就命中出口比对（只返回字段名，不返回值）。"""
+        match event:
+            case Created():
+                links = [("item_url", i.url) for i in event.items] + [("archive_url", event.archive_url)]
+            case WrongWriteHalt() | TestOrder():
+                links = [("url", event.url)]
+            case ResultUnknown():
+                links = [("detail", event.detail)]
+            case _:
+                links = []
+        return tuple(dict.fromkeys(name for name, value in links if value and self.guard.blocked(value)))
+
     def report(self, event: GroupEvent) -> SendResult:
         """返回 unknown 时消息可能已投递，调用方不得补发；failed 只在通道确证未交出（NotDelivered）时返回。"""
         text = self._render(event)
         if self.guard.blocked(text):
             degraded = without_links(event)
-            text = self._render(degraded) if degraded is not None else text
+            text = self._render(degraded) + "\n" + DEGRADED_NOTE if degraded is not None else text
             if degraded is None or self.guard.blocked(text):
                 _LOG.error("report_outlet_blocked kind=%s", type(event).__name__)
                 return "blocked"
-            _LOG.warning("report_outlet_degraded kind=%s", type(event).__name__)
+            # 原因类别：credential_in_link = 某条链接本身含登记凭据值；credential_across_text = 凭据值跨链接与正文拼出。
+            hits = self._link_hits(event)
+            _LOG.warning("report_outlet_degraded kind=%s reason=%s fields=%s", type(event).__name__,
+                         "credential_in_link" if hits else "credential_across_text", ",".join(hits) or "-")
         try:
             self.announce(text)
         except NotDelivered:
