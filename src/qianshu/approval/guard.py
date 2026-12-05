@@ -13,7 +13,10 @@
 矛盾校验（任一不过即该条不建，原因为固定文案，不带原文）：
 - 触发了范围用语：条目须有模型的适用范围说明（E1 原文明写其他包也适用 / G「任意包」后已逐一列包 /
   O 范围词只描述用户对象 / none 本条不涉及），非 none 的须附逐字出现在原文里的引句；整封至少一条非 none。
-- 触发了多个时长：条目须有充值档列表，每档的引句逐字出现在原文里，且引句里写得出该档的充值与赠送（或总可看）天数。
+- 触发了多个时长：条目须有充值档列表，每档的引句逐字出现在原文里，且能独立证明该档（tier_quoted：时长按次数计，
+  充值数不兼作赠送数，混入别档时长即无效）；整封原文的充值时长须被各条充值档合起来覆盖（_unclaimed）。
+- 范围引句（E1 / G / O）须含范围用语；G 时引句里逐一查实的包须都在本条行里；模型列出缺包或 missing_packages
+  不是列表即转人工；范围引句的排除写法须唯一查实且与最终行无交集（PR #272 审核修复轮 F1–F6）。
 - E2（范围词让政策对未列出的包生效、又无列包）与 uncertain（含多国方案表）：不建。
 - E1 展开：每行须在「本封点名包并集」（各条解析查实的包，不含模型补全的包）之内，本条原列的包须都在；整组须等于
   ① 本封点名并集（同公司同类型最近一条「配置完成」政策跨两个平台时取全部，否则取本条所在平台），或
@@ -53,6 +56,10 @@ TIER_SPLIT = "申请写明多档充值且不按比例，须每档一条政策，
 TIER_MISMATCH = "申请写明多档充值，本条充值赠送天数与原文档位不一致，需人工核对"
 TIER_MULTIPLIER = "申请写明多档充值，本条倍数不是 1，不放宽入口限制，需人工核对"
 LISTED_MISSING = "申请含其他包也适用类或多档充值类写法，原文为本条写明的包未全部进入节目包行，需人工核对"
+TIER_UNCLAIMED = "申请写明多档充值，原文有充值档未被任何政策认领，需人工核对"
+EXPAND_EXCLUDED = "申请写明其他包也适用且有排除写法，排除的包查不实或与节目包行有交集，需人工核对"
+EXPAND_SPECIAL = "申请写明其他包也适用，本条所列包含临时包、免费包等专用包，展开需人工核对"
+EXPAND_GIFT = "申请写明其他包也适用，展开行的受赠包无法按本条优惠类型唯一确定，需人工核对"
 EXPAND_REPLAN = "申请写明其他包也适用或多档充值，按展开结果重新核对未完成，需人工核对"
 FILL_MISMATCH = "补全的{label}与同一申请同类条目不一致，需人工确认"
 CODE_OTHER_PACKAGES = "other_packages_apply"
@@ -121,7 +128,7 @@ _SENTENCE = re.compile(r"[。；;!！?？]")   # 不按换行切：换行可能�
 _NUM = r"(\d+|[零一二两三四五六七八九十]+)"
 # 不带单位的「充 N 送 M」（如「充1送1，充3送2」）：第二个数后不跟时长单位。
 # 不带单位的「充一送一」按月计（惯常写法），与带单位的赠送档合并比较。
-_BARE = re.compile(r"(?:充|买|续费|续|缴费)值?" + _NUM + r"[^\d送赠]{0,3}?(?:赠送|送|赠)" + _NUM + r"(?!\d|个|星期|礼拜|天|日|周|月|年)")
+_BARE = re.compile(r"(?:充|买|续费|续|缴费)值?" + _NUM + r"[^\d送赠]{0,3}?(?:赠送|送|赠)" + _NUM + r"(?!\d|[零一二两三四五六七八九十]|个|星期|礼拜|天|日|周|月|年)")
 
 
 def _last(pattern: re.Pattern, text: str) -> int:
@@ -271,6 +278,7 @@ class ItemExpansion:
     changes: Mapping[str, tuple[Any, str]] = field(default_factory=dict)
     expect: Mapping[str, Any] = field(default_factory=dict)
     lines: tuple[str, ...] = ()
+    tiers: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -289,25 +297,58 @@ def quoted(quote: Any, text: str) -> bool:
     return len(plain) >= 2 and plain in normalize(text)
 
 
-def quote_days(quote: str) -> set[int]:
-    """引句里写出的全部时长（按天）：数字 / 中文数字 + 天日周月年，不带单位的「充 N 送 M」按月，「足月」按 30 天，英文 N day/week/month。"""
+def quote_durations(quote: str) -> list[int]:
+    """引句里写出的全部时长（按天，按出现次数计）：数字 / 中文数字 + 天日周月年，不带单位的「充 N 送 M」按月，
+    「足月」按 30 天，英文 N day/week/month。"""
     raw = unicodedata.normalize("NFKC", quote or "").translate(_TRAD)
     plain = _DATES.sub("|", normalize(raw))
-    days: set[int] = set()
+    days: list[int] = []
     for match in _DURATION.finditer(plain):
         value = _number(match[1])
         if value:
-            days.add(round(value * _UNIT_DAYS[match[2]]))
+            days.append(round(value * _UNIT_DAYS[match[2]]))
     for match in _BARE.finditer(plain):
         for number in (match[1], match[2]):
             value = _number(number)
             if value:
-                days.add(round(value * 30))
+                days.append(round(value * 30))
     for match in _EN_DURATION.finditer(raw):
-        days.add(int(match[1]) * _UNIT_DAYS[match[2].lower()])
-    if "足月" in plain:
-        days.add(30)   # 「充值足月」即充满一个月
+        days.append(int(match[1]) * _UNIT_DAYS[match[2].lower()])
+    days.extend(30 for _ in range(plain.count("足月")))   # 「充值足月」即充满一个月
     return days
+
+
+def quote_days(quote: str) -> set[int]:
+    """引句里写出的全部时长（按天，去重）。"""
+    return set(quote_durations(quote))
+
+
+def tier_quoted(quote: str, recharge: int, gift: int) -> bool:
+    """引句能否独立证明这一档（S-1-1 修复轮 F1）：时长按次数计，充值数不能兼作赠送数。
+    充值时长须出现；赠送 = 充值时该时长须至少出现 2 次，或写出总可看时长 r+g；赠送 ≠ 充值时须写出 g 或 r+g；
+    引句里出现 {r, g, r+g} 以外的时长即无效（引句混入了别的档）。"""
+    days = quote_durations(quote)
+    if recharge not in days or any(d not in (recharge, gift, recharge + gift) for d in days):
+        return False
+    if gift == recharge:
+        return days.count(recharge) >= 2 or recharge + gift in days
+    return gift in days or recharge + gift in days
+
+
+_RANGE = re.compile(r"(?:\d+|[零一二两三四五六七八九十]+)(?:个)?(?:星期|礼拜|天|日|周|月|年)?[-~—至到]"
+                    r"(?:\d+|[零一二两三四五六七八九十]+)(?:个)?(?:星期|礼拜|天|日|周|月|年)")
+
+
+def recharge_durations(text: str) -> set[int]:
+    """整封原文的充值时长集合（按天），沿用多档触发的逐句抽取（日历月份照旧）；不带单位的「充 N 送 M」按月。"""
+    raw = unicodedata.normalize("NFKC", text or "").translate(_TRAD)
+    out: set[int] = set()
+    for sentence in _SENTENCE.split(raw):
+        # 天数范围（如「0-180 天」「二至五个月」）描述用户对象，不是充值档（080 误拦第 4 类）。
+        _, recharges, bare = _durations(_RANGE.sub("|", normalize(sentence)))
+        out |= {round(r) for r in recharges}
+        out |= {round(r * 30) for r, _ in bare}
+    return {d for d in out if d > 0}
 
 
 def platform(name: str) -> str | None:
@@ -334,20 +375,71 @@ def _rows(value: Any) -> list[tuple[str, str | None]] | None:
     return rows
 
 
+def _special(name: str) -> bool:
+    from ..mingdao.flow import special_package
+
+    return special_package(name)
+
+
 def named_packages(parsed: Parsed | None) -> dict[str, tuple[str, str | None]]:
     """本封点名包并集：各条解析查实的节目包行（不含模型补全的），按当前包归一名 → (当前包, 受赠包)。
-    同一当前包对应不同受赠包时不收（无法唯一取行）。"""
+    同一当前包对应不同受赠包时不收（无法唯一取行）；临时包、免费包等专用包（mingdao.flow.special_package，
+    按包名规则）不收，避免经别的政策混进展开（修复轮 F5）。"""
     out: dict[str, tuple[str, str | None]] = {}
     clash: set[str] = set()
     for index in range(len(getattr(parsed, "drafts", ()) or ())):
         if _model_filled(parsed, index, "packages"):
             continue
         for current, gift in _rows(_draft_value(parsed, index, "packages")) or ():
+            if _special(current):
+                continue
             key = _key(current)
             if key in out and out[key] != (current, gift):
                 clash.add(key)
             out.setdefault(key, (current, gift))
     return {key: row for key, row in out.items() if key not in clash}
+
+
+def mentions(segment: str, names: Mapping[str, str]) -> tuple[set[str], bool]:
+    """segment 里写到的包（names 为归一名 → 包名）：先按全名找，再在去掉全名后的剩余文字里按下划线后的简称
+    （至少 3 个字符）找；同一简称对得上多个包即为有歧义。返回 (归一名集合, 有歧义)。"""
+    seg = _key(segment)
+    found: set[str] = set()
+    for key in sorted(names, key=len, reverse=True):
+        if key and key in seg:
+            found.add(key)
+            seg = seg.replace(key, "|")
+    by_short: dict[str, set[str]] = {}
+    for key in names:
+        short = key.partition("_")[2]
+        if key not in found and len(short) >= 3:
+            by_short.setdefault(short, set()).add(key)
+    ambiguous = False
+    for short, keys in by_short.items():
+        if short in seg:
+            ambiguous = ambiguous or len(keys) > 1
+            found |= keys
+    return found, ambiguous
+
+
+# 排除写法（修复轮 F4）：「除 / 不含 / 不包括 / 以外 / except / excluding」等。
+_EXCLUDE_AFTER = re.compile(r"(?<![解删消免扣去])除(?!夕)了?|不含|不包括|不包含|排除|\bexcept\b|\bexcluding\b|"
+                            r"\bother\s+than\b|\bbut\s+not\b", re.IGNORECASE)
+_EXCLUDE_BEFORE = re.compile(r"以外|之外")
+_CLAUSE_END = re.compile(r"[。，,；;！!？?]")
+
+
+def excluded_segments(quote: str) -> list[str]:
+    """引句里排除写法所指的文字段：「除 / 不含…」取其后到句读，「以外 / 之外」取句读起到该词（与前面的「除」重叠无妨）。"""
+    raw = unicodedata.normalize("NFKC", quote or "").translate(_TRAD)
+    out = []
+    for match in _EXCLUDE_AFTER.finditer(raw):
+        stop = _CLAUSE_END.search(raw, match.end())
+        out.append(raw[match.end():stop.start() if stop else len(raw)])
+    for match in _EXCLUDE_BEFORE.finditer(raw):
+        starts = [m.end() for m in _CLAUSE_END.finditer(raw, 0, match.start())]
+        out.append(raw[starts[-1] if starts else 0:match.start()])
+    return out
 
 
 def _int_days(value: Any) -> int | None:
@@ -367,8 +459,7 @@ def _check_tiers(tiers: Any, item: PlanItem, text: str) -> tuple[bool, str | Non
         r, g = _int_days(recharge), _int_days(gift)
         if r is None or g is None:
             return True, TIER_CONFLICT, {}, {}, ()
-        days = quote_days(tier["quote"])
-        if r not in days or (g not in days and r + g not in days):
+        if not tier_quoted(tier["quote"], r, g):
             return False, None, {}, {}, ()
         pairs.append((r, g))
     tiers_set = sorted(set(pairs))
@@ -392,27 +483,62 @@ def _check_tiers(tiers: Any, item: PlanItem, text: str) -> tuple[bool, str | Non
     return True, None, changes, want, (form, line)
 
 
-def _check_packages(scope: str, rows: Any, item: PlanItem, named: Mapping[str, tuple[str, str | None]],
+def _pool(*groups: Any) -> dict[str, str]:
+    """归一名 → 包名：合并本封点名并集、本条行、模型列出的包与历史包（只用于在引句里找包）。"""
+    out: dict[str, str] = {}
+    for group in groups:
+        for entry in group or ():
+            if isinstance(entry, tuple):
+                name = entry[0]
+            elif isinstance(entry, Mapping):
+                name = entry.get("current_package")
+            else:
+                name = entry
+            if isinstance(name, str) and name.strip():
+                out.setdefault(_key(name), name)
+    return out
+
+
+def _check_packages(scope: str, entry: Mapping[str, Any], item: PlanItem, named: Mapping[str, tuple[str, str | None]],
                     history: Sequence[Any] | None) -> tuple[str | None, dict, dict, tuple[str, ...]]:
-    """E1 展开：返回 (不建原因, 写回字段, 期望值, 自动调整)。G / O / none 不展开、不拦，照用本条原列的包。"""
+    """按模型的适用范围核对节目包：返回 (不建原因, 写回字段, 期望值, 自动调整)。G / O / none 不展开，照用本条原列的包。"""
     if scope in ("E2", "uncertain"):
         return SCOPE_MANUAL, {}, {}, ()
-    if scope != "E1":
-        return None, {}, {}, ()
+    rows = entry.get("packages")
+    model_names = [row.get("current_package") if isinstance(row, Mapping) else row
+                   for row in (rows if isinstance(rows, list) else ())]
     own = _rows((item.values or {}).get("packages"))
+    hist = _rows(list(history or ())) if history else None
+    pool = _pool(named.values(), own, model_names, hist)
+    quote = (entry.get("package_scope") or {}).get("quote") or ""
+    own_keys = {_key(c) for c, _ in own or ()}
+    if scope == "G":
+        # F3：「任意包」后已列包时，引句里能逐一查实的包都须在本条行里；少一行即转人工（不靠模型自报）。
+        listed, ambiguous = mentions(quote, pool)
+        if ambiguous or not listed or not listed <= own_keys:
+            return LISTED_MISSING, {}, {}, ()
+    excluded: set[str] = set()
+    for segment in excluded_segments(quote) if scope != "none" else ():
+        # F4：排除的包须唯一查实，且与最终行无交集（交集在下面按最终行核）。
+        found, ambiguous = mentions(segment, pool)
+        if ambiguous or not found:
+            return EXPAND_EXCLUDED, {}, {}, ()
+        excluded |= found
+    if scope != "E1":
+        return (EXPAND_EXCLUDED, {}, {}, ()) if excluded & own_keys else (None, {}, {}, ())
     if not own:
         return EXPAND_OUT_OF_BOUND, {}, {}, ()
-    hist = _rows(list(history or ())) if history else None
+    if any(_special(c) for c, _ in own):
+        return EXPAND_SPECIAL, {}, {}, ()
     if not hist:
         return EXPAND_NO_HISTORY, {}, {}, ()
     names = []
-    for row in rows if isinstance(rows, list) else ():
-        name = row.get("current_package") if isinstance(row, Mapping) else row
+    for name in model_names:
         if not isinstance(name, str) or _key(name) not in named:
             return EXPAND_OUT_OF_BOUND, {}, {}, ()
         names.append(_key(name))
     chosen = set(names)
-    if not chosen or not {_key(c) for c, _ in own} <= chosen:
+    if not chosen or not own_keys <= chosen:
         return EXPAND_OUT_OF_BOUND, {}, {}, ()
     hist_keys = {_key(c) for c, _ in hist}
     candidates: list[tuple[set[str], str]] = []
@@ -428,17 +554,41 @@ def _check_packages(scope: str, rows: Any, item: PlanItem, named: Mapping[str, t
     basis = next((label for group, label in candidates if group == chosen), None)
     if basis is None:
         return EXPAND_MISMATCH, {}, {}, ()
-    order = [_key(c) for c, _ in own] + sorted(chosen - {_key(c) for c, _ in own})
-    value = [{"current_package": named[k][0], "gift_package": named[k][1]} for k in order]
+    if excluded & chosen:
+        return EXPAND_EXCLUDED, {}, {}, ()
+    # F6：展开只借当前包名，受赠包按本条优惠类型重定：赠送时长取「当前包_copy」；升级 / 特价取本条明确且唯一的受赠包。
+    own_gifts = {g for _, g in own}
+    value = [{"current_package": c, "gift_package": g} for c, g in own]
+    for key in sorted(chosen - own_keys):
+        current = named[key][0]
+        if item.benefit_type == GIFT_BENEFIT:
+            gift = f"{current}_copy"
+        elif len(own_gifts) == 1 and None not in own_gifts:
+            gift = next(iter(own_gifts))
+        else:
+            return EXPAND_GIFT, {}, {}, ()
+        value.append({"current_package": current, "gift_package": gift})
+    if any(_special(row["current_package"]) for row in value):
+        return EXPAND_SPECIAL, {}, {}, ()   # F5：最终行复核
     line = f"节目包按{basis}展开为 {len(value)} 行（申请写明其他包也适用）"
     changes = {} if len(value) == len(own) else {"packages": (value, f"申请写明其他包也适用，按{basis}展开")}
     return None, changes, {"packages": value}, (line,)
 
 
+def _tier_pairs(tiers: Any) -> tuple[tuple[int, int], ...]:
+    pairs = []
+    for tier in tiers if isinstance(tiers, list) else ():
+        r, g = _int_days(tier.get("recharge_days")), _int_days(tier.get("gift_days"))
+        if r is not None and g is not None:
+            pairs.append((r, g))
+    return tuple(pairs)
+
+
 def evaluate(reply: Any, plan: Plan | None, parsed: Parsed | None, text: str,
              history: Mapping[int, Sequence[Any] | None] | None = None) -> Expansion:
-    """reply 为模型输出 {"policies": {条目序号: {"package_scope": {"value", "quote"}, "packages": [...], "tiers": [...]}}}；
-    取不到时各条都按「没有说明」处理。history 为条目序号 → 同公司同类型最近一条「配置完成」政策的节目包行（现查）。"""
+    """reply 为模型输出 {"policies": {条目序号: {"package_scope": {"value", "quote"}, "packages": [...],
+    "missing_packages": [...], "tiers": [...]}}}；取不到时各条都按「没有说明」处理。
+    history 为条目序号 → 同公司同类型最近一条「配置完成」政策的节目包行（现查）。"""
     policies = reply.get("policies") if isinstance(reply, Mapping) else None
     policies = policies if isinstance(policies, Mapping) else {}
     named = named_packages(parsed)
@@ -455,32 +605,41 @@ def evaluate(reply: Any, plan: Plan | None, parsed: Parsed | None, text: str,
         scope_entry = entry.get("package_scope")
         value = scope_entry.get("value") if isinstance(scope_entry, Mapping) else None
         scope = value if value in SCOPES else None
-        scope_ok = scope == "none" or (scope is not None and quoted(scope_entry.get("quote"), text))
+        quote = scope_entry.get("quote") if isinstance(scope_entry, Mapping) else None
+        scope_ok = scope == "none" or (scope is not None and quoted(quote, text))
+        if scope_ok and scope in ("E1", "G", "O") and not other_packages_apply(quote):
+            scope_ok = False   # F3：引句须含触发它的范围用语，否则视同没说明
         any_scope = any_scope or (scope_ok and scope != "none")
         tiers_ok, block, changes, expect, lines = _check_tiers(entry.get("tiers"), item, text)
         missing = entry.get("missing_packages")
-        if block is None and isinstance(missing, list) and any(isinstance(m, str) and m.strip() for m in missing):
-            # 原文为本条写明、却不在本条节目包行里的包（模型列出）：少写行，转人工（合同 6.2「原文明确列出的包必须都在行里」）。
+        if block is None and (not isinstance(missing, list)
+                              or any(not isinstance(m, str) or m.strip() for m in missing)):
+            # 模型列出原文为本条写明却不在行里的包，或这一项不是列表（异常）：转人工。
             block = LISTED_MISSING
         if scope_ok and block is None:
-            reason, more, wanted, extra = _check_packages(scope, entry.get("packages"), item, named,
-                                                          (history or {}).get(index))
+            reason, more, wanted, extra = _check_packages(scope, entry, item, named, (history or {}).get(index))
             block = reason
             if reason is None:
                 changes, expect, lines = {**changes, **more}, {**expect, **wanted}, (*extra, *lines)
         out[index] = ItemExpansion(scope=scope, scope_ok=scope_ok, tiers_ok=tiers_ok, block=block,
                                    changes=changes if block is None else {},
-                                   expect=expect if block is None else {}, lines=lines if block is None else ())
+                                   expect=expect if block is None else {}, lines=lines if block is None else (),
+                                   tiers=_tier_pairs(entry.get("tiers")) if tiers_ok else ())
     return Expansion(out, any_scope)
 
 
+def _pair_keys(rows: Any) -> list[tuple[str, str | None]] | None:
+    got = _rows(rows)
+    return None if got is None else [(_key(c), _key(g) if g else None) for c, g in got]
+
+
 def _matches(item: PlanItem, expect: Mapping[str, Any]) -> bool:
-    """写回并重新核对后，拟写入值须等于期望值（节目包按当前包行比较）。"""
+    """写回并重新核对后，拟写入值须等于期望值（节目包按完整的（当前包，受赠包）对比较，修复轮 F6）。"""
     values = item.values or {}
     for name, want in expect.items():
         if name == "packages":
-            got = _rows(values.get("packages"))
-            if got is None or [_key(c) for c, _ in got] != [_key(row["current_package"]) for row in want]:
+            got = _pair_keys(values.get("packages"))
+            if got is None or got != _pair_keys(want):
                 return False
         elif values.get(name) != want:
             return False
@@ -511,12 +670,28 @@ def guard_plan(plan: Plan | None, parsed: Parsed | None, text: str,
         return None
 
 
+def _unclaimed(plan: Plan, parsed: Parsed | None, text: str, found: Mapping[int, ItemExpansion]) -> set[int]:
+    """修复轮 F2：整封原文抽出的充值时长，须被本封政策的充值档合起来覆盖。认领来源：校验通过的模型充值档；
+    模型没给或没通过的条目（含本来就不建的）按其草稿充值天数认领（这些条目本身不建或另行拦下）。返回没人认领的时长。"""
+    claimed: set[int] = set()
+    for item in plan.items:
+        check = found.get(item.draft_index) if item.draft_index is not None else None
+        if check is not None and check.tiers_ok and check.tiers:
+            claimed |= {r for r, _ in check.tiers}
+        else:
+            days = _day_value(item, parsed, "recharge_days")
+            if days is not None:
+                claimed.add(days)
+    return recharge_durations(text) - claimed
+
+
 def _guard(plan: Plan, parsed: Parsed | None, text: str, expansion: Expansion | None) -> Plan:
     scope = other_packages_apply(text)
     tiers = multi_tier(text)
     mismatches = fill_mismatches(plan.items, parsed)
     found = expansion.items if expansion is not None else {}
     any_scope = expansion is not None and expansion.any_scope
+    unclaimed = tiers and expansion is not None and bool(_unclaimed(plan, parsed, text, found))
     items = []
     for pos, item in enumerate(plan.items):
         if item.buildable or item.buildable_test:
@@ -529,6 +704,8 @@ def _guard(plan: Plan, parsed: Parsed | None, text: str, expansion: Expansion | 
             elif check.block is not None:
                 code = CODE_MULTI_TIER if "多档充值" in check.block else CODE_OTHER_PACKAGES
                 item = _block(item, check.block, "recharge_days" if code == CODE_MULTI_TIER else "packages", code)
+            elif unclaimed:
+                item = _block(item, TIER_UNCLAIMED, "recharge_days", CODE_MULTI_TIER)
             elif check.expect and not _matches(item, check.expect):
                 item = _block(item, EXPAND_REPLAN, "packages", CODE_OTHER_PACKAGES)
             elif pos in mismatches:
@@ -549,4 +726,6 @@ def blocked_reasons() -> Mapping[str, str]:
             "scope_manual": SCOPE_MANUAL, "expand_no_history": EXPAND_NO_HISTORY,
             "expand_out_of_bound": EXPAND_OUT_OF_BOUND, "expand_mismatch": EXPAND_MISMATCH,
             "tier_conflict": TIER_CONFLICT, "tier_split": TIER_SPLIT, "tier_mismatch": TIER_MISMATCH,
-            "tier_multiplier": TIER_MULTIPLIER, "expand_replan": EXPAND_REPLAN, "listed_missing": LISTED_MISSING}
+            "tier_multiplier": TIER_MULTIPLIER, "expand_replan": EXPAND_REPLAN, "listed_missing": LISTED_MISSING,
+            "tier_unclaimed": TIER_UNCLAIMED, "expand_excluded": EXPAND_EXCLUDED, "expand_special": EXPAND_SPECIAL,
+            "expand_gift": EXPAND_GIFT}

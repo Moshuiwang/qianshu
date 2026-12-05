@@ -57,8 +57,18 @@ def _scope(value, quote=""):
     return {"value": value, "quote": quote}
 
 
-def _guarded(text, items, reply, parsed, history=None):
+def _complete(reply):
+    """模型回复替身补上 missing_packages=[]（缺这一项本身按异常转人工，见 test_missing_packages_not_a_list_goes_to_manual）。"""
+    if not isinstance(reply, dict) or not isinstance(reply.get("policies"), dict):
+        return reply
+    policies = {key: ({"missing_packages": [], **entry} if isinstance(entry, dict) else entry)
+                for key, entry in reply["policies"].items()}
+    return {**reply, "policies": policies}
+
+
+def _guarded(text, items, reply, parsed, history=None, *, raw=False):
     plan = Plan(tuple(items))
+    reply = reply if raw else _complete(reply)
     expansion = G.evaluate(reply, plan, parsed, text, history or {}) if reply is not None else None
     return G.guard_plan(plan, parsed, text, expansion), expansion
 
@@ -89,13 +99,14 @@ def test_misblock_separate_single_tier_policies_built():
 
 
 def test_misblock_listed_after_any_package_built_without_expansion():
-    items = [_item(0, ["XA_Alpha"]), _item(1, ["XA_Beta"])]
+    """「任意包」后已列包、本条行都在：照建不展开（修复轮 F3 起列出的包须都在本条行里）。"""
+    items = [_item(0, ["XA_Alpha", "XA_Beta"])]
     entry = {"package_scope": _scope("G", "续费任意包（XA_Alpha、XA_Beta 均可）"),
              "packages": [{"current_package": "XA_Gamma"}], "tiers": [_tier(30, 30, "充一个月送一个月")]}
-    plan, expansion = _guarded(MISBLOCK_LISTED, items, {"policies": {"0": entry, "1": entry}},
-                               _parsed(["XA_Alpha"], ["XA_Beta"]))
+    plan, expansion = _guarded(MISBLOCK_LISTED, items, {"policies": {"0": entry}}, _parsed(["XA_Alpha", "XA_Beta"]))
     assert all(i.buildable for i in plan.items)
-    assert not expansion.items[0].changes and plan.items[0].values["packages"] == [_row("XA_Alpha")]
+    assert not expansion.items[0].changes
+    assert plan.items[0].values["packages"] == [_row("XA_Alpha"), _row("XA_Beta")]
 
 
 def test_misblock_scope_word_about_users_built():
@@ -341,7 +352,7 @@ class ExpandFiller:
 
     def expand(self, payload):
         self.requests.append(json.loads(json.dumps(payload, ensure_ascii=False)))
-        return self.reply
+        return _complete(self.reply)
 
 
 class ExpandFlow(FakeFlow):
@@ -526,11 +537,224 @@ def test_adapter_history_packages_only_forwards_read(tmp_path):
 
 def test_package_written_for_item_but_missing_from_rows_goes_to_manual():
     """原文为本条写了另一个包（如充甲包、看乙包），解析只取了一行：模型列出缺的包即转人工，不按少写的行建。"""
-    text = "充值两个月 XA_Alpha，看两个月 XA_Beta。充一个月送一个月，充一周送一周。"
-    reply = {"policies": {"0": {"package_scope": _scope("none"), "missing_packages": ["XA_Alpha"],
+    text = "所有节目包用户：充值两个月 XA_Alpha，看两个月 XA_Beta。"
+    reply = {"policies": {"0": {"package_scope": _scope("O", "所有节目包用户"), "missing_packages": ["XA_Alpha"],
                                 "tiers": [_tier(60, 60, "充值两个月 XA_Alpha，看两个月")]}}}
     plan, _ = _guarded(text, [_item(0, ["XA_Beta"], 60, 60)], reply, _parsed(["XA_Beta"]))
     assert plan.items[0].reason == G.LISTED_MISSING
     reply["policies"]["0"]["missing_packages"] = []
     plan, _ = _guarded(text, [_item(0, ["XA_Beta"], 60, 60)], reply, _parsed(["XA_Beta"]))
     assert plan.items[0].buildable
+
+
+# ---------------------------------------------------------------- 修复轮（PR #272 审核第 1 轮）：F1–F7，全部合成写法
+
+def _parsed_rows(*row_lists, companies=None):
+    """Parsed 替身：每条草稿的节目包行为 (当前包, 受赠包) 列表；companies 给出各条草稿的「公司」值。"""
+    export = {"drafts": [{"field_results": {"packages": {"source": "查表派生"}}} for _ in row_lists]}
+    drafts = tuple(SimpleNamespace(policy=SimpleNamespace(draft=SimpleNamespace(
+        packages=SimpleNamespace(value=[SimpleNamespace(current_package=c, gift_package=g) for c, g in rows]),
+        company=SimpleNamespace(value=(companies or {}).get(i)))), export=export)
+        for i, rows in enumerate(row_lists))
+    return Parsed(drafts)
+
+
+# F1：多档引句须独立证明赠送天数（按次数计，不让充值数兼作赠送数；混入别档时长即无效）
+
+def test_f1_gift_days_cannot_reuse_recharge_days():
+    text = "充值一个月赠送一个月，充值一周赠送三天。"
+    reply = _tiers(_tier(30, 30, "充值一个月赠送一个月"), _tier(7, 7, "充值一周赠送三天"))
+    plan, _ = _guarded(text, [_item(0, ["XA_Alpha"], 7, 7)], reply, _parsed(["XA_Alpha"]))
+    assert not plan.items[0].buildable and plan.items[0].reason == G.MULTI_TIER
+
+
+def test_f1_recharge_only_quote_does_not_prove_tier():
+    text = "充值一个月赠送一个月，充值一周赠送一周。"
+    reply = _tiers(_tier(30, 30, "充值一个月赠送一个月"), _tier(7, 7, "充值一周"))
+    plan, _ = _guarded(text, [_item(0, ["XA_Alpha"], 7, 7)], reply, _parsed(["XA_Alpha"]))
+    assert not plan.items[0].buildable and plan.items[0].reason == G.MULTI_TIER
+
+
+def test_f1_unequal_tiers_reported_as_equal_not_built():
+    text = "充7天送1天，充30天送2天。"
+    reply = _tiers(_tier(7, 7, "充7天送1天"), _tier(30, 30, "充30天送2天"))
+    plan, _ = _guarded(text, [_item(0, ["XA_Alpha"], 7, 7)], reply, _parsed(["XA_Alpha"]))
+    assert not plan.items[0].buildable and plan.items[0].reason == G.MULTI_TIER
+
+
+def test_f1_tier_quote_counting_rules():
+    assert G.tier_quoted("充值一个月赠送一个月", 30, 30)
+    assert G.tier_quoted("充1个月看2个月", 30, 30)              # 写出总可看时长 r+g
+    assert not G.tier_quoted("充值一周赠送三天", 7, 7)
+    assert not G.tier_quoted("充值一个月赠送一个月，充值一周赠送一周", 30, 30)   # 混入别档时长
+    assert G.quote_durations("充值一周赠送二十三天") == [7, 23]
+
+
+# F2：整封原文的充值时长须被本封政策的充值档合起来覆盖
+
+def test_f2_omitted_tier_blocks_letter():
+    text = "充7天送7天，充30天送5天。"
+    reply = _tiers(_tier(7, 7, "充7天送7天"))
+    plan, _ = _guarded(text, [_item(0, ["XA_Alpha"], 7, 7)], reply, _parsed(["XA_Alpha"]))
+    assert not plan.items[0].buildable and plan.items[0].reason == G.TIER_UNCLAIMED
+
+
+def test_f2_single_tier_policies_covering_together_pass():
+    text = "政策一：甲包充7天送7天。政策二：乙包充30天送5天。"
+    items = [_item(0, ["XA_Alpha"], 7, 7), _item(1, ["XA_Beta"], 30, 5)]
+    reply = {"policies": {"0": {"package_scope": _scope("none"), "tiers": [_tier(7, 7, "充7天送7天")]},
+                          "1": {"package_scope": _scope("none"), "tiers": [_tier(30, 5, "充30天送5天")]}}}
+    plan, _ = _guarded(text, items, reply, _parsed(["XA_Alpha"], ["XA_Beta"]))
+    assert [i.buildable for i in plan.items] == [True, True]
+
+
+def test_f2_day_range_is_not_an_unclaimed_tier():
+    assert G.recharge_durations(MISBLOCK_RANGE) == {30}
+
+
+# F3：G 少写行、missing_packages 异常、范围引句须含范围用语
+
+G_TEXT = "续费任意包（XA_Alpha、XA_Beta）均适用，充一个月送一个月。"
+
+
+def test_f3_listed_package_missing_from_rows_goes_to_manual():
+    entry = {"package_scope": _scope("G", "续费任意包（XA_Alpha、XA_Beta）均适用"),
+             "packages": [{"current_package": "XA_Alpha"}, {"current_package": "XA_Beta"}],
+             "missing_packages": [], "tiers": [_tier(30, 30, "充一个月送一个月")]}
+    plan, _ = _guarded(G_TEXT, [_item(0, ["XA_Alpha"])], {"policies": {"0": entry}}, _parsed(["XA_Alpha"]))
+    assert not plan.items[0].buildable and plan.items[0].reason == G.LISTED_MISSING
+
+
+def test_missing_packages_not_a_list_goes_to_manual():
+    for missing in ("无", None, {"XA_Beta": 1}):
+        entry = {"package_scope": _scope("none"), "missing_packages": missing,
+                 "tiers": [_tier(30, 30, "充一个月送一个月")]}
+        if missing is None:
+            entry.pop("missing_packages")
+        plan, _ = _guarded(MISBLOCK_USERS, [_item(0, ["XA_Alpha"])],
+                           {"policies": {"0": {**entry, "package_scope": _scope("O", "所有节目包用户均罚停三至六个月")}}},
+                           _parsed(["XA_Alpha"]), raw=True)
+        assert plan.items[0].reason == G.LISTED_MISSING, missing
+
+
+def test_f3_scope_quote_must_contain_scope_phrase():
+    text = "所有节目包用户均罚停三至六个月，本政策 XA_Alpha 用户充一个月送一个月。"
+    reply = {"policies": {"0": {"package_scope": _scope("O", "政策"), "tiers": [_tier(30, 30, "充一个月送一个月")]}}}
+    plan, expansion = _guarded(text, [_item(0, ["XA_Alpha"])], reply, _parsed(["XA_Alpha"]))
+    assert not expansion.items[0].scope_ok
+    assert not plan.items[0].buildable and plan.items[0].reason == G.OTHER_PACKAGES
+
+
+# F4：范围引句里的排除写法
+
+EXCL_TEXT = ("政策 1：XA_Alpha 用户充一个月送一个月，其他包亦适用，但不含 XA_Beta。"
+             "政策 2：XA_Beta 用户充一个月送一个月。")
+
+
+def _excl_reply(quote, rows):
+    return {"policies": {"0": {"package_scope": _scope("E1", quote),
+                               "packages": [{"current_package": r} for r in rows],
+                               "tiers": [_tier(30, 30, "充一个月送一个月")]}}}
+
+
+def test_f4_excluded_package_not_written_by_union():
+    reply = _excl_reply("XA_Alpha 用户充一个月送一个月，其他包亦适用，但不含 XA_Beta", ["XA_Alpha", "XA_Beta"])
+    plan, expansion = _guarded(EXCL_TEXT, [_item(0, ["XA_Alpha"]), _item(1, ["XA_Beta"])], reply,
+                               _parsed(["XA_Alpha"], ["XA_Beta"]), {0: [_row("XA_Alpha")]})
+    assert expansion.items[0].block == G.EXPAND_EXCLUDED and not plan.items[0].buildable
+
+
+def test_f4_unverifiable_exclusion_goes_to_manual():
+    text = EXCL_TEXT.replace("但不含 XA_Beta", "但不含 XA_Zeta")
+    reply = _excl_reply("其他包亦适用，但不含 XA_Zeta", ["XA_Alpha"])
+    _, expansion = _guarded(text, [_item(0, ["XA_Alpha"]), _item(1, ["XA_Beta"])], reply,
+                            _parsed(["XA_Alpha"], ["XA_Beta"]), {0: [_row("XA_Alpha")]})
+    assert expansion.items[0].block == G.EXPAND_EXCLUDED
+
+
+def test_f4_exclusion_segments():
+    assert G.excluded_segments("其他包亦适用，但不含 XA_Beta") == [" XA_Beta"]
+    assert G.excluded_segments("除 XA_Beta 以外其他包均可")[0].strip().startswith("XA_Beta")
+    assert G.excluded_segments("解除限制后其他包均可") == []
+
+
+# F5：专用包不经别的政策混进展开
+
+SPECIAL_TEXT = "政策 1：XA_Alpha 用户充一个月送一个月，用户充其他包亦享受本政策。政策 2：XA_Free 用户充一个月送一个月。"
+
+
+def test_f5_special_package_not_in_named_union():
+    parsed = _parsed(["XA_Alpha"], ["XA_Free"])
+    assert set(G.named_packages(parsed)) == {"xa_alpha"}
+    reply = {"policies": {"0": {"package_scope": _scope("E1", "用户充其他包亦享受本政策"),
+                                "packages": [{"current_package": "XA_Alpha"}, {"current_package": "XA_Free"}],
+                                "tiers": [_tier(30, 30, "充一个月送一个月")]}}}
+    plan, expansion = _guarded(SPECIAL_TEXT, [_item(0, ["XA_Alpha"]), _item(1, ["XA_Free"])], reply, parsed,
+                               {0: [_row("XA_Alpha")]})
+    assert expansion.items[0].block is not None and not plan.items[0].buildable
+
+
+def test_f5_own_special_row_goes_to_manual():
+    reply = {"policies": {"0": {"package_scope": _scope("E1", "用户充其他包亦享受本政策"),
+                                "packages": [{"current_package": "XA_Free"}, {"current_package": "XA_Alpha"}],
+                                "tiers": [_tier(30, 30, "充一个月送一个月")]}}}
+    _, expansion = _guarded(SPECIAL_TEXT, [_item(0, ["XA_Free"]), _item(1, ["XA_Alpha"])], reply,
+                            _parsed(["XA_Free"], ["XA_Alpha"]), {0: [_row("XA_Alpha")]})
+    assert expansion.items[0].block == G.EXPAND_SPECIAL
+
+
+# F6：展开只借当前包名，受赠包按本条优惠类型重定；重新核对比较完整的包对
+
+GIFT_TEXT = "政策 1：XA_Alpha 用户充一个月送一个月，用户充其他包亦享受本政策。政策 2：XA_Beta 用户充一个月升级。"
+GIFT_REPLY = {"policies": {"0": {"package_scope": _scope("E1", "用户充其他包亦享受本政策"),
+                                 "packages": [{"current_package": "XA_Alpha"}, {"current_package": "XA_Beta"}],
+                                 "tiers": [_tier(30, 30, "充一个月送一个月")]}}}
+
+
+def test_f6_gift_duration_expansion_uses_own_copy_not_borrowed_gift():
+    parsed = _parsed_rows([("XA_Alpha", "XA_Alpha_copy")], [("XA_Beta", "XA_Gamma_copy")])
+    items = [_item(0, ["XA_Alpha"]), _item(1, ["XA_Beta"], benefit="升级权益")]
+    _, expansion = _guarded(GIFT_TEXT, items, GIFT_REPLY, parsed, {0: [_row("XA_Alpha")]})
+    assert expansion.items[0].expect["packages"] == [_row("XA_Alpha"), _row("XA_Beta")]
+
+
+def test_f6_replan_compares_full_pairs():
+    parsed = _parsed_rows([("XA_Alpha", "XA_Alpha_copy")], [("XA_Beta", "XA_Gamma_copy")])
+    items = [_item(0, ["XA_Alpha"]), _item(1, ["XA_Beta"], benefit="升级权益")]
+    _, expansion = _guarded(GIFT_TEXT, items, GIFT_REPLY, parsed, {0: [_row("XA_Alpha")]})
+    done = dataclasses.replace(items[0], values={**items[0].values, "packages": [
+        _row("XA_Alpha"), _row("XA_Beta", "XA_Gamma_copy")]})
+    plan = G.guard_plan(Plan((done, items[1])), parsed, GIFT_TEXT, expansion)
+    assert plan.items[0].reason == G.EXPAND_REPLAN
+    good = dataclasses.replace(done, values={**done.values, "packages": [_row("XA_Alpha"), _row("XA_Beta")]})
+    assert G.guard_plan(Plan((good, items[1])), parsed, GIFT_TEXT, expansion).items[0].buildable
+
+
+def test_f6_upgrade_expansion_needs_unique_own_gift():
+    parsed = _parsed_rows([("XA_Alpha", "XA_Up_copy"), ("XA_Delta", "XA_Other_copy")], [("XA_Beta", "XA_Beta_copy")])
+    item = _item(0, ["XA_Alpha"], benefit="升级权益")
+    item = dataclasses.replace(item, values={**item.values, "packages": [
+        _row("XA_Alpha", "XA_Up_copy"), _row("XA_Delta", "XA_Other_copy")]})
+    reply = {"policies": {"0": {**GIFT_REPLY["policies"]["0"], "packages": [
+        {"current_package": "XA_Alpha"}, {"current_package": "XA_Delta"}, {"current_package": "XA_Beta"}]}}}
+    _, expansion = _guarded(GIFT_TEXT, [item], reply, parsed, {0: [_row("XA_Alpha")]})
+    assert expansion.items[0].block == G.EXPAND_GIFT
+
+
+# F7：历史查询按本条草稿查实的公司缓存
+
+def test_f7_history_cache_keyed_by_draft_company():
+    calls = []
+
+    def lookup(item, country, today):
+        company = parsed.drafts[item.draft_index].policy.draft.company.value
+        calls.append(company)
+        return [_row(f"XA_{company}")]
+
+    parsed = _parsed_rows([("XA_Alpha", None)], [("XA_Beta", None)], [("XA_Gamma", None)],
+                          companies={0: "Jia", 1: "Yi", 2: "Jia"})
+    engine = SimpleNamespace(mingdao=SimpleNamespace(history_packages=lookup))
+    items = [_item(i, ["XA_Alpha"]) for i in range(3)]       # 三条的整封国家、政策类型、优惠类型都相同
+    out = FL._history_packages(engine, items, parsed, T0.date())
+    assert out[0] == [_row("XA_Jia")] and out[1] == [_row("XA_Yi")] and out[2] == [_row("XA_Jia")]
+    assert calls == ["Jia", "Yi"]

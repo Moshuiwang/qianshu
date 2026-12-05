@@ -332,20 +332,27 @@ def run_expansion(engine: Any, text: str, parsed: Any, plan: Any, today: Any):
 def _history_packages(engine: Any, targets, parsed, today: Any) -> dict[int, Any]:
     """只读现查同公司同类型最近一条「配置完成」政策的节目包行（明道云端口的 history_packages(item, country, today)，
     没有则空）。today 为本次判定日：只取判定日之前创建的历史政策（演练档为同意回复日，正式档为当天）。
-    同公司、同政策类型、同优惠类型只查一次；读取出错按查不到处理（E1 展开即不建）。"""
+    缓存键为本条草稿查实的公司（草稿「公司」值，不是整封的国家）+ 政策类型 + 优惠类型 + 判定日（修复轮 F7）；
+    草稿公司取不到时不缓存、逐条查。读取出错按查不到处理（E1 展开即不建）。"""
+    from .guard import _draft_value
     lookup = getattr(engine.mingdao, "history_packages", None)
     if lookup is None:
         return {}
     cache: dict[tuple, Any] = {}
     out: dict[int, Any] = {}
     for item in targets:
-        key = (item.company, item.policy_type, item.benefit_type)
-        if key not in cache:
+        company = _draft_value(parsed, item.draft_index, "company")
+        key = (company, item.policy_type, item.benefit_type, today) if isinstance(company, str) and company else None
+        if key is None or key not in cache:
             try:
-                cache[key] = lookup(item, getattr(parsed, "country", None), today)
+                found = lookup(item, getattr(parsed, "country", None), today)
             except Exception:
                 _LOG.warning("approval_history_packages_failed count=1")
-                cache[key] = None
+                found = None
+            if key is None:
+                out[item.draft_index] = found
+                continue
+            cache[key] = found
         out[item.draft_index] = cache[key]
     return out
 
