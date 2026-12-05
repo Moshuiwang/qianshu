@@ -1020,20 +1020,23 @@ class Lookup:
         self.api, self.config, self.web, self.cache = api, config, web, cache
         self._web_rows = {}
         self._history = {}
-        self._dedup = {}
         self._schema = None
         self._templates = {}
         self._relations = {}
         self._country = {}   # 0.7.0（G714）：公司行 ID（小写）→（公司表本公司行, 同 COUNTRY_ID 各行）
 
     def _list(self, view, control, value):
+        return self._query(view, [_condition(control, "eq", value)])
+
+    def _query(self, view, conditions):
+        """官方接口按视图 + 筛选条件（AND）读全部分页；读失败或分页信号不全抛 Stop。"""
         api = self.api
-        condition = {"type": "condition", "field": control, "operator": "eq", "value": value}
+        O.require(conditions and all(isinstance(c, dict) for c in conditions), "历史政策查询条件无效")
         url = api.origin + api.config["search"]["path"]
 
         def fetch(page):
             body = {"viewId": view, "pageSize": api.page_size, "pageIndex": page,
-                    "filter": {"type": "group", "logic": "AND", "children": [condition]}}
+                    "filter": {"type": "group", "logic": "AND", "children": list(conditions)}}
             with api.client.stream("POST", url, json=body, follow_redirects=False, headers=api._headers) as response:
                 raw = bytearray()
                 for chunk in response.iter_bytes():
@@ -1235,23 +1238,11 @@ class Lookup:
         return O.compact([{"sid": rows[0]["rowid"]}])
 
     def company(self, name, lookup_value, company_name, company_control, history):
-        """公司与公司ID取自公司表现查；政策表查找字段「公司名称」等于 lookup_value 的历史政策按公司关联筛出本公司，
-        只用于照抄来源、节目包复用和同标签查重，并核对公司ID一致。"""
-        if lookup_value not in self._history:
-            self._history[lookup_value] = self._list(history["view"], history["company_name_control"], lookup_value)
-        rows = self._history[lookup_value]
+        """公司与公司ID取自公司表现查；政策表查找字段「公司名称」等于 lookup_value 且公司关联等于本公司的历史政策
+        （080 #259：按公司关联筛选直接查，不再逐行读关联），只用于照抄来源、节目包复用和同标签查重，并核对公司ID一致。"""
         sid, company_id = self.web_company(lookup_value, company_name)
-        own = []
-        for row in rows:
-            # 只有空串、0、[] 才算明确无公司；缺失或 null 先显式读，读不完整即不建。
-            try:
-                items = self.relation_items(row["rowId"], row.get(company_control), company_control)
-            except O.OutletConflict:
-                raise
-            except Exception:
-                raise Missing("历史政策公司关联读取未确认") from None
-            if [s.lower() for s, _ in items] == [sid.lower()]:
-                own.append(row)
+        own = self._own_rows(history["view"], history["company_name_control"], lookup_value, company_control, sid,
+                             "历史政策公司关联读取未确认")
         everything = sorted(own, key=self.created, reverse=True)
         # #225 清单 + 审核 #3：照抄来源、节目包复用与公司ID只取状态正面确认为「已配置」及其后的历史政策；
         # 状态按选项 key / 显示文本经 status_map 解码，缺失、解码不了或不在登记集合内的一律不作来源。
@@ -1276,7 +1267,7 @@ class Lookup:
         同一真实国家下各公司取值不同，不能直接拿来判同国；COUNTRY_ID 也有非真实国家的分组（如总部类主体）
         和已删除主体，所以另要求本公司与他公司的中文名都以本封国家的查找值开头，不满足的他公司不作来源。
         映射取不到（本公司未经公司表现查、查找值缺失）返回空列表，调用方按「本公司缺该类型历史政策」交人工。
-        他公司政策按政策表「公司名称」等于其中文名读取，再按公司关联只留该公司；读取问题照常抛出（不建）。"""
+        他公司政策按政策表「公司名称」等于其中文名且公司关联等于该公司筛选读取（080 #259）；读取问题照常抛出（不建）。"""
         own = self._country.get(str(context.company).lower())
         prefix = context.lookup_value
         if own is None or not O.receipt(prefix):
@@ -1296,20 +1287,9 @@ class Lookup:
                 continue
             if not (isinstance(name, str) and name.startswith(prefix)):
                 continue
-            if name not in self._history:
-                self._history[name] = self._list(history["view"], history["company_name_control"], name)
-            rows = []
-            for policy in self._history[name]:
-                try:
-                    items = self.relation_items(policy["rowId"], policy.get(context.company_control),
-                                                context.company_control)
-                except O.OutletConflict:
-                    raise
-                except Exception:
-                    raise Missing("历史政策公司关联读取未确认") from None
-                if [s.lower() for s, _ in items] == [sid.lower()] and \
-                        history_status(policy.get(status), status_map) in configured:
-                    rows.append(policy)
+            rows = [policy for policy in self._own_rows(history["view"], history["company_name_control"], name,
+                                                        context.company_control, sid, "历史政策公司关联读取未确认")
+                    if history_status(policy.get(status), status_map) in configured]
             found.extend((policy, name) for policy in sorted(rows, key=self.created, reverse=True))
         return found
 
@@ -1323,39 +1303,35 @@ class Lookup:
             raise Missing(FALLBACK_OWN_NAME_MISSING)
         return value
 
+    def _own_rows(self, view, name_control, value, company_control, sid, reason):
+        """080（#259）：按「公司名称」等于 value 且公司关联等于 sid 筛选读该视图全部记录（替代逐行读公司关联），
+        按 (视图, value, sid) 缓存。返回行再按单元格自检（`_own`）：明确只关联本公司或单元格没随列表返回（null）的留下，
+        关联了多家的剔除（与原「关联恰为本公司」口径一致），与筛选矛盾的抛 Missing(reason)。读失败、分页不全照旧抛 Stop。"""
+        O.require(O.receipt(sid), reason, Missing)
+        key = (view, value, sid.lower())
+        if key not in self._history:
+            self._history[key] = self._query(view, [_condition(name_control, "eq", value),
+                                                    _condition(company_control, "eq", sid)])
+        return [row for row in self._history[key] if _own(row, company_control, sid, reason)]
+
     def dedup_rows(self, context):
         """0.7.0（#251）同标签查重用的同公司政策：history 视图所得的 all_rows，并上 official.search.view_ids
-        各视图按「公司名称」控件筛选所得（覆盖「新建」「待审批」等未终结状态），按 rowId 去重，再按公司关联只留本公司。
-        按公司缓存（与 _history 同口径）；任一视图读取失败、分页不全或公司关联读不到，即「同标签查重未确认」。"""
+        各视图按「公司名称」+ 公司关联筛选所得（覆盖「新建」「待审批」等未终结状态；080 #259 起不再逐行读关联），
+        按 rowId 去重。按公司缓存；任一视图读取失败、分页不全或返回行与筛选矛盾，即「同标签查重未确认」。"""
         rows = {row["rowId"].lower(): row for row in context.all_rows or context.rows}
         if context.lookup_value is None:
             return list(rows.values())
         history = self.config["flow"]["history"]
-        key = context.lookup_value
-        if key not in self._dedup:
-            fetched = []
-            try:
-                for view in self.config["official"]["search"]["view_ids"]:
-                    fetched.extend(self._list(view, history["company_name_control"], key))
-            except O.OutletConflict:
-                raise
-            except Exception:
-                raise Missing(SAME_TAG_UNCONFIRMED) from None
-            self._dedup[key] = fetched
-        for row in self._dedup[key]:
-            row_id = row.get("rowId")
-            if not O.receipt(row_id):
-                raise Missing(SAME_TAG_UNCONFIRMED)
-            if row_id.lower() in rows:
-                continue
-            try:
-                items = self.relation_items(row_id, row.get(context.company_control), context.company_control)
-            except O.OutletConflict:
-                raise
-            except Exception:
-                raise Missing(SAME_TAG_UNCONFIRMED) from None
-            if [s.lower() for s, _ in items] == [context.company.lower()]:
-                rows[row_id.lower()] = row
+        try:
+            fetched = [row for view in self.config["official"]["search"]["view_ids"]
+                       for row in self._own_rows(view, history["company_name_control"], context.lookup_value,
+                                                 context.company_control, context.company, SAME_TAG_UNCONFIRMED)]
+        except O.OutletConflict:
+            raise
+        except Exception:
+            raise Missing(SAME_TAG_UNCONFIRMED) from None
+        for row in fetched:
+            rows.setdefault(row["rowId"].lower(), row)
         return list(rows.values())
 
     @staticmethod
@@ -1426,10 +1402,43 @@ class Lookup:
 
     def same_tag(self, context, control, tag_ids, start_control, end_control):
         """同公司现有政策里关联了本条任一标签的，返回 [(记录 ID, 开始日期, 结束日期)]；日期读不到为 None。
-        关联控件没随列表返回或为 null 时显式读关联行；读不到、计数不符或格式异常即「同标签查重未确认」。"""
+
+        080（#259）：history 视图与 official.search.view_ids 各视图按「公司名称」+ 公司关联 eq 本公司 + 标签关联 in
+        本条标签筛选直接查，不再逐行读标签关联。命中须落在同公司政策（`dedup_rows`）之内、且标签单元格不是明确为空，
+        否则视为筛选结果异常；任一读失败、分页不全或结果异常即「同标签查重未确认」。本条没有标签直接返回空（不发 in []）。
+        没有「公司名称」筛选值（lookup_value 为 None）的旧口径仍逐行读关联。"""
         wanted = {sid.lower() for sid in tag_ids}
         if not wanted:
             return []
+        if context.lookup_value is None:
+            return self._same_tag_by_rows(context, control, wanted, start_control, end_control)
+        own = {row["rowId"].lower(): index for index, row in enumerate(self.dedup_rows(context))}
+        history = self.config["flow"]["history"]
+        views = dict.fromkeys([history["view"], *self.config["official"]["search"]["view_ids"]])
+        values = sorted(dict((sid.lower(), sid) for sid in tag_ids).values(), key=str.lower)
+        hits = {}
+        try:
+            for view in views:
+                key = ("same_tag", view, context.lookup_value, context.company.lower(), tuple(v.lower() for v in values))
+                if key not in self._history:
+                    self._history[key] = self._query(view, [
+                        _condition(history["company_name_control"], "eq", context.lookup_value),
+                        _condition(context.company_control, "eq", context.company),
+                        _condition(control, "in", list(values))])
+                for row in self._history[key]:
+                    row_id = row.get("rowId")
+                    O.require(O.receipt(row_id) and row_id.lower() in own, SAME_TAG_UNCONFIRMED)
+                    O.require(row.get(control) not in ("", 0, []), SAME_TAG_UNCONFIRMED)
+                    if row_id.lower() not in hits:
+                        hits[row_id.lower()] = (row_id, _day(row.get(start_control)), _day(row.get(end_control)))
+        except O.OutletConflict:
+            raise
+        except Exception:
+            raise Missing(SAME_TAG_UNCONFIRMED) from None
+        return [hits[key] for key in sorted(hits, key=own.get)]   # 与逐行读时同序（dedup_rows 顺序）
+
+    def _same_tag_by_rows(self, context, control, wanted, start_control, end_control):
+        """旧口径（无「公司名称」筛选值）：逐行读标签关联。"""
         hits = []
         for row in self.dedup_rows(context):
             value = row.get(control)
@@ -1448,6 +1457,33 @@ class Lookup:
             if ids & wanted:
                 hits.append((row["rowId"], _day(row.get(start_control)), _day(row.get(end_control))))
         return hits
+
+
+def _condition(field, operator, value):
+    return {"type": "condition", "field": field, "operator": operator, "value": value}
+
+
+def _own(row, control, sid, reason):
+    """按公司关联筛选返回的一行是否「只关联本公司」（不发请求）：单元格为 null / 缺失（列表接口不带关联）信筛选；
+    计数 1 或明细恰为本公司为是；计数或明细多于 1 家且含本公司为否（原口径要求恰为本公司）；
+    明确为空、明细不含本公司或格式读不懂，与筛选矛盾，抛 Missing(reason)。"""
+    if not (isinstance(row, dict) and O.receipt(row.get("rowId"))):
+        raise Missing(reason)
+    cell = row.get(control)
+    if cell is None:
+        return True
+    if type(cell) is int and cell > 0:
+        return cell == 1
+    try:
+        if isinstance(cell, str) and cell.startswith("["):
+            cell = O.decode(cell)
+        O.require(isinstance(cell, list) and cell and all(isinstance(e, dict) for e in cell), reason)
+        ids = [str(e.get("sid", e.get("rowid", e.get("rowId")))).lower() for e in cell]
+    except Exception:
+        raise Missing(reason) from None
+    if sid.lower() not in ids:
+        raise Missing(reason)
+    return ids == [sid.lower()]
 
 
 def _day(value):
