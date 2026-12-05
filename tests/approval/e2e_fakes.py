@@ -33,9 +33,12 @@ COOKIE = "synthetic-session-cookie-0003"
 OFFICIAL_TOKEN = "synthetic-official-token-0004"
 
 
-def policy_block(n: int, tag: str) -> str:
+DEFAULT_CONTENT = "充值 30 天送 3 天"
+
+
+def policy_block(n: int, tag: str, content: str = DEFAULT_CONTENT) -> str:
     return (f"政策 {n}\n活动周期：2026-06-01 至 2026-06-30\n每个标签的用户数：100\n"
-            f"政策内容：充值 30 天送 3 天\n使用场景：合成场景\n标签名称：{tag}\n")
+            f"政策内容：{content}\n使用场景：合成场景\n标签名称：{tag}\n")
 
 
 @dataclass
@@ -48,6 +51,8 @@ class Spec:
     # 0.6.4：解析侧判为不确定的字段（真实校验下 _precheck 拦）及其候选值。
     uncertain: tuple[str, ...] = ()
     candidates: dict = field(default_factory=dict)
+    # 0.8.0（#259 S-1-6）：本条「政策内容」原文（默认单档单包）。
+    content: str = DEFAULT_CONTENT
 
 
 class _Field:
@@ -387,9 +392,9 @@ class E2E:
             engine.run_once()
         return engine
 
-    def application(self, mid: str, specs: list[Spec], when: datetime = T0) -> str:
-        tags = [spec.name for spec in specs]
-        text = "合成申请\n" + "".join(policy_block(i + 1, tag) for i, tag in enumerate(tags))
+    def application(self, mid: str, specs: list[Spec], when: datetime = T0, preamble: str = "") -> str:
+        text = "合成申请\n" + (preamble + "\n" if preamble else "") + "".join(
+            policy_block(i + 1, spec.name, spec.content) for i, spec in enumerate(specs))
         self.pipeline.specs[text] = specs
         self.mail.application(mid, text, when=when)
         return text

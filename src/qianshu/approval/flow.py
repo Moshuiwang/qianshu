@@ -23,6 +23,7 @@ from ..config import ApprovalSettings
 from ..mail.imap import MailError, MailUnavailable
 from ..mail.message import request_text
 from . import drill
+from .guard import guard_plan
 from .judge import contains_original, judge_reply
 from .ledger import HeaderRow, Ledger
 from .mailbox import sync_index
@@ -401,7 +402,7 @@ class Engine:
         else:
             plan = self.plan(parsed, today)
             parsed, plan = self.fill(text, parsed, plan, today)
-            plan = with_hints(plan, parsed)
+            plan = guard_plan(with_hints(plan, parsed), parsed, text)
             if plan is None:
                 self.report(NotBuilt(reply, app_id, ((WHOLE, "建单前置核对异常"),), authored))
             else:
