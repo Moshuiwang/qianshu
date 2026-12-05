@@ -468,6 +468,29 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None, *, build: Callable[..., tuple[Any, Any]] | None = None,
          wait: Callable[[float], Any] = time.sleep) -> int:
+    """一次性命令：退出时撤掉本命令装的日志处理器，还原根日志器原有处理器与级别（不影响同进程其他调用方）。"""
+    import logging
+
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    try:
+        return _main(argv, build=build, wait=wait)
+    finally:
+        for handler in list(root.handlers):
+            if handler not in handlers:
+                root.removeHandler(handler)
+                try:
+                    handler.close()
+                except Exception:
+                    pass
+        for handler in handlers:
+            if handler not in root.handlers:
+                root.addHandler(handler)
+        root.setLevel(level)
+
+
+def _main(argv: list[str] | None, *, build: Callable[..., tuple[Any, Any]] | None,
+          wait: Callable[[float], Any]) -> int:
     from .service import read_business
 
     parser = _parser()

@@ -75,6 +75,34 @@ def _run(world: World, *, until=UNTIL, newest=10, first=None, budget=1000.0, tok
                            meter=meter)
 
 
+@pytest.fixture(autouse=True)
+def restore_root_logging():
+    """drill_once.main 会调用 setup_logging（basicConfig force=True）；每条用例后还原根日志器，避免污染后续用例。"""
+    import logging
+
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    yield
+    for handler in list(root.handlers):
+        if handler not in handlers:
+            root.removeHandler(handler)
+    for handler in handlers:
+        if handler not in root.handlers:
+            root.addHandler(handler)
+    root.setLevel(level)
+
+
+def test_main_restores_root_logging(tmp_path):
+    import logging
+
+    root = logging.getLogger()
+    before = list(root.handlers)
+    approval, env, mingdao = _files(tmp_path)
+    D.main(_argv(approval, env, mingdao, tmp_path / "copy.sqlite3", tmp_path / "out")[1:],
+           build=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("合成装配失败")))
+    assert list(root.handlers) == before
+
+
 @pytest.fixture
 def world(tmp_path):
     return World(tmp_path, mode="dryrun", live_since=None)
