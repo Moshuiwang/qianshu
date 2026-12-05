@@ -607,9 +607,29 @@ def _check_packages(scope: str, entry: Mapping[str, Any], item: PlanItem, named:
         value.append({"current_package": current, "gift_package": f"{current}_copy"})
     if any(_special(row["current_package"]) for row in value):
         return EXPAND_SPECIAL, {}, {}, ()   # F5：最终行复核
-    line = f"节目包按{basis}展开为 {len(value)} 行（申请写明其他包也适用）"
+    line = expansion_line(basis, [row["current_package"] for row in value], history)
     changes = {} if len(value) == len(own) else {"packages": (value, f"申请写明其他包也适用，按{basis}展开")}
     return None, changes, {"packages": value}, (line,)
+
+
+def _scope_of(names: Sequence[str]) -> str | None:
+    plats = [platform(name) for name in names]
+    if not plats or None in plats:
+        return None
+    return "多平台" if len(set(plats)) >= 2 else "单平台"
+
+
+def expansion_line(basis: str, names: Sequence[str], history: Any) -> str:
+    """展开行的「自动调整」（S-1-3，G740）：固定格式，写依据历史的日期与平台口径，不写包名；
+    取不到历史日期或口径时写「未知」，不阻断建单。日期为 YYYY-MM-DD（群汇报号码遮盖保护日期，见 feishu.report）。"""
+    created = getattr(history, "created", None)
+    day = created if isinstance(created, str) and created else "未知"
+    rows = _scope_of(names) or "未知口径"
+    hist_names = [name for name, _ in (_rows(list(history or ())) or ())]
+    hist_scope = getattr(history, "scope", None) or _scope_of(hist_names) or "未知"
+    if basis == BASIS_HISTORY:
+        return f"节目包按同公司 {day} 同类型政策展开：{rows} {len(names)} 行"
+    return f"节目包按本封点名包并集展开：{rows} {len(names)} 行（同公司 {day} 同类型政策为{hist_scope}）"
 
 
 def enumerated(quote: str) -> list[str]:

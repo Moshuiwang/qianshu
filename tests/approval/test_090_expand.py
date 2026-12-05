@@ -159,7 +159,8 @@ def test_e1_expands_to_own_platform_union_when_history_is_one_platform():
     done = dataclasses.replace(_item(0, ["XA_Alpha", "XA_Beta"]))
     plan = G.guard_plan(Plan((done,)), _parsed(*NAMED), E1_TEXT, expansion)
     assert plan.items[0].buildable
-    assert f"节目包按{G.BASIS_OWN_PLATFORM}展开为 2 行（申请写明其他包也适用）" in plan.items[0].adjustments
+    # 替身历史是普通列表（不带日期）：日期写「未知」，口径按包名前缀判。
+    assert "节目包按本封点名包并集展开：单平台 2 行（同公司 未知 同类型政策为单平台）" in plan.items[0].adjustments
     assert not any(line.startswith("节目包按申请所列") for line in plan.items[0].adjustments)
 
 
@@ -168,14 +169,15 @@ def test_e1_expands_to_both_platforms_when_history_spans_two():
     _, expansion = _guarded(E1_TEXT, [_item(0, ["XA_Alpha"])], _e1(["XA_Alpha", "XA_Beta", "XB_Alpha"]),
                             _parsed(*NAMED), history)
     assert expansion.items[0].block is None
-    assert f"节目包按{G.BASIS_BOTH_PLATFORMS}展开为 3 行（申请写明其他包也适用）" in expansion.items[0].lines
+    assert "节目包按本封点名包并集展开：多平台 3 行（同公司 未知 同类型政策为多平台）" in expansion.items[0].lines
 
 
 def test_e1_history_set_is_the_second_candidate():
     history = {0: [_row("XA_Alpha"), _row("XB_Alpha")]}   # 跨两平台：候选一为全部 3 个；候选二为历史 2 个
     _, expansion = _guarded(E1_TEXT, [_item(0, ["XA_Alpha"])], _e1(["XA_Alpha", "XB_Alpha"]), _parsed(*NAMED),
                             history)
-    assert expansion.items[0].block is None and G.BASIS_HISTORY in expansion.items[0].lines[0]
+    assert expansion.items[0].block is None
+    assert expansion.items[0].lines[0] == "节目包按同公司 未知 同类型政策展开：多平台 2 行"
 
 
 @pytest.mark.parametrize("rows, history, reason", [
@@ -371,7 +373,9 @@ class ExpandFlow(FakeFlow):
     def history_packages(self, export, index, company, today=None):
         """与 mingdao.flow.Flow.history_packages 同签名的只读替身。"""
         self.calls.append(("history_packages", index, company, today))
-        return list(self.history_rows)
+        rows = F.HistoryRows(self.history_rows)
+        rows.created, rows.scope = "2031-04-15", F.platform_scope(r["current_package"] for r in rows)
+        return rows
 
     def plan(self, export, mode, company):
         out = []
@@ -443,7 +447,9 @@ def test_e2e_live_expands_packages_and_keeps_week_tier(expand_world):
     # 历史只在一个平台：各条按本平台的本封点名包展开（本平台两包 / 另一平台只有自己），并落成 7/7 + 多买多送。
     assert sorted(created) == ["XA_tag_0", "XA_tag_1", "XA_tag_2"]
     text = "\n".join(world.sent)
-    assert "展开为 2 行（申请写明其他包也适用）" in text and "展开为 1 行（申请写明其他包也适用）" in text
+    # 群汇报走现有遮盖（存档遮盖 + 号码遮盖）后，历史日期与平台口径仍可读，展开行里没有包名。
+    assert "节目包按本封点名包并集展开：单平台 2 行（同公司 2031-04-15 同类型政策为单平台）" in text
+    assert "节目包按本封点名包并集展开：单平台 1 行（同公司 2031-04-15 同类型政策为单平台）" in text
     assert "落成最短档 7/7 天 + 多买多送=是" in text
     assert G.TIER_FORM_LINE in text
 
@@ -828,3 +834,46 @@ def test_c5_upgrade_e1_goes_to_manual_with_own_code():
     assert plan.items[0].reason == G.EXPAND_NON_GIFT
     assert ("packages", G.CODE_NON_GIFT) in plan.items[0].parse_reasons
     assert G.blocked_reasons()["expand_non_gift_type"] == G.EXPAND_NON_GIFT
+
+
+# ---------------------------------------------------------------- S-1-3（G740）：展开行写历史日期与平台口径，不写包名
+
+def _dated(rows, created="2031-04-15"):
+    out = F.HistoryRows(rows)
+    out.created, out.scope = created, F.platform_scope(r["current_package"] for r in rows)
+    return out
+
+
+def test_s13_expansion_line_has_history_date_and_scope_without_package_names():
+    history = {0: _dated([_row("XA_Alpha"), _row("XA_Beta"), _row("XA_Delta")])}
+    _, expansion = _guarded(E1_TEXT, [_item(0, ["XA_Alpha"])], _e1(["XA_Alpha", "XA_Beta"]), _parsed(*NAMED), history)
+    [line] = [x for x in expansion.items[0].lines if x.startswith("节目包按")]
+    assert line == "节目包按本封点名包并集展开：单平台 2 行（同公司 2031-04-15 同类型政策为单平台）"
+    assert not any(name in line for name in ("XA_", "XB_", "Alpha", "Beta", "Delta"))
+
+
+def test_s13_history_basis_line_format():
+    history = {0: _dated([_row("XA_Alpha"), _row("XB_Alpha")])}
+    _, expansion = _guarded(E1_TEXT, [_item(0, ["XA_Alpha"])], _e1(["XA_Alpha", "XB_Alpha"]), _parsed(*NAMED), history)
+    assert expansion.items[0].lines[0] == "节目包按同公司 2031-04-15 同类型政策展开：多平台 2 行"
+
+
+def test_s13_unknown_history_date_written_as_unknown_and_not_blocking():
+    history = {0: _dated([_row("XA_Alpha"), _row("XA_Beta")], created=None)}
+    plan, expansion = _guarded(E1_TEXT, [_item(0, ["XA_Alpha"])], _e1(["XA_Alpha", "XA_Beta"]), _parsed(*NAMED),
+                               history)
+    assert expansion.items[0].block is None
+    assert "节目包按本封点名包并集展开：单平台 2 行（同公司 未知 同类型政策为单平台）" in expansion.items[0].lines
+    done = dataclasses.replace(_item(0, ["XA_Alpha", "XA_Beta"]))
+    assert G.guard_plan(Plan((done,)), _parsed(*NAMED), E1_TEXT, expansion).items[0].buildable
+
+
+def test_s13_expansion_line_survives_report_masking():
+    """群汇报对「自动调整」各行先走存档遮盖、再遮号码：日期不被当成号码遮掉。"""
+    from qianshu.approval.redact import redact
+    from qianshu.feishu.report import LINE_LIMIT, NUMBER_MASK, free_text
+
+    for line in ("节目包按同公司 2031-04-15 同类型政策展开：多平台 12 行",
+                 "节目包按本封点名包并集展开：单平台 3 行（同公司 2031-04-15 同类型政策为单平台）"):
+        shown = free_text(redact(line), LINE_LIMIT)
+        assert shown == line and NUMBER_MASK not in shown

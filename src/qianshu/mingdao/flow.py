@@ -399,11 +399,19 @@ class Flow:
             if template_id is None:
                 return None
             relations = lookup.relations(template_id, control)
-        found = []
+            # S-1-3（G740）：带出所用历史政策的创建日期（UTC，到日），取自已读到的历史行，不新增读请求。
+            source = next((row for row in context.rows if row.get("rowId") == template_id), None)
+            try:
+                created = lookup.created(source).date().isoformat() if source is not None else None
+            except Exception:
+                created = None
+        found = HistoryRows()
         for row in relations or ():
             current, gift = O.relation_package_names(row, spec, raw=True)
             if current and not special_package(current):
                 found.append({"current_package": current, "gift_package": gift})
+        found.created = created
+        found.scope = platform_scope(row["current_package"] for row in found)
         return found or None
 
     def _plan_one(self, lookup, export, index, policy_id, mode, company):
@@ -807,6 +815,27 @@ class CompanyContext:
 # 专用包（0.9.0，F4.1e）：多包展开的历史集合不计入临时包、免费包等专用包。政策表子表行只带包名、不带销售品类型，
 # 按命名规则判定：包名按大小写、空格、下划线、连字符、点切成词，任一词（或中文包名含）下列词即为专用包。
 SPECIAL_PACKAGE_WORDS = ("free", "trial", "temp", "temporary", "test", "免费", "临时", "体验", "试用", "测试")
+
+
+class HistoryRows(list):
+    """history_packages 的结果：节目包行列表，另带所用历史政策的创建日期（UTC，YYYY-MM-DD；取不到为 None）
+    与平台口径（「单平台」/「多平台」；判不出为 None）。按列表用时与旧返回值一致。"""
+
+    created = None
+    scope = None
+
+
+def platform_scope(names):
+    """包名集合的平台口径：按包名下划线前一段（与 approval.guard.platform 同口径）；任一包取不到前缀即判不出。"""
+    plats = set()
+    for name in names:
+        head, sep, _ = (name or "").partition("_")
+        if not (sep and head):
+            return None
+        plats.add(head.casefold())
+    if not plats:
+        return None
+    return "多平台" if len(plats) >= 2 else "单平台"
 
 
 def special_package(name):
