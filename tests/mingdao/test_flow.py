@@ -1723,3 +1723,28 @@ def test_090_history_packages_all_special_is_none(env):
 ])
 def test_090_special_package_naming_rule(name, special):
     assert F.special_package(name) is special
+
+
+# ---------------------------------------------------------------- S-1-3（G740）历史依据带出创建日期与平台口径
+
+def test_s13_history_packages_carries_created_day_and_scope(env):
+    older = dict(env.server.history[0], rowId=H3, _createdAt="2026-11-01 10:00:00", c_name="历史政策更早")
+    env.server.history.append(older)
+    env.server.tags[H3] = []
+    _named_packages(env, {H1: ["XA_Alpha", "XB_Alpha"], H3: ["XA_Before"]})
+    flow = env.make()
+    latest = flow.history_packages(env.export(), 0, COMPANY_A)
+    assert isinstance(latest, F.HistoryRows) and latest.scope == "多平台"
+    assert latest.created == flow.history_packages(env.export(), 0, COMPANY_A).created
+    earlier = flow.history_packages(env.export(), 0, COMPANY_A, date(2026, 11, 30))
+    # 平台时间 2026-11-01 10:00（东八区）= UTC 2026-11-01 02:00，到日。
+    assert earlier.created == "2026-11-01" and earlier.scope == "单平台"
+    assert [r["current_package"] for r in earlier] == ["XA_Before"]
+    assert env.server.counts == {"create": 0, "delete": 0, "write": 0}
+
+
+@pytest.mark.parametrize("names, scope", [
+    (["XA_A", "XA_B"], "单平台"), (["XA_A", "XB_A"], "多平台"), (["XA_A", "NoPrefix"], None), ([], None),
+])
+def test_s13_platform_scope(names, scope):
+    assert F.platform_scope(names) == scope
