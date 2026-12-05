@@ -1,24 +1,31 @@
-"""演练 P0 防护（0.8.0，Trace #259 S-1-6；产品文档 6.4 F4.1e）：三类「会建错正式单」的情形一律不建、转人工。
+"""原文复核（0.8.0 起；0.9.0 收窄为矛盾校验，Trace #270 S-1-1；产品文档 6.4 F4.1e）。
 
-080 只读演练把会建条目与人工实际配置逐字段比对，判出三类 P0。口径「宁可不建」：只拦不改，不自动展开节目包、
-不改写充值档与天数（展开范围属产品取舍）。判定全部是确定规则（不调用模型），只作用于本来会建的条目，
-其余条目原样返回。
+0.8.0 对「其他包也适用」「多档充值」两类写法整封不建；抽查误拦过半（多条单档被合计成多档、「任意包」后已列包、
+范围词只描述用户对象、天数范围被当成时长）。0.9.0 起两类写法只作「触发」：由模型（approval/fill.py 的节目包
+适用范围与充值档输出）逐条给出适用范围、展开后的完整节目包行与充值档，并附原文引句；本模块只做硬校验，不新增
+按写法拦截的规则。判定全部是确定规则（不调用模型），只作用于本来会建（含测试档口径可建）的条目。
 
-修复轮（PR #266 审核）：逐句规则漏写法（反向语序、局部例外、省略第二个「充」、繁体全角、尾注归属），
-① ② 改为粗粒度整封口径：判定文本一律用整封原文（已遮盖地址），先 NFKC 归一、常用繁简映射、去换行与空白，
-不按条目切段，不做否定与例外判断；命中即整封所有会建条目不建。
+触发（整封原文，已遮盖地址；NFKC、常用繁简映射、去换行与空白，并上首版逐句规则 guard_legacy）：
+1. 范围用语：「其他 / 其它 / 其余 / 所有 / 全部 / 任意 / 任何 / 各 / 不限」等与「包 / 套餐 / 节目包 / 产品」的组合，
+   或英文 other / any / all / every 与 package / bouquet / plan 的组合。
+2. 多个时长：整封不同赠送档（按天换算去重）≥2，或不同充值时长 ≥2，或不带单位的不同「充 N 送 M」≥2。
 
-1. 多包适用：整封出现「其他 / 其它 / 其余 / 所有 / 全部 / 任意 / 任何 / 各 / 不限」与「包 / 套餐 / 节目包 / 产品」
-   的组合（或英文 other / any / all / every 与 package / bouquet / plan 的组合）。
-2. 多档充值：整封抽出「数字 + 天 / 日 / 周 / 星期 / 月 / 个月 / 年」时长；前面紧挨「送 / 赠 / 免费 / 多看 / 看 /
-   free / bonus / extra」的计为赠送档，前面紧挨「充 / 买 / 购 / recharge / pay / buy」的计为充值档。
-   整封不同赠送档（按天换算去重）≥2，或整封不同充值时长 ≥2（收口轮由「同一句」放宽为整封），
-   或不带单位的不同「充 N 送 M」≥2（「充一送一」按月计入）。收口轮另补范围词、包词与动词，并上首轮逐句规则，即判多档。
-   宁多拦：同封两条政策各自单档但赠送值不同也会被拦。
-3. 补全天数不一致：同一申请里同优惠类型、另一天数相同的条目，充值 / 赠送天数取值不一致，
-   且其中有模型补全的取值 → 这些模型补全的条目都不建（无法证明哪一条对）。同封只有一条补全时不拦（残余记账）。
+矛盾校验（任一不过即该条不建，原因为固定文案，不带原文）：
+- 触发了范围用语：条目须有模型的适用范围说明（E1 原文明写其他包也适用 / G「任意包」后已逐一列包 /
+  O 范围词只描述用户对象 / none 本条不涉及），非 none 的须附逐字出现在原文里的引句；整封至少一条非 none。
+- 触发了多个时长：条目须有充值档列表，每档的引句逐字出现在原文里，且引句里写得出该档的充值与赠送（或总可看）天数。
+- E2（范围词让政策对未列出的包生效、又无列包）与 uncertain（含多国方案表）：不建。
+- E1 展开：每行须在「本封点名包并集」（各条解析查实的包，不含模型补全的包）之内，本条原列的包须都在；整组须等于
+  ① 本封点名并集（同公司同类型最近一条「配置完成」政策跨两个平台时取全部，否则取本条所在平台），或
+  ② 同公司同类型最近一条「配置完成」政策的包集合（程序现查）；公司没有同类型历史、两者都对不上即不建。
+  逐行查表唯一与建单后逐行回读仍由明道云侧照旧执行。
+- 多档：档位换算须为正整数天、同一充值天数不得对应不同赠送天数；按比例（赠送 = 充值）落成「最短档 + 多买多送=是」，
+  生效倍数仍须为 1（不放宽入口限制）；不按比例须每档一条政策，本条含多档即不建（不自动拆分）；
+  只有一档时须与本条充值 / 赠送天数一致。
+- 补全天数不一致（0.8.0 规则 3，保留）：同一申请里同优惠类型、另一天数相同的条目，充值 / 赠送天数取值不一致，
+  且其中有模型补全的取值 → 这些模型补全的条目都不建。
 
-原因文字是固定文案，不带申请原文；群汇报归入「需人工确认取值」。
+原因文字是固定文案，群汇报归入「需人工确认取值」。
 """
 
 from __future__ import annotations
@@ -27,20 +34,37 @@ import logging
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .ports import Parsed, Plan, PlanItem, SIDE_PARSE
 
 _LOG = logging.getLogger(__name__)
-OTHER_PACKAGES = "申请写明其他包也适用，节目包范围需人工确认"
-MULTI_TIER = "申请写明多档充值赠送，本条只建一档，充值档位需人工确认"
+# 固定文案须含「其他包也适用」或「多档充值」或「同类条目不一致」（adapters.block_category 归「需人工确认取值」），
+# 且含「需人工」（ports.reason_category 归「需人工核对」）。
+OTHER_PACKAGES = "申请含其他包也适用类范围用语，本条节目包适用范围未说明或引句对不上原文，需人工核对"
+MULTI_TIER = "申请含多档充值类时长，本条充值档未说明或引句对不上原文，需人工核对"
+SCOPE_MANUAL = "申请写明其他包也适用，但未逐一列包或范围看不清，节目包需人工核对"
+EXPAND_NO_HISTORY = "申请写明其他包也适用，同公司无同类型历史政策可定展开范围，节目包需人工核对"
+EXPAND_OUT_OF_BOUND = "申请写明其他包也适用，展开的节目包行超出本封所列包或漏了本条所列包，需人工核对"
+EXPAND_MISMATCH = "申请写明其他包也适用，展开的节目包行与历史依据集合都对不上，需人工核对"
+TIER_CONFLICT = "申请写明多档充值，档位互相矛盾或换算不成整数天，需人工核对"
+TIER_SPLIT = "申请写明多档充值且不按比例，须每档一条政策，本条需人工拆分"
+TIER_MISMATCH = "申请写明多档充值，本条充值赠送天数与原文档位不一致，需人工核对"
+TIER_MULTIPLIER = "申请写明多档充值，本条倍数不是 1，不放宽入口限制，需人工核对"
+EXPAND_REPLAN = "申请写明其他包也适用或多档充值，按展开结果重新核对未完成，需人工核对"
 FILL_MISMATCH = "补全的{label}与同一申请同类条目不一致，需人工确认"
 CODE_OTHER_PACKAGES = "other_packages_apply"
 CODE_MULTI_TIER = "multi_recharge_tier"
 CODE_FILL_MISMATCH = "fill_days_mismatch"
 MODEL_SOURCE = "模型补全"
 DAY_FIELDS = (("recharge_days", "gift_days", "充值天数"), ("gift_days", "recharge_days", "赠送天数"))
+SCOPES = ("E1", "E2", "G", "O", "none", "uncertain")
+GIFT_BENEFIT = "赠送时长"
+ROWS_HINT_PREFIX = "节目包按申请所列"
+BASIS_OWN_PLATFORM = "本封所列包并集（本条所在平台）"
+BASIS_BOTH_PLATFORMS = "本封所列包并集（两平台，随同公司同类型最近一条政策）"
+BASIS_HISTORY = "同公司同类型最近一条政策的包集合"
 
 # ---- 归一 ----
 _TRAD = str.maketrans({
@@ -228,42 +252,282 @@ def fill_mismatches(items: Sequence[PlanItem], parsed: Parsed | None) -> dict[in
     return out
 
 
+
+
+# ---- 4. 模型的适用范围与充值档：硬校验（0.9.0） ----
+
+@dataclass(frozen=True)
+class ItemExpansion:
+    """一条的校验结果。scope 为 None 表示模型没给本条说明；block 为不建原因（固定文案）；
+    changes 为要写回草稿的字段（字段 → (值, 依据)）；expect 为写回并重新核对后拟写入值须等于的值；lines 为「自动调整」。"""
+
+    scope: str | None = None
+    scope_ok: bool = False
+    tiers_ok: bool = False
+    block: str | None = None
+    changes: Mapping[str, tuple[Any, str]] = field(default_factory=dict)
+    expect: Mapping[str, Any] = field(default_factory=dict)
+    lines: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Expansion:
+    """整封：条目序号（draft_index）→ 校验结果；any_scope 为整封至少一条有非 none 的有效适用范围说明。"""
+
+    items: Mapping[int, ItemExpansion]
+    any_scope: bool = False
+
+
+def quoted(quote: Any, text: str) -> bool:
+    """引句须逐字出现在申请原文里（已遮盖地址）；两边做与触发相同的归一（NFKC、繁简、去空白）。"""
+    if not isinstance(quote, str):
+        return False
+    plain = normalize(quote)
+    return len(plain) >= 2 and plain in normalize(text)
+
+
+def quote_days(quote: str) -> set[int]:
+    """引句里写出的全部时长（按天）：数字 / 中文数字 + 天日周月年，不带单位的「充 N 送 M」按月，英文 N day/week/month。"""
+    raw = unicodedata.normalize("NFKC", quote or "").translate(_TRAD)
+    plain = _DATES.sub("|", normalize(raw))
+    days: set[int] = set()
+    for match in _DURATION.finditer(plain):
+        value = _number(match[1])
+        if value:
+            days.add(round(value * _UNIT_DAYS[match[2]]))
+    for match in _BARE.finditer(plain):
+        for number in (match[1], match[2]):
+            value = _number(number)
+            if value:
+                days.add(round(value * 30))
+    for match in _EN_DURATION.finditer(raw):
+        days.add(int(match[1]) * _UNIT_DAYS[match[2].lower()])
+    return days
+
+
+def platform(name: str) -> str | None:
+    """包名的平台前缀（下划线前一段，小写）；没有下划线返回 None。"""
+    head, sep, _ = (name or "").partition("_")
+    return head.casefold() if sep and head else None
+
+
+def _key(name: Any) -> str:
+    return normalize("" if name is None else str(name)).replace("-", "_").casefold()
+
+
+def _rows(value: Any) -> list[tuple[str, str | None]] | None:
+    """草稿或拟写入值里的节目包行 → [(当前包, 受赠包)]；格式不对返回 None。"""
+    if not isinstance(value, (list, tuple)) or not value:
+        return None
+    rows = []
+    for row in value:
+        current = row.get("current_package") if isinstance(row, Mapping) else getattr(row, "current_package", None)
+        gift = row.get("gift_package") if isinstance(row, Mapping) else getattr(row, "gift_package", None)
+        if not isinstance(current, str) or not current.strip():
+            return None
+        rows.append((current, gift if isinstance(gift, str) and gift else None))
+    return rows
+
+
+def named_packages(parsed: Parsed | None) -> dict[str, tuple[str, str | None]]:
+    """本封点名包并集：各条解析查实的节目包行（不含模型补全的），按当前包归一名 → (当前包, 受赠包)。
+    同一当前包对应不同受赠包时不收（无法唯一取行）。"""
+    out: dict[str, tuple[str, str | None]] = {}
+    clash: set[str] = set()
+    for index in range(len(getattr(parsed, "drafts", ()) or ())):
+        if _model_filled(parsed, index, "packages"):
+            continue
+        for current, gift in _rows(_draft_value(parsed, index, "packages")) or ():
+            key = _key(current)
+            if key in out and out[key] != (current, gift):
+                clash.add(key)
+            out.setdefault(key, (current, gift))
+    return {key: row for key, row in out.items() if key not in clash}
+
+
+def _int_days(value: Any) -> int | None:
+    days = _int(value)
+    return days if days is not None and days > 0 else None
+
+
+def _check_tiers(tiers: Any, item: PlanItem, text: str) -> tuple[bool, str | None, dict, dict, tuple[str, ...]]:
+    """返回 (说明有效, 不建原因, 写回字段, 期望值, 自动调整)。说明无效时原因为 None，由触发判定决定是否拦。"""
+    if not isinstance(tiers, list) or not tiers:
+        return False, None, {}, {}, ()
+    pairs = []
+    for tier in tiers:
+        if not isinstance(tier, Mapping) or not quoted(tier.get("quote"), text):
+            return False, None, {}, {}, ()
+        recharge, gift = tier.get("recharge_days"), tier.get("gift_days")
+        r, g = _int_days(recharge), _int_days(gift)
+        if r is None or g is None:
+            return True, TIER_CONFLICT, {}, {}, ()
+        days = quote_days(tier["quote"])
+        if r not in days or (g not in days and r + g not in days):
+            return False, None, {}, {}, ()
+        pairs.append((r, g))
+    tiers_set = sorted(set(pairs))
+    if len({r for r, _ in tiers_set}) != len(tiers_set):
+        return True, TIER_CONFLICT, {}, {}, ()
+    values = item.values or {}
+    current = (_int(values.get("recharge_days")), _int(values.get("gift_days")))
+    if len(tiers_set) == 1:
+        return (True, None, {}, {}, ()) if tiers_set[0] == current else (True, TIER_MISMATCH, {}, {}, ())
+    if item.benefit_type != GIFT_BENEFIT or any(r != g for r, g in tiers_set):
+        return True, TIER_SPLIT, {}, {}, ()
+    if _int(values.get("effective_multiplier")) not in (None, 1):
+        return True, TIER_MULTIPLIER, {}, {}, ()
+    short = tiers_set[0][0]
+    shown = "、".join(f"{r}/{g}" for r, g in tiers_set)
+    line = f"多档充值（{shown} 天，按比例）落成最短档 {short}/{short} 天 + 多买多送=是，生效倍数 1"
+    want = {"recharge_days": short, "gift_days": short, "repeat_bonus": "是"}
+    basis = "原文多档按比例，取最短档并允许多买多送"
+    changes = {name: (value, basis) for name, value in want.items() if values.get(name) != value}
+    return True, None, changes, want, (line,)
+
+
+def _check_packages(scope: str, rows: Any, item: PlanItem, named: Mapping[str, tuple[str, str | None]],
+                    history: Sequence[Any] | None) -> tuple[str | None, dict, dict, tuple[str, ...]]:
+    """E1 展开：返回 (不建原因, 写回字段, 期望值, 自动调整)。G / O / none 不展开、不拦，照用本条原列的包。"""
+    if scope in ("E2", "uncertain"):
+        return SCOPE_MANUAL, {}, {}, ()
+    if scope != "E1":
+        return None, {}, {}, ()
+    own = _rows((item.values or {}).get("packages"))
+    if not own:
+        return EXPAND_OUT_OF_BOUND, {}, {}, ()
+    hist = _rows(list(history or ())) if history else None
+    if not hist:
+        return EXPAND_NO_HISTORY, {}, {}, ()
+    names = []
+    for row in rows if isinstance(rows, list) else ():
+        name = row.get("current_package") if isinstance(row, Mapping) else row
+        if not isinstance(name, str) or _key(name) not in named:
+            return EXPAND_OUT_OF_BOUND, {}, {}, ()
+        names.append(_key(name))
+    chosen = set(names)
+    if not chosen or not {_key(c) for c, _ in own} <= chosen:
+        return EXPAND_OUT_OF_BOUND, {}, {}, ()
+    hist_keys = {_key(c) for c, _ in hist}
+    candidates: list[tuple[set[str], str]] = []
+    plats = {platform(c) for c, _ in hist}
+    own_plats = {platform(c) for c, _ in own}
+    if None not in plats and None not in own_plats and all(platform(row[0]) for row in named.values()):
+        if len(plats) >= 2:
+            candidates.append((set(named), BASIS_BOTH_PLATFORMS))
+        else:
+            candidates.append(({k for k, row in named.items() if platform(row[0]) in own_plats}, BASIS_OWN_PLATFORM))
+    if hist_keys <= set(named):
+        candidates.append((hist_keys, BASIS_HISTORY))
+    basis = next((label for group, label in candidates if group == chosen), None)
+    if basis is None:
+        return EXPAND_MISMATCH, {}, {}, ()
+    order = [_key(c) for c, _ in own] + sorted(chosen - {_key(c) for c, _ in own})
+    value = [{"current_package": named[k][0], "gift_package": named[k][1]} for k in order]
+    line = f"节目包按{basis}展开为 {len(value)} 行（申请写明其他包也适用）"
+    changes = {} if len(value) == len(own) else {"packages": (value, f"申请写明其他包也适用，按{basis}展开")}
+    return None, changes, {"packages": value}, (line,)
+
+
+def evaluate(reply: Any, plan: Plan | None, parsed: Parsed | None, text: str,
+             history: Mapping[int, Sequence[Any] | None] | None = None) -> Expansion:
+    """reply 为模型输出 {"policies": {条目序号: {"package_scope": {"value", "quote"}, "packages": [...], "tiers": [...]}}}；
+    取不到时各条都按「没有说明」处理。history 为条目序号 → 同公司同类型最近一条「配置完成」政策的节目包行（现查）。"""
+    policies = reply.get("policies") if isinstance(reply, Mapping) else None
+    policies = policies if isinstance(policies, Mapping) else {}
+    named = named_packages(parsed)
+    out: dict[int, ItemExpansion] = {}
+    any_scope = False
+    for item in getattr(plan, "items", ()) or ():
+        index = item.draft_index
+        if index is None or not (item.buildable or item.buildable_test):
+            continue
+        entry = policies.get(str(index), policies.get(index))
+        if not isinstance(entry, Mapping):
+            out[index] = ItemExpansion()
+            continue
+        scope_entry = entry.get("package_scope")
+        value = scope_entry.get("value") if isinstance(scope_entry, Mapping) else None
+        scope = value if value in SCOPES else None
+        scope_ok = scope == "none" or (scope is not None and quoted(scope_entry.get("quote"), text))
+        any_scope = any_scope or (scope_ok and scope != "none")
+        tiers_ok, block, changes, expect, lines = _check_tiers(entry.get("tiers"), item, text)
+        if scope_ok and block is None:
+            reason, more, wanted, extra = _check_packages(scope, entry.get("packages"), item, named,
+                                                          (history or {}).get(index))
+            block = reason
+            if reason is None:
+                changes, expect, lines = {**changes, **more}, {**expect, **wanted}, (*extra, *lines)
+        out[index] = ItemExpansion(scope=scope, scope_ok=scope_ok, tiers_ok=tiers_ok, block=block,
+                                   changes=changes if block is None else {},
+                                   expect=expect if block is None else {}, lines=lines if block is None else ())
+    return Expansion(out, any_scope)
+
+
+def _matches(item: PlanItem, expect: Mapping[str, Any]) -> bool:
+    """写回并重新核对后，拟写入值须等于期望值（节目包按当前包行比较）。"""
+    values = item.values or {}
+    for name, want in expect.items():
+        if name == "packages":
+            got = _rows(values.get("packages"))
+            if got is None or [_key(c) for c, _ in got] != [_key(row["current_package"]) for row in want]:
+                return False
+        elif values.get(name) != want:
+            return False
+    return True
+
+
 # ---- 入口 ----
 
-def _block(item: PlanItem, reason: str, field: str, code: str) -> PlanItem:
+def _block(item: PlanItem, reason: str, field_name: str, code: str) -> PlanItem:
     if not item.buildable:
         # 本来就不建的条目保留原因；只把测试档口径可建一并撤下。
         return replace(item, buildable_test=False)
     return replace(item, buildable=False, buildable_test=False, reason=reason, reason_code=reason,
-                   reason_side=SIDE_PARSE, parse_reasons=(*item.parse_reasons, (field, code)))
+                   reason_side=SIDE_PARSE, parse_reasons=(*item.parse_reasons, (field_name, code)))
 
 
-def guard_plan(plan: Plan | None, parsed: Parsed | None, text: str) -> Plan | None:
-    """只对本来会建（含测试档口径可建）的条目判定；命中即不建，原因见模块说明。
+def guard_plan(plan: Plan | None, parsed: Parsed | None, text: str,
+               expansion: Expansion | None = None) -> Plan | None:
+    """只对本来会建（含测试档口径可建）的条目判定；不过即不建，原因见模块说明。
+    expansion 为模型说明的校验结果（approval/fill.py 的 run_expansion）；None 表示没有模型说明。
     判定本身出错时返回 None，主路按「建单前置核对异常」整封不建（保守方向）。"""
     if plan is None or not plan.items:
         return plan
     try:
-        return _guard(plan, parsed, text)
+        return _guard(plan, parsed, text, expansion)
     except Exception:
         _LOG.warning("approval_guard_failed count=1")
         return None
 
 
-def _guard(plan: Plan, parsed: Parsed | None, text: str) -> Plan:
+def _guard(plan: Plan, parsed: Parsed | None, text: str, expansion: Expansion | None) -> Plan:
     scope = other_packages_apply(text)
     tiers = multi_tier(text)
     mismatches = fill_mismatches(plan.items, parsed)
+    found = expansion.items if expansion is not None else {}
+    any_scope = expansion is not None and expansion.any_scope
     items = []
     for pos, item in enumerate(plan.items):
         if item.buildable or item.buildable_test:
-            if scope:
+            check = found.get(item.draft_index) if item.draft_index is not None else None
+            check = check or ItemExpansion()
+            if scope and not (check.scope_ok and any_scope):
                 item = _block(item, OTHER_PACKAGES, "packages", CODE_OTHER_PACKAGES)
-            elif tiers:
+            elif tiers and not check.tiers_ok:
                 item = _block(item, MULTI_TIER, "recharge_days", CODE_MULTI_TIER)
+            elif check.block is not None:
+                code = CODE_MULTI_TIER if "多档充值" in check.block else CODE_OTHER_PACKAGES
+                item = _block(item, check.block, "recharge_days" if code == CODE_MULTI_TIER else "packages", code)
+            elif check.expect and not _matches(item, check.expect):
+                item = _block(item, EXPAND_REPLAN, "packages", CODE_OTHER_PACKAGES)
             elif pos in mismatches:
                 name, label = mismatches[pos]
                 item = _block(item, FILL_MISMATCH.format(label=label), name, CODE_FILL_MISMATCH)
+            elif check.lines:
+                kept = [line for line in item.adjustments
+                        if not ("packages" in check.expect and line.startswith(ROWS_HINT_PREFIX))]
+                item = replace(item, adjustments=tuple(dict.fromkeys((*kept, *check.lines))))
         items.append(item)
     return replace(plan, items=tuple(items))
 
@@ -271,4 +535,8 @@ def _guard(plan: Plan, parsed: Parsed | None, text: str) -> Plan:
 def blocked_reasons() -> Mapping[str, str]:
     """固定文案清单（归类测试用）。"""
     return {CODE_OTHER_PACKAGES: OTHER_PACKAGES, CODE_MULTI_TIER: MULTI_TIER,
-            CODE_FILL_MISMATCH: FILL_MISMATCH.format(label="赠送天数")}
+            CODE_FILL_MISMATCH: FILL_MISMATCH.format(label="赠送天数"),
+            "scope_manual": SCOPE_MANUAL, "expand_no_history": EXPAND_NO_HISTORY,
+            "expand_out_of_bound": EXPAND_OUT_OF_BOUND, "expand_mismatch": EXPAND_MISMATCH,
+            "tier_conflict": TIER_CONFLICT, "tier_split": TIER_SPLIT, "tier_mismatch": TIER_MISMATCH,
+            "tier_multiplier": TIER_MULTIPLIER, "expand_replan": EXPAND_REPLAN}
