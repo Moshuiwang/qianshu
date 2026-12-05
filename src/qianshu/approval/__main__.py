@@ -4,6 +4,11 @@
     python -m qianshu.approval clear-stop    --state PATH --note 说明
     python -m qianshu.approval reset-test    --state PATH --note 说明
     python -m qianshu.approval reset-replay  --state PATH --note 说明
+
+080 一次性只读演练（会连邮箱只读、明道云只读与模型，不发群、不写存档、不建单；参数见 drill_once.py）：
+
+    python -m qianshu.approval drill-once --approval 演练档位文件 --env-file 业务私有配置 --mingdao-config 明道云私有配置 \
+        --state 台账副本 --out 输出目录 --until 水位 --samples 样本上限 --budget-usd 费用上限 [--first N]
 """
 
 from __future__ import annotations
@@ -17,6 +22,11 @@ from .ledger import Ledger, LedgerVersionError
 
 
 def main(argv: list[str] | None = None) -> int:
+    args_list = sys.argv[1:] if argv is None else list(argv)
+    if args_list[:1] == ["drill-once"]:
+        from .drill_once import main as drill_once_main
+
+        return drill_once_main(args_list[1:])
     parser = argparse.ArgumentParser(prog="python -m qianshu.approval")
     parser.add_argument("command", choices=("status", "clear-stop", "reset-test", "reset-replay"))
     parser.add_argument("--state", required=True, type=Path)
