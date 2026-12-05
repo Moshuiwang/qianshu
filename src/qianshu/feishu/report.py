@@ -222,16 +222,25 @@ NUMBER_MASK = "[号码已遮盖]"
 TRUNCATED = "…（已截断）"
 REPLY_LIMIT = 300        # 回复新写部分
 LINE_LIMIT = 160         # 「自动调整」每行、需补充字段的取值
-# 0.7.1（#259）：判定前先按字符做 NFKC 归一（全角数字、字母、横线、空格、括号、点转半角），只用于定位，
-# 替换作用在原文对应片段；数字之间的分隔放宽到空格、各类横线、点、括号的任意组合，最多 3 个字符。
-# 日期先保护起来不遮（2026-12-04、2026/12/04、2026年12月4日；全角写法归一后同样保护）。
-_DATE = re.compile(r"(?<!\d)\d{4}(?:[-/.]\d{1,2}[-/.]\d{1,2}|年\d{1,2}月\d{1,2}日?)(?!\d)")
-# 数字间分隔：空白、半角横线、各类 Unicode 横线（含 en/em dash、减号；全角横线归一后为半角）、点、括号。
-_SEP = r"[\s\-\u2010-\u2015\u2212\u2E3A\u2E3B\uFE58\uFE63.()]"
-# 手机号与纯数字编号：至少 7 位数字，数字之间可夹至多 3 个分隔字符（宁多遮）。
-_NUMBER = re.compile(r"\+?\(?\d(?:" + _SEP + r"{0,3}\d){6,}")
+# 0.7.1（#259）：判定前先按字符做 NFKC 归一（全角数字、字母、横线、空格、括号、点等转半角），只用于定位，
+# 替换作用在原文对应片段；数字之间可夹至多 3 个分隔单位（见 _UNIT）。
+# 日期保护（审核修复）：只认年份 19xx / 20xx、月 1–12、日 1–31（2026-12-04、2026/12/04、2026.12.04、2026年12月4日；
+# 全角写法归一后同口径）；日期前后紧挨「分隔 + 数字」时不保护（如 2026-12-04-0011），除非挨着的也是受保护的日期（日期区间）。
+_MONTH = r"(?:0?[1-9]|1[0-2])"
+_DAY = r"(?:0?[1-9]|[12]\d|3[01])"
+_DATE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?:[-/.]" + _MONTH + r"[-/.]" + _DAY + r"|年" + _MONTH + r"月" + _DAY
+                   + r"日?)(?!\d)")
+# 一个分隔单位：连续空白（任意长度，算一个）；或一个分隔字符：半角横线、各类 Unicode 横线（含 en/em dash、减号；
+# 全角横线归一后为半角）、点、括号、/ , _ · ・ 、 ~ 〜 : 。 ー ─，以及零宽字符。
+_UNIT = (r"(?:\s++|[\-\u2010-\u2015\u2212\u2E3A\u2E3B\uFE58\uFE63.()/,_\u00B7\u30FB\u3001~\u301C:\u3002\u30FC\u2500"
+         r"\u200B-\u200D\u2060\uFEFF])")
+# 手机号与纯数字编号：至少 7 位数字，数字之间可夹至多 3 个分隔单位（宁多遮）。
+_NUMBER = re.compile(r"\+?\(?\d(?:" + _UNIT + r"{0,3}\d){6,}")
+_GAP_AFTER = re.compile(_UNIT + r"{1,3}(?=\d)")            # 日期之后：分隔 + 数字
+_GAP_BEFORE = re.compile(r"\d" + _UNIT + r"{1,3}\Z")      # 日期之前：数字 + 分隔
 # 字母数字混合的长编号（客户号、智能卡号等）：一段连续字母数字（可含 _ - /）里有字母且至少 5 位数字。
 _CODE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9][A-Za-z0-9_\-/]{4,}(?![A-Za-z0-9])")
+_NO_FOLD = frozenset("\uFF0C")
 _HOLD = "\uE000"   # 已判定片段在归一文本里的占位（非数字、非字母），后续规则不再跨过它
 
 
@@ -240,10 +249,28 @@ def _normalized(text: str) -> tuple[str, list[int]]:
     chars: list[str] = []
     origin: list[int] = []
     for index, char in enumerate(text):
-        folded = unicodedata.normalize("NFKC", char) or char
+        # 全角逗号「，」是中文分句标点（如「价格 15000，30 天」），不归一成数字分组用的半角逗号
+        folded = char if char in _NO_FOLD else unicodedata.normalize("NFKC", char) or char
         chars.append(folded)
         origin.extend([index] * len(folded))
     return "".join(chars), origin
+
+
+def _protected_dates(work: str) -> list[tuple[int, int]]:
+    """受保护的日期片段：前后挨着「分隔 + 数字」时，只有挨着的也是日期才保护（日期区间）。"""
+    dates = [match.span() for match in _DATE.finditer(work)]
+    starts = {start for start, _ in dates}
+    ends = {end for _, end in dates}
+    kept = []
+    for start, end in dates:
+        after = _GAP_AFTER.match(work, end)
+        if after and after.end() not in starts:
+            continue
+        before = _GAP_BEFORE.search(work, max(0, start - 64), start)
+        if before and before.start() + 1 not in ends:
+            continue
+        kept.append((start, end))
+    return kept
 
 
 def mask_numbers(text: str) -> str:
@@ -255,8 +282,8 @@ def mask_numbers(text: str) -> str:
         nonlocal work
         work = work[:start] + _HOLD * (end - start) + work[end:]
 
-    for match in list(_DATE.finditer(work)):
-        hold(*match.span())
+    for span in _protected_dates(work):
+        hold(*span)
     spans = [match.span() for match in _NUMBER.finditer(work)]
     for span in spans:
         hold(*span)
