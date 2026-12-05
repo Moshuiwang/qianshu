@@ -99,6 +99,18 @@ MISSED = {
     "充1个月或3个月，均可参加": "tier",
     "1.甲包用户 充一个月送一个月\n2.乙包用户 充一个月送两个月": "tier",
     "充值一个月赠送\n一个月；充值一周赠送一周": "tier",
+    # 收口轮（编排者给出）：范围词「全包 / 别的」、包词「bouquet」、8 字间隔；跨句不同充值档、续费 / 奖励、不带单位档。
+    "甲包充一个月送7天，本次活动全包适用。": "scope",
+    "甲包充一个月送7天，别的包也可以参加。": "scope",
+    "甲包充值30天送3天，其他在售基础套餐也适用。": "scope",
+    "其他bouquet也享受": "scope",
+    "任一档位均可参加": "scope",
+    "每个包都可以": "scope",
+    "甲包充值30天送3天；充值90天送3天。": "tier",
+    "充1个月送7天。充3个月送7天": "tier",
+    "续费1个月奖励7天，续费3个月奖励30天": "tier",
+    "充1送1；充一周送一周": "tier",
+    "缴费一个月延长一个月，缴费一周加送一周": "tier",
 }
 
 
@@ -234,3 +246,14 @@ def test_guard_error_fails_closed(monkeypatch):
     plan = Plan((PlanItem(key="0", name="XA", country=None, policy_type=None, benefit_type=None, values={},
                           buildable=True),))
     assert G.guard_plan(plan, None, "合成") is None
+
+
+def test_legacy_rules_are_unioned(monkeypatch):
+    """收口轮：首轮逐句规则（guard_legacy）任一命中即拦，新口径不得回退。"""
+    from qianshu.approval import guard_legacy as L
+
+    plain = "充值 30 天送 3 天"
+    assert not G.other_packages_apply(plain) and not G.multi_tier(plain)
+    monkeypatch.setattr(L, "other_packages_apply", lambda text: True)
+    monkeypatch.setattr(L, "recharge_tiers", lambda text: {(30, 30), (7, 7)})
+    assert G.other_packages_apply(plain) and G.multi_tier(plain)

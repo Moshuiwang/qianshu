@@ -12,8 +12,8 @@
    的组合（或英文 other / any / all / every 与 package / bouquet / plan 的组合）。
 2. 多档充值：整封抽出「数字 + 天 / 日 / 周 / 星期 / 月 / 个月 / 年」时长；前面紧挨「送 / 赠 / 免费 / 多看 / 看 /
    free / bonus / extra」的计为赠送档，前面紧挨「充 / 买 / 购 / recharge / pay / buy」的计为充值档。
-   整封不同赠送档（按天换算去重）≥2，或同一句（按句号、分号、问叹号切，换行不切）里充值时长 ≥2 种，
-   或不带单位的不同「充 N 送 M」≥2，即判多档。
+   整封不同赠送档（按天换算去重）≥2，或整封不同充值时长 ≥2（收口轮由「同一句」放宽为整封），
+   或不带单位的不同「充 N 送 M」≥2（「充一送一」按月计入）。收口轮另补范围词、包词与动词，并上首轮逐句规则，即判多档。
    宁多拦：同封两条政策各自单档但赠送值不同也会被拦。
 3. 补全天数不一致：同一申请里同优惠类型、另一天数相同的条目，充值 / 赠送天数取值不一致，
    且其中有模型补全的取值 → 这些模型补全的条目都不建（无法证明哪一条对）。同封只有一条补全时不拦（残余记账）。
@@ -59,8 +59,9 @@ def normalize(text: str) -> str:
 
 
 # ---- 1. 多包适用 ----
-_SCOPE = re.compile(r"(?:其他|其它|其余|所有|全部|任意|任何|各|不限)[^。，,；;：:！!？?、]{0,3}?"
-                    r"(?:节目包|套餐|产品|包(?!括|含))")
+# 范围词与包词之间至多隔 8 个字（不跨标点）；「不限制用户升降包」这类升降包写法不算范围用语。
+_SCOPE = re.compile(r"(?:其他|其它|其余|别的|所有|全部|全包|任意|任何|任一|每个|各|不限|全)[^。，,；;：:！!？?、]{0,8}?"
+                    r"(?:节目包|套餐|产品|档位|档|bouquet|包(?!括|含))", re.IGNORECASE)
 _EN_SCOPE = re.compile(r"\b(?:other|any|all|every)\b(?:\s+\w+){0,2}?\s+(?:packages?|bouquets?|plans?)\b",
                        re.IGNORECASE)
 
@@ -68,7 +69,11 @@ _EN_SCOPE = re.compile(r"\b(?:other|any|all|every)\b(?:\s+\w+){0,2}?\s+(?:packag
 def other_packages_apply(text: str) -> bool:
     """整封出现范围用语与包 / 套餐的组合即命中；不做否定与例外判断（宁可不建）。"""
     english = unicodedata.normalize("NFKC", text or "")
-    return bool(_SCOPE.search(normalize(text)) or _EN_SCOPE.search(english))
+    from . import guard_legacy
+
+    hit = any("升降" not in match[0] for match in _SCOPE.finditer(normalize(text)))
+    # 并上首轮逐句规则（guard_legacy），任一命中即算，杜绝改口径带来的回退。
+    return bool(hit or _EN_SCOPE.search(english) or guard_legacy.other_packages_apply(text or ""))
 
 
 # ---- 2. 多档充值 ----
@@ -78,8 +83,8 @@ _UNIT_DAYS = {"天": 1, "日": 1, "周": 7, "星期": 7, "礼拜": 7, "月": 30,
 _DURATION = re.compile(r"(\d+(?:\.\d+)?|[零一二两三四五六七八九十]+|半)(?:个)?(星期|礼拜|天|日|周|月|年)")
 _EN_DURATION = re.compile(r"(\d+)\s*(day|week|month|year)s?\b", re.IGNORECASE)
 _DATES = re.compile(r"\d{4}年(?:\d{1,2}月(?:\d{1,2}[日号])?)?|\d{1,2}月\d{1,2}[日号]|\d{4}[./-]\d{1,2}(?:[./-]\d{1,2})?")
-_GIFT_MARK = re.compile(r"送|赠|免费|看")          # 含「多看」
-_RECHARGE_MARK = re.compile(r"充|买|购")
+_GIFT_MARK = re.compile(r"送|赠|免费|看|奖励|延长")          # 含「多看」「加送」「多赠」
+_RECHARGE_MARK = re.compile(r"充|买|购|续|缴费")              # 含「续费」
 _EN_GIFT = re.compile(r"\b(?:free|bonus|extra|gift|get)\b", re.IGNORECASE)
 _EN_RECHARGE = re.compile(r"\b(?:recharge|pay|buy|subscribe|purchase)\b", re.IGNORECASE)
 _EN_GIFT_AFTER = re.compile(r"^\s*(?:free|bonus|extra)\b", re.IGNORECASE)
@@ -88,7 +93,8 @@ _EN_LOOKBACK = 24
 _SENTENCE = re.compile(r"[。；;!！?？]")   # 不按换行切：换行可能断在一句中间
 _NUM = r"(\d+|[零一二两三四五六七八九十]+)"
 # 不带单位的「充 N 送 M」（如「充1送1，充3送2」）：第二个数后不跟时长单位。
-_BARE = re.compile(r"(?:充|买)值?" + _NUM + r"[^\d送赠]{0,3}?(?:赠送|送|赠)" + _NUM + r"(?!\d|个|星期|礼拜|天|日|周|月|年)")
+# 不带单位的「充一送一」按月计（惯常写法），与带单位的赠送档合并比较。
+_BARE = re.compile(r"(?:充|买|续费|续|缴费)值?" + _NUM + r"[^\d送赠]{0,3}?(?:赠送|送|赠)" + _NUM + r"(?!\d|个|星期|礼拜|天|日|周|月|年)")
 
 
 def _last(pattern: re.Pattern, text: str) -> int:
@@ -144,17 +150,25 @@ def _durations(sentence: str) -> tuple[set[float], set[float], set[tuple[float, 
 
 
 def multi_tier(text: str) -> bool:
-    """整封不同赠送档 ≥2、不带单位的不同充送对 ≥2，或同一句里充值时长 ≥2 种。"""
-    text = unicodedata.normalize("NFKC", text or "").translate(_TRAD)
+    """整封口径：不同赠送档 ≥2，或不同充值时长 ≥2，或不带单位的不同「充 N 送 M」≥2。
+    不带单位的「充 N 送 M」按月计入赠送档与充值档（「充1送1；充一周送一周」算两档）。
+    并上首轮逐句规则（guard_legacy），任一命中即算。"""
+    from . import guard_legacy
+
+    raw = unicodedata.normalize("NFKC", text or "").translate(_TRAD)
     gifts: set[float] = set()
+    recharges: set[float] = set()
     bare: set[tuple[float, float]] = set()
-    for sentence in _SENTENCE.split(text):
+    for sentence in _SENTENCE.split(raw):
         g, r, b = _durations(sentence)
         gifts |= g
+        recharges |= r
         bare |= b
-        if len(r) >= 2:
-            return True
-    return len(gifts) >= 2 or len(bare) >= 2
+    gifts |= {g * 30 for _, g in bare}
+    recharges |= {r * 30 for r, _ in bare}
+    if len(gifts) >= 2 or len(recharges) >= 2 or len(bare) >= 2:
+        return True
+    return len(guard_legacy.recharge_tiers(text or "")) > 1 or len(guard_legacy.recharge_tiers(raw)) > 1
 
 
 # ---- 3. 补全天数 ----
