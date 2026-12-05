@@ -59,12 +59,15 @@ LISTED_MISSING = "申请含其他包也适用类或多档充值类写法，原�
 TIER_UNCLAIMED = "申请写明多档充值，原文有充值档未被任何政策认领，需人工核对"
 EXPAND_EXCLUDED = "申请写明其他包也适用且有排除写法，排除的包查不实或与节目包行有交集，需人工核对"
 EXPAND_SPECIAL = "申请写明其他包也适用，本条所列包含临时包、免费包等专用包，展开需人工核对"
-EXPAND_GIFT = "申请写明其他包也适用，展开行的受赠包无法按本条优惠类型唯一确定，需人工核对"
+EXPAND_NON_GIFT = "申请写明其他包也适用，升级权益与特价优惠不做多包展开，节目包需人工核对"
+TIER_ITEM_UNCLAIMED = "申请写明多档充值，本条档位引句所在原句的充值档未全部由本条认领或定位不到原句，需人工核对"
+SCOPE_LOCATE = "申请含其他包也适用类范围用语，本条范围引句定位不到原文整句，需人工核对"
 EXPAND_REPLAN = "申请写明其他包也适用或多档充值，按展开结果重新核对未完成，需人工核对"
 FILL_MISMATCH = "补全的{label}与同一申请同类条目不一致，需人工确认"
 CODE_OTHER_PACKAGES = "other_packages_apply"
 CODE_MULTI_TIER = "multi_recharge_tier"
 CODE_FILL_MISMATCH = "fill_days_mismatch"
+CODE_NON_GIFT = "expand_non_gift_type"   # 收敛轮 C5：独立原因码，全量演练单独统计
 MODEL_SOURCE = "模型补全"
 DAY_FIELDS = (("recharge_days", "gift_days", "充值天数"), ("gift_days", "recharge_days", "赠送天数"))
 SCOPES = ("E1", "E2", "G", "O", "none", "uncertain")
@@ -323,16 +326,45 @@ def quote_days(quote: str) -> set[int]:
     return set(quote_durations(quote))
 
 
-def tier_quoted(quote: str, recharge: int, gift: int) -> bool:
-    """引句能否独立证明这一档（S-1-1 修复轮 F1）：时长按次数计，充值数不能兼作赠送数。
-    充值时长须出现；赠送 = 充值时该时长须至少出现 2 次，或写出总可看时长 r+g；赠送 ≠ 充值时须写出 g 或 r+g；
-    引句里出现 {r, g, r+g} 以外的时长即无效（引句混入了别的档）。"""
+_WATCH = re.compile(r"可看|观看|看|watch", re.IGNORECASE)
+
+
+def tier_quoted(quote: str, recharge: int, gift: int, single: bool = True) -> bool:
+    """引句能否独立证明这一档（修复轮 F1，收敛轮 C1）：时长按次数计，充值数不能兼作赠送数。
+    充值时长须出现；赠送 = 充值时该时长须至少出现 2 次；赠送 ≠ 充值时须写出 g。
+    「总可看时长 r+g」的解释只用于单档（single），且引句里须有「看 / 可看 / 观看」这类写合计可看时长的词。
+    引句里出现允许范围以外的时长即无效（引句混入了别的档）。"""
     days = quote_durations(quote)
-    if recharge not in days or any(d not in (recharge, gift, recharge + gift) for d in days):
+    total = single and bool(_WATCH.search(normalize(quote))) and recharge + gift in days
+    allowed = {recharge, gift} | ({recharge + gift} if total else set())
+    if recharge not in days or any(d not in allowed for d in days):
         return False
+    if total:
+        return True
     if gift == recharge:
-        return days.count(recharge) >= 2 or recharge + gift in days
-    return gift in days or recharge + gift in days
+        return days.count(recharge) >= 2
+    return gift in days
+
+
+# 原句定位（收敛轮 C2 / C4）：按句末标点与换行切分整封原文。
+_SENT_END = re.compile(r"[。；;!！?？\n\r]")
+
+
+def sentences(text: str) -> list[str]:
+    raw = unicodedata.normalize("NFKC", text or "").translate(_TRAD)
+    return [piece for piece in (normalize(part) for part in _SENT_END.split(raw)) if piece]
+
+
+def locate(quote: Any, text: str) -> list[str] | None:
+    """引句所在的原句（归一后）；引句跨句、为空或在任何一句里都找不到时返回 None。
+    同一引句出现在多句里时全部返回（调用方须对每一句都成立，保守）。"""
+    if not isinstance(quote, str):
+        return None
+    plain = normalize(unicodedata.normalize("NFKC", quote).translate(_TRAD)).strip("。；;!！?？")
+    if len(plain) < 2 or _SENT_END.search(plain):
+        return None
+    hits = [sentence for sentence in sentences(text) if plain in sentence]
+    return hits or None
 
 
 _RANGE = re.compile(r"(?:\d+|[零一二两三四五六七八九十]+)(?:个)?(?:星期|礼拜|天|日|周|月|年)?[-~—至到]"
@@ -459,7 +491,7 @@ def _check_tiers(tiers: Any, item: PlanItem, text: str) -> tuple[bool, str | Non
         r, g = _int_days(recharge), _int_days(gift)
         if r is None or g is None:
             return True, TIER_CONFLICT, {}, {}, ()
-        if not tier_quoted(tier["quote"], r, g):
+        if not tier_quoted(tier["quote"], r, g, single=len(tiers) == 1):
             return False, None, {}, {}, ()
         pairs.append((r, g))
     tiers_set = sorted(set(pairs))
@@ -500,7 +532,7 @@ def _pool(*groups: Any) -> dict[str, str]:
 
 
 def _check_packages(scope: str, entry: Mapping[str, Any], item: PlanItem, named: Mapping[str, tuple[str, str | None]],
-                    history: Sequence[Any] | None) -> tuple[str | None, dict, dict, tuple[str, ...]]:
+                    history: Sequence[Any] | None, text: str = "") -> tuple[str | None, dict, dict, tuple[str, ...]]:
     """按模型的适用范围核对节目包：返回 (不建原因, 写回字段, 期望值, 自动调整)。G / O / none 不展开，照用本条原列的包。"""
     if scope in ("E2", "uncertain"):
         return SCOPE_MANUAL, {}, {}, ()
@@ -511,14 +543,24 @@ def _check_packages(scope: str, entry: Mapping[str, Any], item: PlanItem, named:
     hist = _rows(list(history or ())) if history else None
     pool = _pool(named.values(), own, model_names, hist)
     quote = (entry.get("package_scope") or {}).get("quote") or ""
+    scope_sentences = locate(quote, text) if scope != "none" else []
     own_keys = {_key(c) for c, _ in own or ()}
     if scope == "G":
-        # F3：「任意包」后已列包时，引句里能逐一查实的包都须在本条行里；少一行即转人工（不靠模型自报）。
-        listed, ambiguous = mentions(quote, pool)
-        if ambiguous or not listed or not listed <= own_keys:
+        # F3 / C3：「任意包」后的列举项逐项须唯一查实且都在本条行里；任一项查不实、项数与查实数不等即转人工。
+        listed = enumerated(quote)
+        found: set[str] = set()
+        for piece in listed:
+            hit, ambiguous = mentions(piece, pool)
+            if ambiguous or len(hit) != 1:
+                return LISTED_MISSING, {}, {}, ()
+            found |= hit
+        if not listed or len(found) != len(listed) or not found <= own_keys:
             return LISTED_MISSING, {}, {}, ()
+    if scope != "none" and scope_sentences is None:
+        return SCOPE_LOCATE, {}, {}, ()
     excluded: set[str] = set()
-    for segment in excluded_segments(quote) if scope != "none" else ():
+    # F4 / C4：排除写法在引句所在的整句上找，不只看引句。
+    for segment in [seg for sentence in scope_sentences or () for seg in excluded_segments(sentence)]:
         # F4：排除的包须唯一查实，且与最终行无交集（交集在下面按最终行核）。
         found, ambiguous = mentions(segment, pool)
         if ambiguous or not found:
@@ -526,6 +568,8 @@ def _check_packages(scope: str, entry: Mapping[str, Any], item: PlanItem, named:
         excluded |= found
     if scope != "E1":
         return (EXPAND_EXCLUDED, {}, {}, ()) if excluded & own_keys else (None, {}, {}, ())
+    if item.benefit_type != GIFT_BENEFIT:
+        return EXPAND_NON_GIFT, {}, {}, ()   # C5：多包展开只对赠送时长开放
     if not own:
         return EXPAND_OUT_OF_BOUND, {}, {}, ()
     if any(_special(c) for c, _ in own):
@@ -556,23 +600,37 @@ def _check_packages(scope: str, entry: Mapping[str, Any], item: PlanItem, named:
         return EXPAND_MISMATCH, {}, {}, ()
     if excluded & chosen:
         return EXPAND_EXCLUDED, {}, {}, ()
-    # F6：展开只借当前包名，受赠包按本条优惠类型重定：赠送时长取「当前包_copy」；升级 / 特价取本条明确且唯一的受赠包。
-    own_gifts = {g for _, g in own}
+    # F6：展开只借当前包名，受赠包取「当前包_copy」（只有赠送时长会走到这里，C5）。
     value = [{"current_package": c, "gift_package": g} for c, g in own]
     for key in sorted(chosen - own_keys):
         current = named[key][0]
-        if item.benefit_type == GIFT_BENEFIT:
-            gift = f"{current}_copy"
-        elif len(own_gifts) == 1 and None not in own_gifts:
-            gift = next(iter(own_gifts))
-        else:
-            return EXPAND_GIFT, {}, {}, ()
-        value.append({"current_package": current, "gift_package": gift})
+        value.append({"current_package": current, "gift_package": f"{current}_copy"})
     if any(_special(row["current_package"]) for row in value):
         return EXPAND_SPECIAL, {}, {}, ()   # F5：最终行复核
     line = f"节目包按{basis}展开为 {len(value)} 行（申请写明其他包也适用）"
     changes = {} if len(value) == len(own) else {"packages": (value, f"申请写明其他包也适用，按{basis}展开")}
     return None, changes, {"packages": value}, (line,)
+
+
+def enumerated(quote: str) -> list[str]:
+    """G 引句里的列举项：有括号取括号内，否则取整句；按「、 , ， / 和 及 与 and」切分，去掉空项。"""
+    raw = unicodedata.normalize("NFKC", quote or "").translate(_TRAD)
+    inner = re.findall(r"[(（]([^()（）]*)[)）]", raw)
+    body = " ".join(inner) if inner else raw
+    pieces = re.split(r"[、,，/]|和|及|与|\band\b", body, flags=re.IGNORECASE)
+    return [piece.strip() for piece in pieces if piece.strip()]
+
+
+def _own_sentences_claimed(tiers: Any, text: str) -> bool:
+    """收敛轮 C2：每档引句所在原句里出现的全部充值时长，都须由本条自己的充值档认领；定位不到原句即不成立。"""
+    own = {r for r, _ in _tier_pairs(tiers)}
+    for tier in tiers if isinstance(tiers, list) else ():
+        found = locate(tier.get("quote") if isinstance(tier, Mapping) else None, text)
+        if found is None:
+            return False
+        if any(not recharge_durations(sentence) <= own for sentence in found):
+            return False
+    return True
 
 
 def _tier_pairs(tiers: Any) -> tuple[tuple[int, int], ...]:
@@ -611,13 +669,15 @@ def evaluate(reply: Any, plan: Plan | None, parsed: Parsed | None, text: str,
             scope_ok = False   # F3：引句须含触发它的范围用语，否则视同没说明
         any_scope = any_scope or (scope_ok and scope != "none")
         tiers_ok, block, changes, expect, lines = _check_tiers(entry.get("tiers"), item, text)
+        if tiers_ok and block is None and not _own_sentences_claimed(entry.get("tiers"), text):
+            block = TIER_ITEM_UNCLAIMED
         missing = entry.get("missing_packages")
         if block is None and (not isinstance(missing, list)
                               or any(not isinstance(m, str) or m.strip() for m in missing)):
             # 模型列出原文为本条写明却不在行里的包，或这一项不是列表（异常）：转人工。
             block = LISTED_MISSING
         if scope_ok and block is None:
-            reason, more, wanted, extra = _check_packages(scope, entry, item, named, (history or {}).get(index))
+            reason, more, wanted, extra = _check_packages(scope, entry, item, named, (history or {}).get(index), text)
             block = reason
             if reason is None:
                 changes, expect, lines = {**changes, **more}, {**expect, **wanted}, (*extra, *lines)
@@ -703,6 +763,7 @@ def _guard(plan: Plan, parsed: Parsed | None, text: str, expansion: Expansion | 
                 item = _block(item, MULTI_TIER, "recharge_days", CODE_MULTI_TIER)
             elif check.block is not None:
                 code = CODE_MULTI_TIER if "多档充值" in check.block else CODE_OTHER_PACKAGES
+                code = CODE_NON_GIFT if check.block == EXPAND_NON_GIFT else code
                 item = _block(item, check.block, "recharge_days" if code == CODE_MULTI_TIER else "packages", code)
             elif unclaimed:
                 item = _block(item, TIER_UNCLAIMED, "recharge_days", CODE_MULTI_TIER)
@@ -728,4 +789,5 @@ def blocked_reasons() -> Mapping[str, str]:
             "tier_conflict": TIER_CONFLICT, "tier_split": TIER_SPLIT, "tier_mismatch": TIER_MISMATCH,
             "tier_multiplier": TIER_MULTIPLIER, "expand_replan": EXPAND_REPLAN, "listed_missing": LISTED_MISSING,
             "tier_unclaimed": TIER_UNCLAIMED, "expand_excluded": EXPAND_EXCLUDED, "expand_special": EXPAND_SPECIAL,
-            "expand_gift": EXPAND_GIFT}
+            CODE_NON_GIFT: EXPAND_NON_GIFT, "tier_item_unclaimed": TIER_ITEM_UNCLAIMED,
+            "scope_locate": SCOPE_LOCATE}
