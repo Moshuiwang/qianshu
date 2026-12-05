@@ -64,28 +64,61 @@ def _created(e2e) -> list[str]:
     return [call[1] for call in e2e.flow.calls if call[0] == "create"]
 
 
-# ---------------------------------------------------------------- 规则本身
+# ---------------------------------------------------------------- 规则本身（整封口径，PR #266 修复轮）
 
-def test_other_packages_phrases():
-    assert G.other_packages_apply(OTHER_PACKAGES)
-    assert G.other_packages_apply("本次政策所有套餐均可享受")
-    assert G.other_packages_apply("Customers on other bouquets also enjoy the offer")
-    assert G.other_packages_apply("不限包，充值即送")
-    # 否定与无关写法不触发。
-    assert not G.other_packages_apply("用户充其他包不享受本政策")
-    assert not G.other_packages_apply("其他包除外")
-    assert not G.other_packages_apply(SINGLE)
-    assert not G.other_packages_apply("不限制用户升降包")
+# 两家审核给出的漏写法（合成句子）：全部须判不建。值为应命中的规则：scope = 多包，tier = 多档。
+MISSED = {
+    # 多包：反向语序、局部例外（不做例外判断）、繁体全角、换行、尾注、英文。
+    "本优惠也适用于其他套餐": "scope",
+    "用户充其他包亦享受，但甲包除外": "scope",
+    "用户充其他包不享受本政策": "scope",
+    "充值任意包即送7天": "scope",
+    "任意包充值一个月赠送一个月": "scope",
+    "所有节目包用户均可参加": "scope",
+    "本次活动所有套餐通用": "scope",
+    "其余包同样适用": "scope",
+    "各包用户均可": "scope",
+    "不限包，充值即送": "scope",
+    "用戶充其他節目包亦享受": "scope",
+    "ＤＴＴ所有節目包均可": "scope",
+    "用户充其\n他包亦享受": "scope",
+    "1.甲包用户 充一个月赠送一个月\n2.乙包用户 充一个月赠送一个月\n备注：以上政策全部产品适用": "scope",
+    "Customers on other bouquets also enjoy the offer": "scope",
+    "Valid for any package": "scope",
+    "applies to all plans": "scope",
+    "every package is eligible": "scope",
+    # 多档：周档月档并存、省略第二个「充」、不带单位、按包分档、繁体、英文、「充 X 看 Y」双档、跨条目单档不同。
+    "充一个月赠送一个月,充值一周赠送一周,允许多买多赠": "tier",
+    "充30天送3天或7天送1天": "tier",
+    "充1送1，充3送2": "tier",
+    "月包送7天，周包送1天": "tier",
+    "充一個月贈送一個月，充值一週贈送一週": "tier",
+    "充１个月送１个月，充１周送１周": "tier",
+    "recharge 1 month get 1 month free, recharge 1 week get 1 week free": "tier",
+    "充1个月看2个月，充2个月看4个月": "tier",
+    "充1个月或3个月，均可参加": "tier",
+    "1.甲包用户 充一个月送一个月\n2.乙包用户 充一个月送两个月": "tier",
+    "充值一个月赠送\n一个月；充值一周赠送一周": "tier",
+}
 
 
-def test_recharge_tiers():
-    assert G.recharge_tiers(MULTI_TIER) == {(30, 30), (7, 7)}
-    assert G.recharge_tiers(SINGLE) == {(30, 30)}
-    # 同一档换写法（天 / 月）仍是一档；「看 N 个月」不算「送」。
-    assert G.recharge_tiers("充30天送30天，即充一个月送一个月") == {(30, 30)}
-    assert G.recharge_tiers(WATCH_TWO) == set()
-    assert G.recharge_tiers("recharge 1 month get 1 month free, recharge 1 week get 1 week") == {(30, 30), (7, 7)}
-    assert G.recharge_tiers("充十二个月送两个月") == {(360, 60)}
+@pytest.mark.parametrize("text, rule", MISSED.items())
+def test_missed_phrasings_hit(text, rule):
+    if rule == "scope":
+        assert G.other_packages_apply(text)
+    else:
+        assert G.multi_tier(text)
+
+
+@pytest.mark.parametrize("text", [
+    SINGLE,
+    WATCH_TWO,
+    "充一个月送一个月，即充一送一",
+    "活动期 2026年11月16日——2026年11月30日，充一个月送一个月",
+    "不限制用户升降包，充值 30 天送 3 天",
+])
+def test_plain_single_package_single_tier_not_hit(text):
+    assert not G.other_packages_apply(text) and not G.multi_tier(text)
 
 
 def test_reason_texts_are_categorised():
@@ -124,11 +157,29 @@ def test_multi_tier_with_other_packages_not_built(e2e):
     assert _created(e2e) == []
 
 
-def test_other_items_tiers_do_not_leak(e2e):
-    """另一条自己的档位不算进本条：两条各一档（不同）时都照常建。"""
+def test_two_items_with_different_single_tiers_both_blocked(e2e):
+    """整封口径宁多拦：两条各自单档但赠送值不同，整封会建条目都不建。"""
     _live(e2e, [Spec("XA_month", content=SINGLE, **FUTURE),
                 Spec("XA_week", content="充值一周赠送一周,允许多买多赠", **FUTURE)])
-    assert sorted(_created(e2e)) == ["XA_month", "XA_week"]
+    assert _created(e2e) == []
+    [message] = e2e.messages(G.MULTI_TIER)
+    assert message.count(G.MULTI_TIER) == 2
+
+
+def test_footnote_scope_blocks_every_item(e2e):
+    """尾注里的范围用语对整封所有条目生效（以前会被划进末条主段、只拦末条）。"""
+    e2e.application("<a1@example.org>", [Spec("XA_a", content=SINGLE, **FUTURE),
+                                         Spec("XA_b", content=SINGLE, **FUTURE)])
+    key = next(iter(e2e.pipeline.specs))
+    specs = e2e.pipeline.specs.pop(key)
+    text = key + "备注：以上政策所有套餐通用\n"
+    e2e.pipeline.specs[text] = specs
+    e2e.mail.application("<a2@example.org>", text, when=T0)
+    e2e.mail.reply("<r1@example.com>", "<a2@example.org>", text="同意")
+    e2e.run()
+    assert _created(e2e) == []
+    [message] = e2e.messages(G.OTHER_PACKAGES)
+    assert message.count(G.OTHER_PACKAGES) == 2
 
 
 # ---------------------------------------------------------------- Q-2 补全天数不一致
@@ -168,7 +219,8 @@ def test_drill_counts_guarded_items_as_not_built(e2e):
     assert by_name["XA_other_pkg"]["buildable"] is False
     assert by_name["XA_other_pkg"]["buildable_test"] is False
     assert by_name["XA_other_pkg"]["reason"] == G.OTHER_PACKAGES
-    assert by_name["XA_plain"]["buildable"] is True
+    # 整封口径：同封的单档单包条目一并不建。
+    assert by_name["XA_plain"]["buildable"] is False and by_name["XA_plain"]["reason"] == G.OTHER_PACKAGES
     assert e2e.flow.count("create") == 0
 
 

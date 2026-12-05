@@ -4,11 +4,19 @@
 不改写充值档与天数（展开范围属产品取舍）。判定全部是确定规则（不调用模型），只作用于本来会建的条目，
 其余条目原样返回。
 
-1. 多包适用：本条原文（本条主段 + 不属于任何一条的共享段落）写明「其他包 / 所有包也享受」等，
-   节目包只按申请所列行建会漏行 → 不建。
-2. 多档充值：本条原文写出两档及以上不同的「充 N 送 M」（如月档与周档并存），草稿只能建一档 → 不建。
+修复轮（PR #266 审核）：逐句规则漏写法（反向语序、局部例外、省略第二个「充」、繁体全角、尾注归属），
+① ② 改为粗粒度整封口径：判定文本一律用整封原文（已遮盖地址），先 NFKC 归一、常用繁简映射、去换行与空白，
+不按条目切段，不做否定与例外判断；命中即整封所有会建条目不建。
+
+1. 多包适用：整封出现「其他 / 其它 / 其余 / 所有 / 全部 / 任意 / 任何 / 各 / 不限」与「包 / 套餐 / 节目包 / 产品」
+   的组合（或英文 other / any / all / every 与 package / bouquet / plan 的组合）。
+2. 多档充值：整封抽出「数字 + 天 / 日 / 周 / 星期 / 月 / 个月 / 年」时长；前面紧挨「送 / 赠 / 免费 / 多看 / 看 /
+   free / bonus / extra」的计为赠送档，前面紧挨「充 / 买 / 购 / recharge / pay / buy」的计为充值档。
+   整封不同赠送档（按天换算去重）≥2，或同一句（按句号、分号、问叹号切，换行不切）里充值时长 ≥2 种，
+   或不带单位的不同「充 N 送 M」≥2，即判多档。
+   宁多拦：同封两条政策各自单档但赠送值不同也会被拦。
 3. 补全天数不一致：同一申请里同优惠类型、另一天数相同的条目，充值 / 赠送天数取值不一致，
-   且其中有模型补全的取值 → 这些模型补全的条目都不建（无法证明哪一条对）。
+   且其中有模型补全的取值 → 这些模型补全的条目都不建（无法证明哪一条对）。同封只有一条补全时不拦（残余记账）。
 
 原因文字是固定文案，不带申请原文；群汇报归入「需人工确认取值」。
 """
@@ -17,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -33,102 +42,119 @@ CODE_FILL_MISMATCH = "fill_days_mismatch"
 MODEL_SOURCE = "模型补全"
 DAY_FIELDS = (("recharge_days", "gift_days", "充值天数"), ("gift_days", "recharge_days", "赠送天数"))
 
+# ---- 归一 ----
+_TRAD = str.maketrans({
+    "個": "个", "週": "周", "贈": "赠", "適": "适", "選": "选", "種": "种", "餘": "余", "於": "于", "費": "费",
+    "買": "买", "購": "购", "優": "优", "參": "参", "與": "与", "節": "节", "兩": "两", "禮": "礼", "為": "为",
+    "無": "无", "價": "价", "時": "时", "間": "间", "長": "长", "門": "门", "這": "这", "級": "级", "內": "内",
+    "務": "务", "戶": "户", "類": "类", "產": "产", "質": "质", "續": "续", "應": "应", "當": "当", "額": "额",
+    "條": "条", "張": "张", "從": "从", "單": "单", "雙": "双", "觀": "观", "閱": "阅", "訂": "订", "閒": "闲",
+})
+
+
+def normalize(text: str) -> str:
+    """NFKC（全角转半角）+ 常用繁简映射 + 去掉换行与空白。"""
+    text = unicodedata.normalize("NFKC", text or "").translate(_TRAD)
+    return re.sub(r"\s+", "", text)
+
+
 # ---- 1. 多包适用 ----
-_PACKAGE_WORD = r"(?:节目|产品)?(?:包|套餐)"
-_OTHER_PACKAGE = re.compile(r"(?:其他|其它|别的|所有|全部|任意|任何)(?:的)?" + _PACKAGE_WORD)
-_ANY_PACKAGE = re.compile(r"不限(?:定)?" + _PACKAGE_WORD + r"|全包(?:适用|通用|享受)")
-_ENJOY = re.compile(r"享|适用|参加|参与|有效|可以|均可|通用")
-_NEGATED = re.compile(r"不享|不适用|不参|无效|不可|不能|除外|不包括|不含|不在|无法")
-_EN_OTHER_PACKAGE = re.compile(r"\b(?:other|all|any)\s+(?:the\s+)?(?:bouquets?|packages?)\b", re.IGNORECASE)
-_EN_NEGATED = re.compile(r"\b(?:not|excluded?|except)\b", re.IGNORECASE)
-_WINDOW = 16
+_SCOPE = re.compile(r"(?:其他|其它|其余|所有|全部|任意|任何|各|不限)[^。，,；;：:！!？?、]{0,3}?"
+                    r"(?:节目包|套餐|产品|包(?!括|含))")
+_EN_SCOPE = re.compile(r"\b(?:other|any|all|every)\b(?:\s+\w+){0,2}?\s+(?:packages?|bouquets?|plans?)\b",
+                       re.IGNORECASE)
+
+
+def other_packages_apply(text: str) -> bool:
+    """整封出现范围用语与包 / 套餐的组合即命中；不做否定与例外判断（宁可不建）。"""
+    english = unicodedata.normalize("NFKC", text or "")
+    return bool(_SCOPE.search(normalize(text)) or _EN_SCOPE.search(english))
+
 
 # ---- 2. 多档充值 ----
-_NUM = r"(\d+|[一二两三四五六七八九十]+|半)"
-_UNIT = r"(?:个)?\s*(月|周|星期|礼拜|天|日|年)"
-_TIER = re.compile(r"(?:充值|充|购买|买)\s*" + _NUM + r"\s*" + _UNIT + r"[^\n。；;充买]{0,12}?(?:赠送|赠|送)\s*"
-                   + _NUM + r"\s*" + _UNIT)
-_EN_UNIT = r"(months?|weeks?|days?)"
-_EN_TIER = re.compile(r"\b(?:recharge|pay|buy|subscribe)\s+(\d+)\s*" + _EN_UNIT
-                      + r"[^\n.;]{0,24}?\b(?:get|free|gift|bonus|extra)\b[^\n.;\d]{0,12}?(\d+)\s*" + _EN_UNIT,
-                      re.IGNORECASE)
-_UNIT_DAYS = {"月": 30, "周": 7, "星期": 7, "礼拜": 7, "天": 1, "日": 1, "年": 365,
-              "month": 30, "week": 7, "day": 1}
-_CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_UNIT_DAYS = {"天": 1, "日": 1, "周": 7, "星期": 7, "礼拜": 7, "月": 30, "年": 365,
+              "day": 1, "week": 7, "month": 30, "year": 365}
+_DURATION = re.compile(r"(\d+(?:\.\d+)?|[零一二两三四五六七八九十]+|半)(?:个)?(星期|礼拜|天|日|周|月|年)")
+_EN_DURATION = re.compile(r"(\d+)\s*(day|week|month|year)s?\b", re.IGNORECASE)
+_DATES = re.compile(r"\d{4}年(?:\d{1,2}月(?:\d{1,2}[日号])?)?|\d{1,2}月\d{1,2}[日号]|\d{4}[./-]\d{1,2}(?:[./-]\d{1,2})?")
+_GIFT_MARK = re.compile(r"送|赠|免费|看")          # 含「多看」
+_RECHARGE_MARK = re.compile(r"充|买|购")
+_EN_GIFT = re.compile(r"\b(?:free|bonus|extra|gift|get)\b", re.IGNORECASE)
+_EN_RECHARGE = re.compile(r"\b(?:recharge|pay|buy|subscribe|purchase)\b", re.IGNORECASE)
+_EN_GIFT_AFTER = re.compile(r"^\s*(?:free|bonus|extra)\b", re.IGNORECASE)
+_LOOKBACK = 6
+_EN_LOOKBACK = 24
+_SENTENCE = re.compile(r"[。；;!！?？]")   # 不按换行切：换行可能断在一句中间
+_NUM = r"(\d+|[零一二两三四五六七八九十]+)"
+# 不带单位的「充 N 送 M」（如「充1送1，充3送2」）：第二个数后不跟时长单位。
+_BARE = re.compile(r"(?:充|买)值?" + _NUM + r"[^\d送赠]{0,3}?(?:赠送|送|赠)" + _NUM + r"(?!\d|个|星期|礼拜|天|日|周|月|年)")
+
+
+def _last(pattern: re.Pattern, text: str) -> int:
+    found = [m.start() for m in pattern.finditer(text)]
+    return found[-1] if found else -1
 
 
 def _number(text: str) -> float | None:
-    if text.isdigit():
+    try:
         return float(text)
+    except ValueError:
+        pass
     if text == "半":
         return 0.5
     if "十" in text:
         tens, _, ones = text.partition("十")
-        if len(tens) > 1 or len(ones) > 1:
+        if len(tens) > 1 or len(ones) > 1 or (tens and tens not in _CN_DIGITS) or (ones and ones not in _CN_DIGITS):
             return None
-        value = (_CN_DIGITS.get(tens, 0) if tens else 1) * 10 + (_CN_DIGITS.get(ones, 0) if ones else 0)
-        return float(value) if (not tens or tens in _CN_DIGITS) and (not ones or ones in _CN_DIGITS) else None
+        return float((_CN_DIGITS[tens] if tens else 1) * 10 + (_CN_DIGITS[ones] if ones else 0))
     return float(_CN_DIGITS[text]) if text in _CN_DIGITS else None
 
 
-def _days(number: str, unit: str) -> float | None:
-    value = _number(number)
-    per = _UNIT_DAYS.get(unit.lower().rstrip("s"))
-    return None if value is None or per is None else value * per
+def _durations(sentence: str) -> tuple[set[float], set[float], set[tuple[float, float]]]:
+    """一句里的（赠送档, 充值档, 不带单位的充送对），按天换算。时长前若干字内最近的标记决定归属。"""
+    gifts, recharges = set(), set()
+    plain = _DATES.sub("|", normalize(sentence))
+    for match in _DURATION.finditer(plain):
+        value = _number(match[1])
+        if not value:
+            continue
+        days = value * _UNIT_DAYS[match[2]]
+        before = plain[max(0, match.start() - _LOOKBACK):match.start()]
+        gift, recharge = _last(_GIFT_MARK, before), _last(_RECHARGE_MARK, before)
+        if gift > recharge:
+            gifts.add(days)
+        elif recharge > gift:
+            recharges.add(days)
+    bare = set()
+    for match in _BARE.finditer(plain):
+        r, g = _number(match[1]), _number(match[2])
+        if r and g:
+            bare.add((r, g))
+    english = unicodedata.normalize("NFKC", sentence)
+    for match in _EN_DURATION.finditer(english):
+        days = float(match[1]) * _UNIT_DAYS[match[2].lower()]
+        before = english[max(0, match.start() - _EN_LOOKBACK):match.start()]
+        gift, recharge = _last(_EN_GIFT, before), _last(_EN_RECHARGE, before)
+        if gift > recharge or (gift < 0 and recharge < 0 and _EN_GIFT_AFTER.search(english[match.end():])):
+            gifts.add(days)
+        elif recharge > gift:
+            recharges.add(days)
+    return gifts, recharges, bare
 
 
-def recharge_tiers(text: str) -> set[tuple[float, float]]:
-    """原文里写出的「充 N 送 M」档（按天归一）。月按 30 天、周按 7 天。"""
-    tiers = set()
-    for pattern in (_TIER, _EN_TIER):
-        for match in pattern.finditer(text):
-            recharge, gift = _days(match[1], match[2]), _days(match[3], match[4])
-            if recharge and gift:
-                tiers.add((recharge, gift))
-    return tiers
-
-
-def other_packages_apply(text: str) -> bool:
-    """原文写明其他 / 所有包也享受（其后一小段内有「享受 / 适用」且未被否定）。"""
-    compact = re.sub(r"[ \t　]+", "", text)
-    if _ANY_PACKAGE.search(compact):
-        return True
-    for match in _OTHER_PACKAGE.finditer(compact):
-        window = re.split(r"[\n。；;]", compact[match.end():match.end() + _WINDOW], maxsplit=1)[0]
-        before = compact[max(0, match.start() - 4):match.start()]
-        if _ENJOY.search(window) and not _NEGATED.search(window) and not re.search(r"除|不含|不包括", before):
+def multi_tier(text: str) -> bool:
+    """整封不同赠送档 ≥2、不带单位的不同充送对 ≥2，或同一句里充值时长 ≥2 种。"""
+    text = unicodedata.normalize("NFKC", text or "").translate(_TRAD)
+    gifts: set[float] = set()
+    bare: set[tuple[float, float]] = set()
+    for sentence in _SENTENCE.split(text):
+        g, r, b = _durations(sentence)
+        gifts |= g
+        bare |= b
+        if len(r) >= 2:
             return True
-    for match in _EN_OTHER_PACKAGE.finditer(text):
-        around = text[max(0, match.start() - 24):match.end() + 24]
-        if not _EN_NEGATED.search(around):
-            return True
-    return False
-
-
-# ---- 本条原文 ----
-
-def _spans(parsed: Parsed | None) -> list[tuple[int, int] | None]:
-    spans = []
-    for ref in getattr(parsed, "drafts", ()) or ():
-        span = getattr(getattr(ref, "parsed", None), "source_span", None)
-        if span is None:
-            span = getattr(ref, "source_span", None)
-        spans.append(tuple(span) if isinstance(span, (tuple, list)) and len(span) == 2 else None)
-    return spans
-
-
-def item_text(text: str, spans: Sequence[tuple[int, int] | None], index: int | None) -> str:
-    """本条主段 + 不属于任何一条的共享段落（前言、备注）；本条段落取不到时用整封。"""
-    span = spans[index] if index is not None and 0 <= index < len(spans) else None
-    if span is None or not 0 <= span[0] < span[1] <= len(text):
-        return text
-    covered = [False] * len(text)
-    for other in spans:
-        if other is not None and 0 <= other[0] < other[1] <= len(text):
-            for i in range(other[0], other[1]):
-                covered[i] = True
-    shared = "".join(ch if not covered[i] else "\n" for i, ch in enumerate(text))
-    return text[span[0]:span[1]] + "\n" + shared
+    return len(gifts) >= 2 or len(bare) >= 2
 
 
 # ---- 3. 补全天数 ----
@@ -211,15 +237,15 @@ def guard_plan(plan: Plan | None, parsed: Parsed | None, text: str) -> Plan | No
 
 
 def _guard(plan: Plan, parsed: Parsed | None, text: str) -> Plan:
-    spans = _spans(parsed)
+    scope = other_packages_apply(text)
+    tiers = multi_tier(text)
     mismatches = fill_mismatches(plan.items, parsed)
     items = []
     for pos, item in enumerate(plan.items):
         if item.buildable or item.buildable_test:
-            source = item_text(text or "", spans, item.draft_index)
-            if other_packages_apply(source):
+            if scope:
                 item = _block(item, OTHER_PACKAGES, "packages", CODE_OTHER_PACKAGES)
-            elif len(recharge_tiers(source)) > 1:
+            elif tiers:
                 item = _block(item, MULTI_TIER, "recharge_days", CODE_MULTI_TIER)
             elif pos in mismatches:
                 name, label = mismatches[pos]
