@@ -186,20 +186,19 @@ def test_duplicate_or_in_batch_same_name_not_built(world):
 
 # ---------- 测试档 ----------
 
-def test_test_mode_prefix_one_create_and_single_delete(world):
+def test_test_mode_prefix_one_create_then_manual_delete(world):
+    """0.7.0（G699）：测试单建成、回读一致后主路不调用删除，台账记「待人工删除」。"""
     from approval_fakes import item
     world.mode, world.targets, world.live_since = "test", ("<rep1@example.com>",), None
     world.mingdao.items = [item("1", "甲国-一"), item("2", "甲国-二")]
-    world.mingdao.delete_result = Failed("50013")
     _live_app(world, 1, when=T0 - timedelta(days=200))  # 历史回复，不受水位限制
     world.run(times=3)
     creates = [c for c in world.mingdao.calls if c[0] == "create"]
     assert creates == [("create", TEST_PREFIX + "甲国-一", "https://docs.example.invalid/archive")]
     assert world.archive.calls == [("<app1@example.org>", True)]
-    deletes = [c for c in world.mingdao.calls if c[0] == "delete"]
-    assert deletes == [("delete", "rec101", TEST_PREFIX + "甲国-一")]
-    [result] = world.reporter.of(TestDeleteResult)
-    assert result.outcome == "failed" and result.reason == "50013"
+    assert world.mingdao.count("delete") == 0
+    assert world.reporter.of(TestDeleteResult) == []
+    assert [(r["status"], r["test"]) for r in world.ledger.sends()] == [("manual_delete", 1)]
     assert world.reporter.of(Built)[0].test
     assert ("【测试】甲国-二", "测试档每次至多建 1 张") in world.reporter.of(NotBuilt)[0].reasons
 
@@ -334,7 +333,7 @@ def test_not_built_reasons_are_categorized(world):
     _live_app(world, 1)
     world.run()
     [event] = world.reporter.of(NotBuilt)
-    assert event.categories == ("needs_applicant", "needs_configurer", "other")
+    assert event.categories == ("needs_applicant", "needs_configurer", "needs_configurer")
     assert world.mingdao.count("create") == 0
 
 

@@ -196,7 +196,8 @@ def test_tag_availability_at_approval_time(world):
     assert stats["by_company"]["公司不明"]["tag_rate"] is None
     combo = stats["by_combo"]["定向 × 充值赠送"]
     assert (combo["tags_total"], combo["tags_available"]) == (3, 1)
-    assert combo["categories"] == {"needs_applicant": 1, "needs_configurer": 1, "other": 0}
+    assert combo["categories"] == {"needs_applicant": 1, "needs_configurer": 1, "rule_blocked": 0, "needs_review": 0,
+                                   "system_issue": 0, "other": 0}
     assert "当时缺标签" in (world.tmp / "drill" / f"{fingerprint('<app1@example.org>')[:16]}.md").read_text()
 
 

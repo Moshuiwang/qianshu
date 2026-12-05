@@ -36,7 +36,7 @@
 重启后凭台账 `values` 与 `approval_url` 还原拟写入值回读，还原不了返回 Failed；`ArchiveAdapter` → `feishu.archive.publish`；
 `ReportAdapter` → `feishu.report.Reporter`，演练汇总的不建原因按 `block_category` 归到 `report.BLOCK_REASONS`。
 @ 配置负责人按产品文档 6.5：正式档建单结果（建成、未建）、同意回复无法处理（整封不建、未判为同意）、存档失败或结果未知、
-建单结果未知、写错停写都 @；演练汇总、测试档逐条不建与测试单建删结果、运行提示不 @。建成与测试单汇报带 Flow 给出的「自动调整」
+建单结果未知、写错停写都 @；演练汇总、测试档逐条不建与测试单建成结果（写「测试单请人工删除」，G699）、运行提示不 @。建成与测试单汇报带 Flow 给出的「自动调整」
 （如「互斥组按默认填是」），条目落台账时一并保存，重启回读后照列。
 出口比对登记值（`service.sensitive_values`）含飞书 / 明道云凭据、官方接口令牌与应用 ID、网页会话 cookie（每次出现新会话值
 即刷新解析、群汇报与存档的登记）。群消息不带审批回复原文，已判同意只写「邮件审批：已判同意」；消息里的链接命中出口比对时，
@@ -73,6 +73,9 @@
 清除 / 重置都记录 UTC 时刻与说明。
 
 ### delete-test（0.6.4.3，G696，一次性补删测试单）
+
+0.7.0（G699）起测试单由人工删除，本命令保留不用。只由守望者单次执行；并发执行无条件更新保护（两个实例可能选中同一行），
+不得同时跑两个。
 
 ```
 python -m qianshu --approval <档位私有文件> --env-file <业务私有配置> --mingdao-config <明道云私有配置> delete-test [--id <send 行号>]
@@ -122,7 +125,7 @@ python -m qianshu --approval <档位私有文件> --env-file <业务私有配置
 | `reason_side` | str \| null | 0.6.3 F2：最终采用哪一侧的原因：`parse` / `mingdao`；可建时为 null |
 | `buildable_test` | bool | 0.6.3 F3 引入；0.6.4 起已验证组合清单取消（G673），与 `buildable` 同值，保留字段不改汇总结构 |
 | `adjustments` | list | 0.6.4：建单侧「自动调整」，含模型补全项「字段名：值（依据：…）」（只有依据，不含申请原文）；补全后的条目已重走解析校验与明道云侧全部门禁 |
-| `category` | str \| null | 不建原因归类：`needs_applicant`（需申请人补充，如「公司不确定：需申请人补充」）/ `needs_configurer`（需配置人先建，如「缺标签：需配置人先建」）/ `other`；可建时为 null |
+| `category` | str \| null | 不建原因归类：`needs_applicant`（需申请人补充，如「公司不确定：需申请人补充」）/ `needs_configurer`（需配置人先建，如「缺标签：需配置人先建」）/ `rule_blocked`（规则不放行，如互斥组为否）/ `needs_review`（需人工核对，如平台已有同名、申请含附件）/ `system_issue`（运行异常，如存档失败、登录失效）/ `other`（未登记文本兜底，0.7.0 起已知原因都不落这里）；可建时为 null |
 | `missing` | list[str] | 缺的前置 |
 | `tags` | list | 每个标签 `{name, created_at, status}`：`created_at` 为标签行创建时间（UTC ISO，查不到为 null）；`status` 为 `available`（早于同意回复时间，同意时刻可查到）/ `missing`（当时缺标签）/ `unknown`（回复时间未知） |
 | `values` | object | 拟写入值（字段名 → 值） |
@@ -149,7 +152,7 @@ python -m qianshu --approval <档位私有文件> --env-file <业务私有配置
 | `same_tag` | G626：`{blocked, renewal, overlap, undetermined}`，正式档会被同标签门禁拦下的条数（演练档 plan 不拦，按 existing_same_tag 计），其中续期 / 重叠 / 无法判定 |
 | `limit_reached` / `remaining` | 是否达到回放上限、剩余未跑封数；达到时另有 `note`：「已达回放上限，余 N 封未跑」 |
 | `preface` | 仅配置了 `QIANSHU_APPROVAL_DRILL_PREFACE` 时出现，原文；群里演练汇总的第一行 |
-| `by_country` / `by_combo` / `by_company` | 键为国家（缺省「国家不明」）/「政策类型 × 优惠类型」/ 公司（缺省「公司不明」）；值为 `{items, buildable, buildable_test, blocked, rate, compared, compared_with_diff, names_compared, names_matched, name_match_rate, reasons{原因码: 计数}, categories{needs_applicant, needs_configurer, other}, tags_total, tags_available, tags_unknown, tag_rate, parse_reasons, mingdao_reasons, reason_sides}`（新增项口径同 `totals`）；`rate` = buildable / items，对照（duplicate）条目不计入 blocked；`tag_rate` = tags_available / (tags_total − tags_unknown)，即「同意时刻标签可查率」；`name_match_rate` = names_matched / names_compared（G624，按公司看 `by_company`） |
+| `by_country` / `by_combo` / `by_company` | 键为国家（缺省「国家不明」）/「政策类型 × 优惠类型」/ 公司（缺省「公司不明」）；值为 `{items, buildable, buildable_test, blocked, rate, compared, compared_with_diff, names_compared, names_matched, name_match_rate, reasons{原因码: 计数}, categories{needs_applicant, needs_configurer, rule_blocked, needs_review, system_issue, other}, tags_total, tags_available, tags_unknown, tag_rate, parse_reasons, mingdao_reasons, reason_sides}`（新增项口径同 `totals`）；`rate` = buildable / items，对照（duplicate）条目不计入 blocked；`tag_rate` = tags_available / (tags_total − tags_unknown)，即「同意时刻标签可查率」；`name_match_rate` = names_matched / names_compared（G624，按公司看 `by_company`） |
 
 ## 台账（sqlite，approval 独占）
 
@@ -201,7 +204,8 @@ python -m qianshu --approval <档位私有文件> --env-file <业务私有配置
 - 地址遮盖的末段（TLD）只认 ASCII 字母，local 段不含汉字 / 全角字符：中文 TLD（如 .中国）的地址、
   local 段含汉字的地址不遮。这样中文正文与地址之间不加空格时，两侧文字（如限制条件）不会被一起遮掉。
 - 每轮开头收尾：`sent` 无记录 ID → 按名回读一次报结果未知，不重发；`created` 未回读 → 补回读，不一致置停写位；
-  测试单 `match` 未删 → 删一次；`deleting` → 报删除结果未知，不重发；申请已占用但未完成 → 发一次「申请已占用但未完成：需人工核对」。
+  测试单回读一致记 `manual_delete`（待人工删除，0.7.0 G699 起主路不调用删除）；旧版本留下的测试单 `match` → 改记 `manual_delete`，不删；
+  `deleting`（旧版本）→ 报删除结果未知，不重发；申请已占用但未完成 → 发一次「申请已占用但未完成：需人工核对」。
   重启后条目从台账还原（`payload=None`），回读端口须能按 `values` 核对，做不到返回 Failed / Unknown（按不一致处理）。
 - 测试单回读不一致或无法完成：保留不删，台账状态 `pending_guardian`（待守望者核对，`status` 命令可见），置停写位，群告警只附名称与不一致字段名。
 - 测试档平移基准取未经 R1 改写的原始起止日期（`Parsed.original_dates` → `plan(..., original_dates)`），主路核对 `original_start` 属于原始开始日期。

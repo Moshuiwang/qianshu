@@ -56,7 +56,7 @@ def test_test_order_report_lists_default_mutual_exclusion(e2e):
     e2e.application("<a1@example.org>", [Spec("XA_gold")])
     e2e.mail.reply("<r1@example.com>", "<a1@example.org>")
     e2e.run()
-    created = [m for m in e2e.messages("测试单「【测试】XA_gold」已建") if "尚未删除" in m]
+    created = [m for m in e2e.messages("测试单「【测试】XA_gold」已建") if "测试单请人工删除" in m]
     assert len(created) == 1 and "自动调整：\n- 互斥组按默认填是" in created[0]
 
 
@@ -94,7 +94,7 @@ def test_65_test_order_results_not_mentioned(e2e):
     e2e.application("<a1@example.org>", [Spec("XA_gold"), Spec("XA_silver")])
     e2e.mail.reply("<r1@example.com>", "<a1@example.org>")
     e2e.run()
-    for needle in ("测试档每次至多建 1 张", "已删除，回读确认记录不存在"):
+    for needle in ("测试档每次至多建 1 张", "测试单请人工删除"):   # 0.7.0（G699）
         assert "<at " not in _only(e2e, needle)
 
 

@@ -98,21 +98,53 @@ def test_recover_claimed_without_record_reports_once(world):
 
 
 def test_recover_test_delete_in_flight_not_resent(world):
+    """旧版本留下的 deleting 行：报删除结果未知，不重发（0.7.0 起主路不再发删除）。"""
     world.mode, world.targets = "test", ("<rep1@example.com>",)
+    send = world.ledger.register_send("test", "<app9@example.org>", "1", TEST_PREFIX + "甲", True, T0)
+    world.ledger.update_send(send, "deleting", T0, record_id="rec9")
+    engine = _restart(world)
+    engine.run_once()
+    engine.run_once()
+    assert world.mingdao.count("delete") == 0
+    [result] = world.reporter.of(TestDeleteResult)
+    assert result.outcome == "unknown"
+    assert [r["status"] for r in world.ledger.sends()] == ["delete_unknown"]
 
-    def crash(record_id, name):
-        world.mingdao.calls.append(("delete", record_id, name))
-        raise Crash
-    world.mingdao.delete_test = crash
+
+def test_recover_legacy_test_match_becomes_manual_delete(world):
+    """0.7.0（G699）：旧版本留下的测试单 match（回读一致、未删）改记待人工删除，不调用删除。"""
+    world.mode, world.targets = "test", ("<rep1@example.com>",)
+    send = world.ledger.register_send("test", "<app9@example.org>", "1", TEST_PREFIX + "甲", True, T0)
+    world.ledger.update_send(send, "match", T0, record_id="rec9")
+    engine = _restart(world)
+    engine.run_once()
+    engine.run_once()
+    assert world.mingdao.count("delete") == 0 and world.mingdao.count("readback") == 0
+    assert [(r["status"], r["record_id"]) for r in world.ledger.sends()] == [("manual_delete", "rec9")]
+
+
+def test_recover_test_created_reads_back_then_manual_delete(world):
+    """测试单建成后、回读前进程中断：重启补回读，一致即记待人工删除，不调用删除。"""
+    world.mode, world.targets = "test", ("<rep1@example.com>",)
+    calls = {"n": 0}
+    original = world.mingdao.readback
+
+    def readback(record_id, item):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise Crash
+        return original(record_id, item)
+    world.mingdao.readback = readback
     _app(world, 1)
     with pytest.raises(Crash):
         world.run()
     engine = _restart(world)
     engine.run_once()
     engine.run_once()
-    assert world.mingdao.count("delete") == 1
-    [result] = world.reporter.of(TestDeleteResult)
-    assert result.outcome == "unknown"
+    assert calls["n"] == 2 and world.mingdao.count("create") == 1 and world.mingdao.count("delete") == 0
+    assert [r["status"] for r in world.ledger.sends()] == ["manual_delete"]
+    [built] = world.reporter.of(Built)
+    assert built.test and built.name.startswith(TEST_PREFIX)
 
 
 # ---------- 2. 多个正文段一起判定 ----------

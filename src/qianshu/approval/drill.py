@@ -25,7 +25,7 @@ from .redact import redact
 from ..mail.imap import MailError, MailUnavailable
 from .judge import contains_original, judge_reply
 from .ports import (
-    NEEDS_APPLICANT, NEEDS_CONFIGURER, OTHER_REASON, Comparison, DrillSummary, Failed, MailReader, NotFound,
+    CATEGORIES, Comparison, DrillSummary, Failed, MailReader, NotFound,
     PlanItem, name_key, reason_category,
 )
 
@@ -330,7 +330,7 @@ def _bucket() -> dict[str, Any]:
     return {"items": 0, "buildable": 0, "buildable_test": 0, "blocked": 0, "rate": None, "compared": 0,
             "compared_with_diff": 0, "reasons": defaultdict(int),
             "names_compared": 0, "names_matched": 0, "name_match_rate": None,
-            "categories": {NEEDS_APPLICANT: 0, NEEDS_CONFIGURER: 0, OTHER_REASON: 0},
+            "categories": {category: 0 for category in CATEGORIES},
             "tags_total": 0, "tags_available": 0, "tags_unknown": 0, "tag_rate": None,
             "parse_reasons": defaultdict(int), "mingdao_reasons": defaultdict(int), "reason_sides": defaultdict(int)}
 
