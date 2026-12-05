@@ -927,7 +927,8 @@ def main(argv: list[str] | None = None) -> int:
                              "一起单独启动新主路常驻服务。--trial-switches 只用于核对 050 开关未开。")
     parser.add_argument("approval_command", nargs="?", choices=("delete-test",), metavar="delete-test",
                         help="守望者一次性命令（0.6.4.3）：与 --approval、--env-file、--mingdao-config 一起，"
-                             "补删一张删除前置失败、删除请求从未发出的【测试】单；常驻主路在跑时拒绝。")
+                             "补删一张删除前置失败、删除请求从未发出的【测试】单；常驻主路在跑时拒绝。"
+                             "只由守望者单次执行；并发执行无条件更新保护。0.7.0 起测试单由人工删除，本命令保留不用。")
     parser.add_argument("--id", type=int, help="delete-test 指定台账 send 行号；不给则取第一条可处理行。")
     args = parser.parse_args(argv)
     if (args.approval_command is not None or args.id is not None) and args.approval is None:
