@@ -50,6 +50,13 @@ SAME_TAG_UNCONFIRMED = "同标签查重未确认，未建单"
 HISTORY_UNPROVEN = "状态历史无法证明未提交"   # 0.6.4.3 起只作提示，不再拦删除；保留常量供台账旧行识别
 HISTORY_OTHER = "状态历史显示进过其他状态"
 LOGIN_EXPIRED = "明道云网页登录失效，重新登录一次后仍失效，本批不建"
+# 0.7.0（#251，G714）：同公司缺同类型「配置完成」历史政策时，借同国他公司同类型最近一条的人员 / 通知字段。
+NO_TYPE_HISTORY = "本公司缺该类型历史政策"
+FALLBACK_LABELS = ("审批人", "配置人", "通知发送人群", "通知发送人群-错误")   # 只借这 4 个字段（按表单字段名）
+OWN_NAME_LABEL = "公司名称-使用"   # 兜底时不照抄，取本公司公司表的值
+FALLBACK_BASIS = "同国他公司同类型政策"
+FALLBACK_WARNING = "本单人员/通知字段借自同国他公司，提交前请核对审批人、配置人、通知人群"
+FALLBACK_OWN_NAME_MISSING = "本公司缺公司名称-使用（同国他公司兜底不照抄，公司表取不到）"
 _RELATION = 29
 _SUBTABLE = 34
 
@@ -387,8 +394,13 @@ class Flow:
         template_id = self.template_rule(lookup, context, values, controls)
         if template_id is None:
             template_id = flow.get("templates", {}).get(company)
+        borrowed = False
         if template_id is None:
-            raise Missing("本公司缺该类型历史政策")
+            # 0.7.0（G714）：同国他公司兜底；同国映射不可靠或同国也没有来源时照旧交人工，原因文本不变。
+            template_id = same_country_done(lookup, context, values, controls)
+            if template_id is None:
+                raise Missing(NO_TYPE_HISTORY)
+            borrowed = True
         template = lookup.template_cells(template_id)
         shifted = mode == "测试" and self.shift_dates is not None
         if shifted:
@@ -460,10 +472,20 @@ class Flow:
                 encoded, shown = O.encode_cell(None, spec), None
             elif key is not None and key in values:
                 encoded, shown = self._draft_cell(lookup, control, spec, values[key]), values[key]
+            elif borrowed and spec["label"] == OWN_NAME_LABEL:
+                shown = lookup.own_company_name(context)
+                encoded = O.encode_cell(shown, spec)
+                _note(lookup, f"{OWN_NAME_LABEL}：{shown}（依据：本公司公司表）")
+            elif borrowed and spec["label"] not in FALLBACK_LABELS:
+                raise Missing(f"{NO_TYPE_HISTORY}（同国他公司兜底不借字段「{spec['label']}」）")
             else:
                 encoded = lookup.template_copy(template_id, template, control, spec)
+                if borrowed:
+                    _note(lookup, f"{spec['label']}：{_people(template.get(control))}（依据：{FALLBACK_BASIS}）")
             written.append({"controlId": control, "type": spec["type"], "value": encoded})
             preview.append((spec["label"], shown if shown is not None else encoded))
+        if borrowed:
+            _note(lookup, FALLBACK_WARNING)
         request = self._request()
         payload = request.payload(written)
         O.require(O.decode(payload)["receiveControls"] == written, "请求与拟写入值不一致")
@@ -747,10 +769,31 @@ class CompanyContext:
 
 def latest_same_type_done(lookup, context, values, controls):
     """S-0-5 规则：同公司 + 同政策类型 + 同优惠类型 + 状态「配置完成」，取创建时间最新 1 条；最新时刻并列即不唯一。"""
+    row = _latest_done(lookup, context.rows, values, controls)
+    return None if row is None else row["rowId"]
+
+
+def same_country_done(lookup, context, values, controls):
+    """0.7.0（#251，G714）兜底来源：同国其他公司 + 同政策类型 + 同优惠类型 + 「配置完成」，取创建时间最新 1 条
+    （并列按 G686 取最新）。同国按公司表映射（见 `Lookup.same_country_rows`）；映射不可靠或没有来源返回 None。"""
+    found = lookup.same_country_rows(context)
+    if not found:
+        return None
+    rows = sorted((row for row, _ in found), key=lookup.created, reverse=True)
+    row = _latest_done(lookup, rows, values, controls)
+    if row is None:
+        return None
+    source = next(name for candidate, name in found if candidate is row)
+    _note(lookup, f"照抄来源：同国他公司「{source}」同类型最近一条配置完成政策")
+    return row["rowId"]
+
+
+def _latest_done(lookup, ordered, values, controls):
+    """按创建时间新到旧排好的历史政策里，同政策类型 + 同优惠类型 + 「配置完成」的最新一条；没有返回 None。"""
     history = lookup.config["flow"]["history"]
     done = history.get("done_status", "配置完成")
     status = lookup.config["official"]["status_control"]
-    rows = [row for row in context.rows
+    rows = [row for row in ordered
             if _text(row.get(controls["policy_type"])) == values["policy_type"]
             and _text(row.get(controls["benefit_type"])) == values["benefit_type"]
             and history_status(row.get(status), lookup.config["official"].get("status_map") or {}) == done]
@@ -761,7 +804,22 @@ def latest_same_type_done(lookup, context, values, controls):
         tied = [row for row in rows if lookup.created(row) == lookup.created(rows[0])]
         rows = sorted(tied, key=lambda row: str(row.get("rowId")), reverse=True)
         _note(lookup, "历史政策多条并列，取最新一条为照抄来源")
-    return rows[0]["rowId"]
+    return rows[0]
+
+
+def _people(cell):
+    """成员单元格的显示值（自动调整用）：姓名以「、」连接；读不出姓名时写「（未显示姓名）」，空为「（空）」。"""
+    try:
+        items = O.decode(cell) if isinstance(cell, str) and cell.startswith("[") else cell
+    except Exception:
+        items = None
+    if items in (None, "", []):
+        return "（空）"
+    if not isinstance(items, list):
+        return "（未显示姓名）"
+    names = [next((i[k] for k in ("fullname", "fullName", "name") if O.receipt(i.get(k))), None)
+             if isinstance(i, dict) else None for i in items]
+    return "、".join(names) if names and all(names) else "（未显示姓名）"
 
 
 def _note(lookup, text):
@@ -966,6 +1024,7 @@ class Lookup:
         self._schema = None
         self._templates = {}
         self._relations = {}
+        self._country = {}   # 0.7.0（G714）：公司行 ID（小写）→（公司表本公司行, 同 COUNTRY_ID 各行）
 
     def _list(self, view, control, value):
         api = self.api
@@ -1133,6 +1192,7 @@ class Lookup:
         siblings = [r for r in self.web_rows("company", "", self.equals("company", "country_id", country_id))
                     if str(r.get(columns["country_id"])) == str(country_id)]
         O.require(any(r.get("rowid") == row["rowid"] for r in siblings), UNCERTAIN_COMPANY, Missing)
+        self._country[row["rowid"].lower()] = (row, tuple(siblings))
         if len(siblings) > 1 and code is None:
             # 0.6.4（G686）：同国多家公司、未登记公司代码时，按公司表精确命中的这一家取值（解析侧已按 F7 / 默认公司选定）。
             _note(self, f"同国多家公司，按解析所得公司「{company_name}」取值（未登记公司代码）")
@@ -1208,6 +1268,60 @@ class Lookup:
             _note(self, "公司ID取公司表值（历史政策公司ID缺失、不唯一或不一致）")
             written = company_id
         return CompanyContext(name, sid, written, tuple(ordered), tuple(everything), lookup_value, company_control)
+
+    def same_country_rows(self, context):
+        """0.7.0（#251，G714）同国他公司的「已配置」历史政策：[(行, 来源公司中文名)]，各公司内按创建时间新到旧。
+
+        国家映射取公司表：与本公司 COUNTRY_ID 相同的其他公司行。政策表的「公司名称」「公司编码」按公司区分，
+        同一真实国家下各公司取值不同，不能直接拿来判同国；COUNTRY_ID 也有非真实国家的分组（如总部类主体）
+        和已删除主体，所以另要求本公司与他公司的中文名都以本封国家的查找值开头，不满足的他公司不作来源。
+        映射取不到（本公司未经公司表现查、查找值缺失）返回空列表，调用方按「本公司缺该类型历史政策」交人工。
+        他公司政策按政策表「公司名称」等于其中文名读取，再按公司关联只留该公司；读取问题照常抛出（不建）。"""
+        own = self._country.get(str(context.company).lower())
+        prefix = context.lookup_value
+        if own is None or not O.receipt(prefix):
+            return []
+        columns = self.config["flow"]["web"]["company"]["columns"]
+        row, siblings = own
+        if not str(row.get(columns["name_cn"]) or "").startswith(prefix):
+            return []
+        history = self.config["flow"]["history"]
+        official = self.config["official"]
+        status, status_map = official["status_control"], official.get("status_map") or {}
+        configured = set(history.get("configured_statuses") or CONFIGURED_STATUSES)
+        found = []
+        for other in siblings:
+            sid, name = other.get("rowid"), other.get(columns["name_cn"])
+            if not O.receipt(sid) or sid.lower() == row["rowid"].lower():
+                continue
+            if not (isinstance(name, str) and name.startswith(prefix)):
+                continue
+            if name not in self._history:
+                self._history[name] = self._list(history["view"], history["company_name_control"], name)
+            rows = []
+            for policy in self._history[name]:
+                try:
+                    items = self.relation_items(policy["rowId"], policy.get(context.company_control),
+                                                context.company_control)
+                except O.OutletConflict:
+                    raise
+                except Exception:
+                    raise Missing("历史政策公司关联读取未确认") from None
+                if [s.lower() for s, _ in items] == [sid.lower()] and \
+                        history_status(policy.get(status), status_map) in configured:
+                    rows.append(policy)
+            found.extend((policy, name) for policy in sorted(rows, key=self.created, reverse=True))
+        return found
+
+    def own_company_name(self, context):
+        """0.7.0（G714）兜底时「公司名称-使用」取本公司公司表的值：列登记在 `flow.web.company.columns.name_en`。
+        未登记或取不到时抛 Missing（该字段不是解析草稿字段，接不上模型补全，交人工）。"""
+        column = self.config["flow"]["web"]["company"]["columns"].get("name_en")
+        own = self._country.get(str(context.company).lower())
+        value = own[0].get(column) if own is not None and O.receipt(column) else None
+        if not (isinstance(value, str) and value.strip()):
+            raise Missing(FALLBACK_OWN_NAME_MISSING)
+        return value
 
     def dedup_rows(self, context):
         """0.7.0（#251）同标签查重用的同公司政策：history 视图所得的 all_rows，并上 official.search.view_ids
