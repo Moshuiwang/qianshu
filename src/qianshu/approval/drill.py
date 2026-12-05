@@ -289,10 +289,12 @@ def _replay_one(engine: Engine, app_id: str, reply: Mapping[str, Any], text: str
             plan = engine.plan(parsed, today)
             # 0.6.4：演练档同样走模型补全，看放宽后的可建数（演练写入仍为 0）。
             parsed, plan = engine.fill(text, parsed, plan, today)
+            from .fill import run_expansion
             from .flow import with_hints
             from .guard import guard_plan
-            # 0.8.0（#259 S-1-6）：多包适用、多档充值、补全天数不一致的条目不建（与主路同口径）。
-            plan = guard_plan(with_hints(plan, parsed), parsed, text)
+            # 0.9.0（#270 S-1-1）：节目包适用范围与充值档由模型说明、guard 硬校验；补全天数不一致照旧不建（与主路同口径）。
+            parsed, plan, expansion = run_expansion(engine, text, parsed, plan, today)
+            plan = guard_plan(with_hints(plan, parsed), parsed, text, expansion)
             if plan is None:
                 record.update(status="plan_failed", failure="建单前置核对异常")
             else:

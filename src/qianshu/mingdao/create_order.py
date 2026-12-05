@@ -1563,7 +1563,8 @@ def draft_package_names(row):
     return normalize_template_name(row["current_package"]), normalize_template_name(row["gift_package"])
 
 
-def relation_package_names(row, spec):
+def relation_package_names(row, spec, *, raw=False):
+    """子表关联行的（当前包, 受赠包）名：默认归一后（比对用）；raw=True 时为原显示名（0.9.0 多包展开交模型用）。"""
     def name(mapping):
         value = row[mapping["control"]]
         if value is None or value == "" or value == [] or value == "[]":
@@ -1576,7 +1577,7 @@ def relation_package_names(row, spec):
         except (ValueError, KeyError, TypeError, IndexError):
             raise Stop("节目包与模板不同，需人工") from None
         require(receipt(value), "节目包与模板不同，需人工")
-        return normalize_template_name(value)
+        return value if raw else normalize_template_name(value)
 
     return name(spec["current"]), name(spec["gift"])
 

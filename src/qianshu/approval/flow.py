@@ -23,6 +23,7 @@ from ..config import ApprovalSettings
 from ..mail.imap import MailError, MailUnavailable
 from ..mail.message import request_text
 from . import drill
+from .fill import run_expansion
 from .guard import guard_plan
 from .judge import contains_original, judge_reply
 from .ledger import HeaderRow, Ledger
@@ -402,7 +403,9 @@ class Engine:
         else:
             plan = self.plan(parsed, today)
             parsed, plan = self.fill(text, parsed, plan, today)
-            plan = guard_plan(with_hints(plan, parsed), parsed, text)
+            # 0.9.0（#270 S-1-1）：范围用语 / 多个时长触发时由模型逐条说明适用范围、节目包行与充值档，guard 硬校验。
+            parsed, plan, expansion = run_expansion(self, text, parsed, plan, today)
+            plan = guard_plan(with_hints(plan, parsed), parsed, text, expansion)
             if plan is None:
                 self.report(NotBuilt(reply, app_id, ((WHOLE, "建单前置核对异常"),), authored))
             else:

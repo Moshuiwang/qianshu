@@ -212,7 +212,7 @@ def metered_fill_call(config: Mapping[str, str], *, on_usage: Callable[[str, int
 class ReadOnlyMingdao:
     """明道云端口只放行只读方法；建单、回读、删除一律计数后抛 WriteBlocked。"""
 
-    READS = frozenset({"ready", "plan", "compare_existing", "history", "lookup"})
+    READS = frozenset({"ready", "plan", "compare_existing", "history", "history_packages", "lookup"})
     WRITES = {"create": "mingdao_create", "readback": "mingdao_readback", "delete_test": "mingdao_delete"}
 
     def __init__(self, inner: Any, writes: Counter) -> None:

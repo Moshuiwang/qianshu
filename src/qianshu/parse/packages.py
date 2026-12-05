@@ -339,6 +339,7 @@ def resolve_packages(results: dict[str, FieldResult], *, levels_snapshot: Callab
         # 本条有任何档位声明（不论状态）：整项待核，已查实的行保留供人工查看（收敛轮 4）。
         results["packages"] = issue(results["packages"], "package_tiers_unresolved")
     if adjusted and hints is not None:
-        # 不自动补行：按申请所列行建单，提醒提交前核对。
+        # 解析侧不补行：按申请所列行取行，提醒提交前核对。原文明写其他包也适用时，060 主路 0.9.0 起由模型展开、
+        # approval/guard.py 硬校验后改按展开后的行建单（产品文档 6.4 F4.1e），展开的条目不再带这条提醒。
         hints.extend([ROWS_HINT.format(count=len(selected)), *dict.fromkeys(adjusted)])
     return candidates

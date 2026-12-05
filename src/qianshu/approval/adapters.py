@@ -446,6 +446,15 @@ class MingdaoAdapter:
             return {}, {}
         return lookup(ref.export, ref.index, country, tuple(fields))
 
+    def history_packages(self, item: PlanItem, country: str | None, today: date | None = None):
+        """0.9.0（#270 S-1-1）只读：同公司同类型最近一条「配置完成」政策的节目包行（判定日之前创建、去掉专用包），
+        交 approval/fill.run_expansion 作多包展开的历史依据。只转发 Flow 的只读方法，没有任何写路径；拿不到给 None。"""
+        ref = getattr(item.payload, "ref", None)
+        lookup = getattr(self.flow, "history_packages", None)
+        if ref is None or lookup is None or not country:
+            return None
+        return lookup(ref.export, ref.index, country, today)
+
     # ---- 写入 ----
     def create(self, item: PlanItem, approval_url: str | None):
         from ..mingdao import flow as F

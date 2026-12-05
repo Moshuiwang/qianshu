@@ -8,6 +8,10 @@
 - `accept`：只收请求过的字段，值非空、依据非空；入口限制字段（互斥组、触发次数、生效倍数）的取值与原文候选
   冲突时不收（R7：原文明确为「否」仍转人工）。依据里不得夹带申请原文。
 - `ModelFiller`：FillPort 的模型实现，沿用解析的 Anthropic 配置；回复是一个 JSON 对象。
+- 0.9.0（Trace #270 S-1-1）节目包适用范围与充值档：原文出现范围用语或多个时长时（approval/guard.py 的触发），
+  对本来会建的条目整封调用一次模型（`ModelFiller.expand`，提示为 fill-prompt.md 的第二部分），逐条给出适用范围、
+  展开后的完整节目包行与充值档，并附原文引句；同公司同类型最近一条「配置完成」政策的节目包行由程序现查后一并给模型。
+  `run_expansion` 交 guard.evaluate 硬校验，通过的写回草稿（来源记「模型补全」）并重新走明道云侧全部门禁。
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +143,15 @@ def adjustment_lines(values: Mapping[str, tuple[Any, str]], labels: Mapping[str,
 # ---------------------------------------------------------------- 模型实现
 
 PROMPT_FILE = "fill-prompt.md"
+# fill-prompt.md 以这一行分成两部分：前一部分是字段补全的系统提示，后一部分是节目包适用范围与充值档的系统提示。
+EXPAND_MARKER = "<!-- 节目包适用范围与充值档 -->"
+_DEFAULT_PROMPT = Path(__file__).resolve().parents[3] / "rules" / PROMPT_FILE
+
+
+def split_prompt(text: str) -> tuple[str, str]:
+    """返回 (补全提示, 展开提示)；没有分隔行时展开提示为空。"""
+    head, sep, tail = (text or "").partition(EXPAND_MARKER)
+    return (head.rstrip() + "\n", tail.strip() + "\n") if sep else (text, "")
 
 
 def load_prompt(rules_dir: Path, private: Path | None = None) -> str:
@@ -179,7 +193,13 @@ class ModelFiller:
 
     def __init__(self, call: Callable[[str, str], str], system: str) -> None:
         self.call = call
-        self.system = system
+        self.system, self.expand_system = split_prompt(system)
+        if not self.expand_system.strip():
+            # 私有补全提示没有第二部分时，展开提示用仓库内的通用提示。
+            try:
+                self.expand_system = split_prompt(_DEFAULT_PROMPT.read_text(encoding="utf-8"))[1]
+            except OSError:
+                self.expand_system = ""
 
     def fill(self, request: FillRequest):
         user = json.dumps({
@@ -196,6 +216,145 @@ class ModelFiller:
             _LOG.warning("approval_fill_failed error=%s", type(error).__name__)
             return Unknown("模型补全调用失败")
         return parse_reply(reply, request.missing)
+
+    def expand(self, payload: Mapping[str, Any]) -> dict | None:
+        """整封一次：节目包适用范围、展开后的节目包行与充值档。取不出 JSON 或调用失败返回 None（由 guard 按没有说明处理）。"""
+        if not self.expand_system.strip():
+            return None
+        try:
+            reply = self.call(self.expand_system, json.dumps(dict(payload), ensure_ascii=False, default=str))
+        except Exception as error:
+            _LOG.warning("approval_expand_failed error=%s", type(error).__name__)
+            return None
+        return parse_expand_reply(reply)
+
+
+def parse_expand_reply(text: str) -> dict | None:
+    """回复须是一个 JSON 对象，含 policies 对象；否则 None。"""
+    text = (text or "").strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("policies"), dict):
+        return None
+    return data
+
+
+# ---------------------------------------------------------------- 0.9.0 节目包展开与多档（主路与演练同口径）
+
+EXPAND_FIELDS = ("policy_name", "benefit_type", "user_tags", "packages", "recharge_days", "gift_days",
+                 "repeat_bonus", "effective_multiplier")
+
+
+def _current_names(value: Any) -> list[str]:
+    from .guard import _rows
+
+    return [current for current, _ in _rows(value) or ()]
+
+
+def expansion_payload(text: str, targets, parsed, history: Mapping[int, Any]) -> dict[str, Any]:
+    """模型输入：原文（已遮盖地址）、本来会建的条目、本封点名包并集、各条同公司同类型最近一条政策的节目包。"""
+    from .guard import named_packages
+
+    policies = []
+    for item in targets:
+        values = {name: (item.values or {}).get(name) for name in EXPAND_FIELDS}
+        values["packages"] = _current_names(values["packages"])
+        policies.append({"key": str(item.draft_index), **values})
+    return {
+        "application": text,
+        "policies": policies,
+        "named_packages": [row[0] for row in named_packages(parsed).values()],
+        "company_history_packages": {str(index): _current_names(rows) for index, rows in history.items()},
+    }
+
+
+def run_expansion(engine: Any, text: str, parsed: Any, plan: Any, today: Any):
+    """补全之后、guard 之前调用。返回 (parsed, plan, Expansion | None)。
+
+    只在原文触发范围用语或多个时长、且有本来会建的条目时调用模型（整封一次）；测试 / 正式档计入每日解析上限，
+    达上限即不调（这些条目由 guard 按没有说明不建）。校验通过且需改值的条目写回草稿后整封重新 plan，
+    重新 plan 前已有的「自动调整」按条目保留；重新 plan 失败时这些条目由 guard 按「重新核对未完成」不建。"""
+    from .guard import evaluate, multi_tier, other_packages_apply
+    from .ports import Mode
+
+    if plan is None or getattr(parsed, "failure", None):
+        return parsed, plan, None
+    targets = [item for item in plan.items if (item.buildable or item.buildable_test) and item.draft_index is not None]
+    if not targets or not (other_packages_apply(text) or multi_tier(text)):
+        return parsed, plan, None
+    expand = getattr(engine.filler, "expand", None)
+    if expand is None:
+        return parsed, plan, None
+    if engine.mode is not Mode.DRYRUN:
+        day = engine.now().date().isoformat()
+        if engine.ledger.parses_on(day) >= engine.settings.daily_parse_limit:
+            return parsed, plan, None
+        engine.ledger.count_parse(engine.now())
+    history = _history_packages(engine, targets, parsed, today)
+    try:
+        reply = expand(expansion_payload(text, targets, parsed, history))
+    except Exception:
+        reply = None
+    engine.tally("expand_calls")
+    expansion = evaluate(reply, plan, parsed, text, history)
+    changes = {index: dict(check.changes) for index, check in expansion.items.items() if check.changes}
+    if not changes:
+        return parsed, plan, expansion
+    refill = getattr(engine.parser, "refill", None)
+    replanned = None
+    if refill is not None:
+        try:
+            refilled = refill(parsed, changes, today)
+            replanned = engine.plan(refilled, today)
+        except Exception:
+            _LOG.warning("approval_expand_refill_failed count=1")
+            replanned = None
+    if replanned is None:
+        # 写回失败：改值的条目保持旧值，guard 比对期望值不符即不建。
+        return parsed, plan, expansion
+    before = {item.draft_index: item for item in plan.items}
+    items = []
+    for item in replanned.items:
+        old = before.get(item.draft_index)
+        if old is not None and not old.buildable and not item.buildable:
+            item = old   # 本来就不建的条目保留原因（含补全失败的说明）
+        elif old is not None:
+            item = replace(item, adjustments=tuple(dict.fromkeys((*old.adjustments, *item.adjustments))))
+        items.append(item)
+    return refilled, replace(replanned, items=tuple(items)), expansion
+
+
+def _history_packages(engine: Any, targets, parsed, today: Any) -> dict[int, Any]:
+    """只读现查同公司同类型最近一条「配置完成」政策的节目包行（明道云端口的 history_packages(item, country, today)，
+    没有则空）。today 为本次判定日：只取判定日之前创建的历史政策（演练档为同意回复日，正式档为当天）。
+    缓存键为本条草稿查实的公司（草稿「公司」值，不是整封的国家）+ 政策类型 + 优惠类型 + 判定日（修复轮 F7）；
+    草稿公司取不到时不缓存、逐条查。读取出错按查不到处理（E1 展开即不建）。"""
+    from .guard import _draft_value
+    lookup = getattr(engine.mingdao, "history_packages", None)
+    if lookup is None:
+        return {}
+    cache: dict[tuple, Any] = {}
+    out: dict[int, Any] = {}
+    for item in targets:
+        company = _draft_value(parsed, item.draft_index, "company")
+        key = (company, item.policy_type, item.benefit_type, today) if isinstance(company, str) and company else None
+        if key is None or key not in cache:
+            try:
+                found = lookup(item, getattr(parsed, "country", None), today)
+            except Exception:
+                _LOG.warning("approval_history_packages_failed count=1")
+                found = None
+            if key is None:
+                out[item.draft_index] = found
+                continue
+            cache[key] = found
+        out[item.draft_index] = cache[key]
+    return out
 
 
 def anthropic_call(config: Mapping[str, str]) -> Callable[[str, str], str]:

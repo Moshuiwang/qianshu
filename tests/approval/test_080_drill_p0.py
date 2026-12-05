@@ -2,6 +2,9 @@
 
 用例句式取自演练里触发 P0 的真实申请，已脱敏为虚构文本：国家、公司、包名、标签、户数、号码、记录 ID 全部替换，
 只保留句式。模型调用全部用替身，不连任何真实系统。
+
+0.9.0（#270 S-1-1）起两类写法只作触发：这里的用例都没有模型的适用范围 / 充值档说明（没有展开端口），
+因此仍不建；有说明时的放行与硬校验见 test_090_expand.py。
 """
 
 from __future__ import annotations
@@ -170,7 +173,7 @@ def test_multi_tier_with_other_packages_not_built(e2e):
 
 
 def test_two_items_with_different_single_tiers_both_blocked(e2e):
-    """整封口径宁多拦：两条各自单档但赠送值不同，整封会建条目都不建。"""
+    """触发多个时长而没有模型的充值档说明：两条都不建（有说明时各自单档照常建，见 test_090_expand.py）。"""
     _live(e2e, [Spec("XA_month", content=SINGLE, **FUTURE),
                 Spec("XA_week", content="充值一周赠送一周,允许多买多赠", **FUTURE)])
     assert _created(e2e) == []
@@ -231,7 +234,7 @@ def test_drill_counts_guarded_items_as_not_built(e2e):
     assert by_name["XA_other_pkg"]["buildable"] is False
     assert by_name["XA_other_pkg"]["buildable_test"] is False
     assert by_name["XA_other_pkg"]["reason"] == G.OTHER_PACKAGES
-    # 整封口径：同封的单档单包条目一并不建。
+    # 触发了范围用语而没有模型说明：同封的单档单包条目一并不建。
     assert by_name["XA_plain"]["buildable"] is False and by_name["XA_plain"]["reason"] == G.OTHER_PACKAGES
     assert e2e.flow.count("create") == 0
 
