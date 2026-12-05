@@ -15,7 +15,8 @@ import json
 import os
 import tempfile
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -43,12 +44,37 @@ def fingerprint(message_id: str) -> str:
     return hashlib.sha256(message_id.encode("utf-8")).hexdigest()
 
 
+@dataclass(frozen=True)
+class DrillOptions:
+    """080 一次性只读演练（drill_once）对演练档的附加约束；常驻演练档不挂（engine 上没有 drill_options）。
+
+    - until：水位，只取发送时刻 ≤ until 的回复（发送时刻未知的不取）；
+    - newest：样本上限，按同意回复发送时刻取最近的若干封申请；
+    - first：只跑样本里的前 N 封（试通用，样本按发送时刻从新到旧）；
+    - halt()：每封开跑前调用，返回非空文字即停（费用上限），汇总写「停止于第 k 封」；
+    - start(app_id) / enrich(record, reply)：逐封开跑前与逐封 json 写出前的钩子（用量、写入计数、群汇报预览）。
+    """
+
+    until: datetime | None = None
+    newest: int | None = None
+    first: int | None = None
+    halt: Callable[[], str | None] | None = None
+    start: Callable[[str], None] | None = None
+    enrich: Callable[[dict, Mapping[str, Any]], None] | None = None
+
+
+def _options(engine: Any) -> DrillOptions | None:
+    options = getattr(engine, "drill_options", None)
+    return options if isinstance(options, DrillOptions) else None
+
+
 def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
     ledger = engine.ledger
     if ledger.has_notice(SUMMARY_NOTICE):
         return
     settings = engine.settings
     now = engine.now()
+    options = _options(engine)
     if settings.targets:
         rows = []
         for target in settings.targets:
@@ -63,6 +89,9 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
         rows = [row for row in ledger.headers("sent")
                 if row.sender == engine.owner and row.message_id
                 and row.sent_at is not None and row.sent_at >= cutoff]
+    if options is not None and options.until is not None:
+        # 080：只取水位之前（含）发出的回复；发送时刻未知的不取。
+        rows = [row for row in rows if row.sent_at is not None and row.sent_at <= options.until]
 
     # 第一段：逐封判定（只读正文，不解析），结果先落台账。
     for row in rows:
@@ -101,12 +130,30 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
             if ledger.replay_app(item["application_id"]) is None:
                 pending[item["application_id"]] = item
     limit_reached = False
-    for app_id, reply in sorted(pending.items(), key=lambda pair: pair[1]["sent_at"] or ""):
+    halted: dict[str, Any] | None = None
+    order = sorted(pending.items(), key=lambda pair: pair[1]["sent_at"] or "")
+    if options is not None:
+        order, done = _sample(ledger, options)
+    for app_id, reply in order:
         if ledger.replay_parsed() >= settings.replay_limit:
             limit_reached = True
             break
+        if options is not None:
+            if options.first is not None and done >= options.first:
+                limit_reached = True
+                break
+            reason = options.halt() if options.halt is not None else None
+            if reason:
+                halted = {"reason": reason, "after": done}
+                limit_reached = True
+                break
+            if options.start is not None:
+                options.start(app_id)
+            done += 1
         app_row = ledger.find("inbox", app_id)
         if app_row is None:
+            if options is not None:
+                done -= 1
             continue  # 索引正在重建，下轮再跑。
         try:
             attachments = reader.attachments("inbox", validity["inbox"], app_row.uid)
@@ -117,28 +164,89 @@ def run(engine: Engine, reader: MailReader, validity: dict[str, int]) -> None:
             ledger.claim_replay(app_id, reply["reply_id"], engine.now())
             ledger.finish_replay(app_id, "unreadable", None, "邮件读不出，交人工", [])
             engine.tally("not_built")
+            _early_record(engine, app_id, reply, "unreadable", "邮件读不出，交人工")
             continue
         ledger.claim_replay(app_id, reply["reply_id"], engine.now())
         if attachments:
             ledger.finish_replay(app_id, "attachments", None, "申请含附件 / 图片未解析，交人工", [])
             engine.tally("not_built")
+            _early_record(engine, app_id, reply, "attachments", "申请含附件 / 图片未解析，交人工")
             continue
         if contains_original(tuple(json.loads(reply["authored_json"] or "[]")), raw):
             ledger.finish_replay(app_id, "no_separation", None, "新写部分与原文之间没有分隔", [])
             engine.tally("not_built")
+            _early_record(engine, app_id, reply, "no_separation", "新写部分与原文之间没有分隔")
             continue
         _replay_one(engine, app_id, reply, redact(raw))
-    remaining = sum(1 for app_id in pending if ledger.replay_app(app_id) is None)
+    if options is not None:
+        remaining = sum(1 for app_id, _ in order if ledger.replay_app(app_id) is None)
+    else:
+        remaining = sum(1 for app_id in pending if ledger.replay_app(app_id) is None)
     if remaining and ledger.replay_parsed() >= settings.replay_limit:
         limit_reached = True
 
     stats = summarize(engine, limit_reached, remaining)
+    if options is not None:
+        stats["sample"] = {"until": options.until.isoformat() if options.until else None,
+                           "newest": options.newest, "first": options.first, "size": len(order)}
+        if halted is not None:
+            stats["halted"] = halted
+            stats["note"] = f"{halted['reason']}，停止于第 {halted['after']} 封（已跑完 {halted['after']} 封），余 {remaining} 封未跑"
     directory = settings.drill_dir
     if directory is not None:
         _write(directory / "summary.json", json.dumps(stats, ensure_ascii=False, indent=2, default=str))
     if remaining == 0 or limit_reached:
         if ledger.notice_once(SUMMARY_NOTICE, engine.now()):
             engine.report(DrillSummary(stats))
+
+
+def _sample(ledger: Any, options: DrillOptions) -> tuple[list, int]:
+    """080：样本 = 判同意且对上申请的回复（每封申请取最早一封回复），按回复发送时刻从新到旧取最近 newest 封。
+    续跑时样本不变（含已跑过的）；返回（样本中尚未占用的申请，样本中已跑完的封数）。"""
+    first_reply: dict[str, Any] = {}
+    for item in ledger.replay_replies():
+        if item["outcome"] != "approved" or not item["application_id"]:
+            continue
+        if options.until is not None and not _not_after(item["sent_at"], options.until):
+            continue  # 副本里早先（不带水位）判过的回复也按水位剔除
+        known = first_reply.get(item["application_id"])
+        if known is None or (item["sent_at"] or "") < (known["sent_at"] or ""):
+            first_reply[item["application_id"]] = item
+    newest_first = sorted(first_reply.items(), key=lambda pair: pair[1]["sent_at"] or "", reverse=True)
+    if options.newest is not None:
+        newest_first = newest_first[:options.newest]
+    todo, done = [], 0
+    for app_id, reply in newest_first:
+        row = ledger.replay_app(app_id)
+        if row is None:
+            todo.append((app_id, reply))
+        elif row["status"] != "claimed":
+            done += 1
+    return todo, done
+
+
+def _not_after(sent_at: str | None, until: datetime) -> bool:
+    try:
+        return sent_at is not None and datetime.fromisoformat(sent_at) <= until
+    except ValueError:
+        return False
+
+
+def _early_record(engine: Any, app_id: str, reply: Mapping[str, Any], status: str, failure: str) -> None:
+    """080：未进解析就交人工的申请也写一份逐封 json（只在 drill_once 挂了 DrillOptions 时写）。"""
+    options = _options(engine)
+    directory = engine.settings.drill_dir
+    if options is None or directory is None:
+        return
+    record: dict[str, Any] = {
+        "schema": SCHEMA, "application_fp": fingerprint(app_id), "reply_fp": fingerprint(reply["reply_id"]),
+        "reply_sent_at": reply["sent_at"], "today": None, "country": None, "status": status,
+        "failure": failure, "items": [],
+    }
+    if options.enrich is not None:
+        options.enrich(record, reply)
+    _write(directory / f"{record['application_fp'][:16]}.json",
+           json.dumps(record, ensure_ascii=False, indent=2, default=str))
 
 
 CUT_UNCERTAIN = "not_approved:cut"
@@ -206,6 +314,9 @@ def _replay_one(engine: Engine, app_id: str, reply: Mapping[str, Any], text: str
     engine.tally("not_built", 1 if status != "done" else sum(1 for item in record["items"] if not item["buildable"]))
     engine.ledger.finish_replay(app_id, status, record["country"], record["failure"], rows)
     directory = engine.settings.drill_dir
+    options = _options(engine)
+    if options is not None and options.enrich is not None:
+        options.enrich(record, reply)
     if directory is not None:
         stem = record["application_fp"][:16]
         _write(directory / f"{stem}.json", json.dumps(record, ensure_ascii=False, indent=2, default=str))
@@ -450,6 +561,8 @@ def summarize(engine: Engine, limit_reached: bool, remaining: int) -> dict[str, 
 def _totals(ledger: Any) -> dict[str, Any]:
     items = buildable = blocked = 0
     reasons: dict[str, int] = defaultdict(int)
+    # 080（070 记账第 4 项）：转人工原因统一按 reason_category 归类，与群汇报分组同口径。
+    categories = {category: 0 for category in CATEGORIES}
     layers = {"buildable_test": 0, "parse_reasons": defaultdict(int), "mingdao_reasons": defaultdict(int),
               "reason_sides": defaultdict(int)}
     for row in ledger.replay_items():
@@ -459,9 +572,10 @@ def _totals(ledger: Any) -> dict[str, Any]:
         else:
             blocked += 1
             reasons[row["reason_code"] or row["reason"] or "未注明"] += 1
+            categories[row["category"] or reason_category(row["reason_code"], row["reason"])] += 1
         _layers(layers, row)
     return {"items": items, "buildable": buildable, "buildable_test": layers["buildable_test"], "blocked": blocked,
-            "reasons": dict(reasons), "parse_reasons": dict(layers["parse_reasons"]),
+            "reasons": dict(reasons), "categories": categories, "parse_reasons": dict(layers["parse_reasons"]),
             "mingdao_reasons": dict(layers["mingdao_reasons"]), "reason_sides": dict(layers["reason_sides"])}
 
 

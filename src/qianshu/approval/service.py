@@ -210,12 +210,15 @@ def _login_script(state_file: Path) -> bool:
 
 
 def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingdao_config: Path, *,
-                 companies_file: Path | None = None) -> tuple[Any, Any]:
-    """真实装配（连接在首轮 run_once 时才建立）。返回 (engine, ledger)。"""
+                 companies_file: Path | None = None, announce: Callable[[str], object] | None = None,
+                 archive: Any = None, on_model_usage: Callable[[str, int, int], None] | None = None,
+                 fill_call: Callable[[Mapping[str, str]], Any] | None = None) -> tuple[Any, Any]:
+    """真实装配（连接在首轮 run_once 时才建立）。返回 (engine, ledger)。
+
+    080 只读演练（S-1-2）可注入：announce 取代飞书群发送（Reporter 的遮盖与出口比对照旧，给了就不装配飞书通道）；
+    archive 取代存档端口；on_model_usage(kind, input_tokens, output_tokens) 接收解析与补全的用量；fill_call 取代补全调用工厂。
+    常驻主路不传，行为不变。"""
     from ..config import Config
-    from ..feishu.report import Reporter
-    from ..feishu.sdk import _Transport
-    from ..feishu.settings import load_settings
     from ..mingdao import create_order as O
     from ..mingdao import flow as F
     from ..mingdao import table_cache
@@ -244,17 +247,19 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
                   options_data=options, web=web, checklist=load_checklist(business),
                   shadow_tags=load_private_json(business, SHADOW_KEY, DEFAULT_SHADOW), cache=cache)
     secrets = [sensitive_values(business, token, app)]
-    model = configured_model(load_model_config(env_file=env_file, config=config))
+    on_result = None
+    if on_model_usage is not None:
+        def on_result(result) -> None:
+            on_model_usage("parse", _tokens(result.input_tokens, result.partial_input_tokens),
+                           _tokens(result.output_tokens, result.partial_output_tokens))
+    model = configured_model(load_model_config(env_file=env_file, config=config), on_result=on_result)
 
     def make_pipeline(on_review, day: date):
         # 0.6.3 F1：R8 标签结束日期只由明道云侧现查判定（MingdaoAdapter 的 R8 核对），解析侧不再加占位。
         return Pipeline(model=model, tag_dates={}, sensitive_values=secrets[0], companies_file=companies_file,
                         today=lambda: day, on_review=on_review, tag_end_checked_downstream=True)
 
-    feishu = load_settings(env_file)
-    transport = _Transport(feishu, None, time.time)
-    reporter = Reporter(transport.announce, (business.get(CONFIGURATOR_KEY, ""), "配置负责人"), config,
-                        sensitive_values=secrets[0])
+    reporter = make_reporter(business, config, secrets[0], env_file, announce)
     mail = {key: business[key] for key in MAIL_KEYS if business.get(key)}
     mail.setdefault("MAIL_PORT", "993")
 
@@ -263,7 +268,8 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
         with imap_reader(mail) as reader:
             yield reader
 
-    archive = ArchiveAdapter(config, sensitive_values=secrets[0])
+    if archive is None:
+        archive = ArchiveAdapter(config, sensitive_values=secrets[0])
     session.listeners.append(lambda: refresh_outlets(secrets, sensitive_values(business, token, app, *session.seen),
                                                      reporter, archive))
     try:
@@ -274,8 +280,30 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     engine = Engine(settings, ledger, open_mail=open_mail, parser=ExportParser(make_pipeline),
                     mingdao=MingdaoAdapter(flow), archive=archive,
                     reporter=ReportAdapter(reporter, record_url_factory(config), settings.mode),
-                    filler=build_filler(config))
+                    filler=build_filler(config, call=fill_call))
     return engine, ledger
+
+
+def make_reporter(business: Mapping[str, str], config: Any, secrets: tuple[str, ...], env_file: Path,
+                  announce: Callable[[str], object] | None = None) -> Any:
+    """群汇报出口：announce 为 None 时装配飞书发送通道（常驻主路）；演练注入时不读飞书配置、不建通道。
+    两种情况遮盖与出口比对都由 Reporter 照旧完成。"""
+    from ..feishu.report import Reporter
+
+    if announce is None:
+        from ..feishu.sdk import _Transport
+        from ..feishu.settings import load_settings
+
+        announce = _Transport(load_settings(env_file), None, time.time).announce
+    return Reporter(announce, (business.get(CONFIGURATOR_KEY, ""), "配置负责人"), config, sensitive_values=secrets)
+
+
+def _tokens(full: Any, partial: Any) -> int:
+    """解析调用的用量：完整回复取 input/output_tokens，中途断开取 partial_*；都拿不到记 0。"""
+    for value in (full, partial):
+        if type(value) is int and value >= 0:
+            return value
+    return 0
 
 
 CHECKLIST_KEY = "QIANSHU_CHECKLIST_PATH"
@@ -312,7 +340,7 @@ def load_checklist(business: Mapping[str, str]) -> Any:
         return None
 
 
-def build_filler(config: Mapping[str, str]) -> Any:
+def build_filler(config: Mapping[str, str], *, call: Callable[[Mapping[str, str]], Any] | None = None) -> Any:
     """0.6.4 模型补全：沿用解析的主用模型配置；提示取私有 QIANSHU_FILL_PROMPT_PATH，缺省用 rules/fill-prompt.md。
     装配失败时不补全（相关条目照旧交人工），只记一条告警。"""
     from .fill import ModelFiller, anthropic_call, load_prompt
@@ -320,7 +348,7 @@ def build_filler(config: Mapping[str, str]) -> Any:
     try:
         private = config.get(FILL_PROMPT_KEY)
         system = load_prompt(_ROOT / "rules", Path(private) if private else None)
-        return ModelFiller(anthropic_call(config), system)
+        return ModelFiller((call or anthropic_call)(config), system)
     except Exception as error:
         _LOG.warning("approval_filler_unavailable error=%s", type(error).__name__)
         return None
