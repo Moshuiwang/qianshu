@@ -287,7 +287,7 @@ def quoted(quote: Any, text: str) -> bool:
 
 
 def quote_days(quote: str) -> set[int]:
-    """引句里写出的全部时长（按天）：数字 / 中文数字 + 天日周月年，不带单位的「充 N 送 M」按月，英文 N day/week/month。"""
+    """引句里写出的全部时长（按天）：数字 / 中文数字 + 天日周月年，不带单位的「充 N 送 M」按月，「足月」按 30 天，英文 N day/week/month。"""
     raw = unicodedata.normalize("NFKC", quote or "").translate(_TRAD)
     plain = _DATES.sub("|", normalize(raw))
     days: set[int] = set()
@@ -302,6 +302,8 @@ def quote_days(quote: str) -> set[int]:
                 days.add(round(value * 30))
     for match in _EN_DURATION.finditer(raw):
         days.add(int(match[1]) * _UNIT_DAYS[match[2].lower()])
+    if "足月" in plain:
+        days.add(30)   # 「充值足月」即充满一个月
     return days
 
 

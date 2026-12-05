@@ -247,6 +247,10 @@ def test_tier_quote_must_state_the_days():
     assert plan.items[0].reason == G.MULTI_TIER
 
 
+def test_full_month_wording_counts_as_thirty_days():
+    assert 30 in G.quote_days("甲包充值足月直升乙包")
+
+
 def test_watch_total_counts_as_gift():
     text = "充1个月看2个月，充2个月看4个月。"
     reply = _tiers(_tier(30, 30, "充1个月看2个月"), _tier(60, 60, "充2个月看4个月"))
