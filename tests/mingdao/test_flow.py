@@ -186,6 +186,12 @@ class Server:
         self.view_status = None     # {视图: {状态 key}}；None 时各视图都回全部同公司记录
         self.fail_views = set()     # 按公司读政策时 503 的视图
         self.list_views = []        # 按公司读政策的视图顺序（数请求次数）
+        self.tag_list_views = []    # 080（#259）：带标签关联筛选的读取视图顺序
+        self.filters = []           # 按公司读政策的筛选条件（逐次）
+        self.fail_filters = set()   # 筛选含这些控件时 503
+        self.page_fault = {}        # {控件: "no_signal" | "short"}：筛选含该控件时分页信号不全
+        self.list_company_null = False  # 列表里公司关联控件为 null
+        self.list_override = {}     # {控件: 单元格值}：筛选含该控件时返回行的该单元格改写为此值
 
     @staticmethod
     def log_entry(old_value, old_text, new_value, new_text):
@@ -204,6 +210,36 @@ class Server:
     def public(self, row):
         return {k: v for k, v in row.items() if not k.startswith("_cur")}
 
+    def company_sids(self, row):
+        """公司关联：单元格是明细时取明细，否则同 /relations/c_company 的回答。"""
+        cell = row.get("c_company")
+        return [e["sid"] for e in cell] if isinstance(cell, list) else [COMPANY_ID]
+
+    def matches(self, row, condition):
+        """080（#259）：按真实接口实测口径模拟筛选：「公司名称」eq；公司关联 eq sid；标签关联 in [sid…]（任一命中）。"""
+        field, operator, value = condition["field"], condition["operator"], condition["value"]
+        if field == "c_company_lookup":
+            assert operator == "eq"
+            return row["c_company_lookup"] == value
+        if field == "c_company":
+            assert operator == "eq" and isinstance(value, str)
+            return value.lower() in [s.lower() for s in self.company_sids(row)]
+        if field == "c_tags":
+            assert operator == "in" and isinstance(value, list) and value
+            return bool({t["rowId"].lower() for t in self.tags.get(row["rowId"], [])} & {v.lower() for v in value})
+        raise AssertionError(condition)
+
+    def list_shape(self, row, fields):
+        """列表接口返回形态：list_company_null 为真时公司关联控件为 null（与真实列表一致）；
+        list_override 按 {控件: 值} 改写带该控件筛选的读取所返回的单元格（模拟筛选结果与单元格矛盾）。"""
+        row = dict(row)
+        if self.list_company_null:
+            row["c_company"] = None
+        for control, value in self.list_override.items():
+            if control in fields:
+                row[control] = value
+        return row
+
     def official(self, request):
         assert request.headers["Authorization"] == "Bearer " + TOKEN
         path, method = request.url.path, request.method
@@ -211,15 +247,27 @@ class Server:
         if method == "POST":
             assert path == ROWS + "/list"
             body = json.loads(request.content)
-            condition = body["filter"]["children"][0]
+            children = body["filter"]["children"]
+            condition = children[0]
             if condition["field"] == "c_company_lookup":
+                self.filters.append(children)
+                fields = {c["field"] for c in children}
                 # 0.7.0（#251）：view_status 不为 None 时按视图只回登记状态的记录（模拟各视图按状态筛选）。
-                self.list_views.append(body["viewId"])
-                if body["viewId"] in self.fail_views:
+                (self.tag_list_views if "c_tags" in fields else self.list_views).append(body["viewId"])
+                if body["viewId"] in self.fail_views or fields & self.fail_filters:
                     return httpx.Response(503, json={"success": False})
+                if any(c["field"] in ("c_tags", "c_company") and c["value"] in ([], "") for c in children):
+                    # 真实接口：in [] 报「过滤条件错误」430054
+                    return httpx.Response(200, json={"success": False, "error_code": 430054})
                 allowed = None if self.view_status is None else self.view_status.get(body["viewId"], set())
-                rows = [self.public(r) for r in self.history if r["c_company_lookup"] == condition["value"]
+                rows = [self.public(r) for r in self.history if all(self.matches(r, c) for c in children)
                         and (allowed is None or r["c_status"][0]["key"] in allowed)]
+                rows = [self.list_shape(r, fields) for r in rows]
+                fault = next((self.page_fault[f] for f in fields if f in self.page_fault), None)
+                if fault == "no_signal":
+                    return self.ok({"rows": rows})                          # 不回 total / hasMore
+                if fault == "short":
+                    return self.ok({"rows": rows, "total": len(rows) + 1})  # 声称还有一条，下一页读不到新行
                 return self.ok({"rows": rows, "total": len(rows)})
             assert condition["field"] == "c_name"
             if self.search_pages is not None:
@@ -247,7 +295,7 @@ class Server:
             if path == base + "/relations/c_company":
                 if row["rowId"] in self.fail_company_relations:
                     return httpx.Response(503, json={"success": False})
-                rows = [{"rowId": COMPANY_ID, "name": "合成公司"}]
+                rows = [{"rowId": sid, "name": "合成公司"} for sid in self.company_sids(row)]
                 return self.ok({"rows": rows, "total": len(rows)})
             if path == base + "/relations/c_tags" and row["rowId"] in self.fail_tag_relations:
                 return httpx.Response(503, json={"success": False})
@@ -1213,8 +1261,8 @@ def test_review3_same_tag_existing_policy_not_built(env, dates):
 
 
 def test_review3_same_tag_query_failure_not_built(env):
-    """6. 同标签查重读不到关联行：不建。"""
-    env.server.fail_tag_relations = {H1}
+    """6. 同标签查重读不到（080 起为带标签关联筛选的列表读取失败）：不建。"""
+    env.server.fail_filters = {"c_tags"}
     result = only(env.make().plan(env.export(), "正式", COMPANY_A))
     assert isinstance(result, F.Skip) and result.reason == "同标签查重未确认，未建单"
 
@@ -1240,10 +1288,10 @@ def test_review4_delete_creation_not_strictly_earliest_only_hint(env):
 
 @pytest.mark.parametrize("readable", [True, False])
 def test_review4_history_company_relation_null_read_explicitly(env, readable):
-    """2. 历史政策公司关联为 null：先显式读关联再筛同公司；读不到即不建。"""
+    """2. 历史政策公司关联为 null：080 起按公司关联筛选直接查（不逐行读）；筛选结果与单元格矛盾即不建。"""
     env.server.history[0]["c_company"] = None
     if not readable:
-        env.server.fail_company_relations = {H1}
+        env.server.list_override = {"c_company": 0}
     result = only(env.make().plan(env.export(), "正式", COMPANY_A))
     if readable:
         assert isinstance(result, F.Buildable), result
