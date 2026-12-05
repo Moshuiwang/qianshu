@@ -1,7 +1,7 @@
 """060 flow（Trace #221 S-1-2）：合成服务端与合成数据，不连真实明道云。"""
 import json
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -1668,3 +1668,58 @@ def test_g690_live_mode_still_r8(env, web):
     web.tables["tag"][0]["f_tag_end"] = (env.today + timedelta(days=2)).isoformat() + " 00:00:00"
     result = _shifted_web_plan(env, web, "正式", 0, 60)
     assert isinstance(result, F.Skip) and result.reason == F.R8_TAG_END_EARLIER
+
+
+# ---------------------------------------------------------------- 0.9.0（#270 S-1-1）多包展开的历史依据（只读）
+
+H3 = "13131313-1313-4313-8313-131313131313"   # 同公司更早一条同类型「配置完成」历史政策
+
+
+def _named_packages(env, names_by_row):
+    """子表行的当前包名按历史政策取（虚构包名）；受赠包为 <当前包>_copy。"""
+    def rows(row):
+        return [{"rowId": f"{PKG_ROW[:-2]}{i:02d}", "k_cur": [{"sid": PKG_CUR, "name": name}],
+                 "k_gift": [{"sid": PKG_GIFT, "name": name + "_copy"}], "k_price": "3.00"}
+                for i, name in enumerate(names_by_row.get(row["rowId"], ["合成当前包"]))]
+    env.server.package_rows = rows
+
+
+def test_090_history_packages_reads_latest_same_type_done(env):
+    _named_packages(env, {H1: ["XA_Alpha", "XA_Beta"]})
+    found = env.make().history_packages(env.export(), 0, COMPANY_A)
+    assert found == [{"current_package": "XA_Alpha", "gift_package": "XA_Alpha_copy"},
+                     {"current_package": "XA_Beta", "gift_package": "XA_Beta_copy"}]
+    assert env.server.counts == {"create": 0, "delete": 0, "write": 0}
+
+
+def test_090_history_packages_ignores_policies_created_on_or_after_decision_day(env):
+    """判定日（演练为同意回复日）当天及以后创建的政策不作依据，取判定日之前最近一条。"""
+    older = dict(env.server.history[0], rowId=H3, _createdAt="2026-11-01 10:00:00", c_name="历史政策更早")
+    env.server.history.append(older)
+    env.server.tags[H3] = []
+    _named_packages(env, {H1: ["XA_After"], H3: ["XA_Before"]})
+    flow = env.make()
+    assert [r["current_package"] for r in flow.history_packages(env.export(), 0, COMPANY_A)] == ["XA_After"]
+    on_day = flow.history_packages(env.export(), 0, COMPANY_A, date(2026, 11, 30))   # H1 当天创建
+    assert [r["current_package"] for r in on_day] == ["XA_Before"]
+    assert flow.history_packages(env.export(), 0, COMPANY_A, date(2026, 11, 1)) is None   # 之前没有同类型政策
+    assert env.server.counts["write"] == 0
+
+
+def test_090_history_packages_drops_special_packages(env):
+    _named_packages(env, {H1: ["XA_Alpha", "XA_Free_Trial", "XA-temp-pack", "XA_临时包", "XA_Beta"]})
+    found = env.make().history_packages(env.export(), 0, COMPANY_A)
+    assert [r["current_package"] for r in found] == ["XA_Alpha", "XA_Beta"]
+
+
+def test_090_history_packages_all_special_is_none(env):
+    _named_packages(env, {H1: ["XA_Free"]})
+    assert env.make().history_packages(env.export(), 0, COMPANY_A) is None
+
+
+@pytest.mark.parametrize("name, special", [
+    ("XA_Free", True), ("XA free trial", True), ("XA-Temp", True), ("XA_体验包", True), ("XA_TestPack", False),
+    ("XA_Alpha", False), ("XA_Freedom", False), ("XA_Temple", False), ("XA_Global", False),
+])
+def test_090_special_package_naming_rule(name, special):
+    assert F.special_package(name) is special

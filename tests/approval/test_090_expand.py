@@ -218,6 +218,11 @@ def test_proportional_tiers_become_shortest_with_repeat_bonus():
     plan = G.guard_plan(Plan((done,)), _parsed(["XA_Alpha"]), TIER_TEXT, expansion)
     assert plan.items[0].buildable
     assert "多档充值（7/7、30/30 天，按比例）落成最短档 7/7 天 + 多买多送=是，生效倍数 1" in plan.items[0].adjustments
+    # 固定格式与固定依据（不写申请原文，F4.1b）。
+    assert G.TIER_FORM_LINE == "多档按最短档+多买多送配置（依据：原文多档按比例）"
+    assert G.TIER_FORM_LINE in plan.items[0].adjustments
+    assert not any(G.quoted(line.split("（依据：")[-1].rstrip("）"), TIER_TEXT)
+                   for line in plan.items[0].adjustments if line.startswith("多档按"))
 
 
 @pytest.mark.parametrize("tiers, values, reason", [
@@ -345,6 +350,12 @@ class ExpandFlow(FakeFlow):
     def __init__(self, packages):
         super().__init__()
         self.packages = packages
+        self.history_rows = [_row("XA_Alpha"), _row("XA_Beta")]
+
+    def history_packages(self, export, index, company, today=None):
+        """与 mingdao.flow.Flow.history_packages 同签名的只读替身。"""
+        self.calls.append(("history_packages", index, company, today))
+        return list(self.history_rows)
 
     def plan(self, export, mode, company):
         out = []
@@ -380,8 +391,6 @@ def expand_world(tmp_path, monkeypatch):
             for i, p in enumerate(policies))
 
     monkeypatch.setattr(e2e_fakes, "_validated", validated)
-    monkeypatch.setattr(MingdaoAdapter, "history_packages",
-                        lambda self, item, country, today: [_row("XA_Alpha"), _row("XA_Beta")], raising=False)
     world = E2E(tmp_path)
     world.pipeline.real_validate = True
     world.flow = ExpandFlow(packages)
@@ -420,6 +429,7 @@ def test_e2e_live_expands_packages_and_keeps_week_tier(expand_world):
     text = "\n".join(world.sent)
     assert "展开为 2 行（申请写明其他包也适用）" in text and "展开为 1 行（申请写明其他包也适用）" in text
     assert "落成最短档 7/7 天 + 多买多送=是" in text
+    assert G.TIER_FORM_LINE in text
 
 
 def test_e2e_row_mismatch_goes_to_manual(expand_world):
@@ -458,3 +468,57 @@ def test_e2e_model_without_statement_blocks_whole_trigger(expand_world):
     world.run()
     assert [call for call in world.flow.calls if call[0] == "create"] == []
     assert G.OTHER_PACKAGES in "\n".join(world.sent)
+
+
+def test_e2e_history_packages_called_with_decision_day_through_adapter(expand_world):
+    world = expand_world
+    world.mode, world.live_since = "dryrun", None
+    world.filler = ExpandFiller(_e2e_reply(["XA_Alpha", "XA_Beta"]))
+    world.application("<a1@example.org>", _specs())
+    sent_at = T0 - timedelta(days=3)
+    world.mail.reply("<r1@example.com>", "<a1@example.org>", when=sent_at)
+    world.run()
+    calls = [call for call in world.flow.calls if call[0] == "history_packages"]
+    # 同公司同类型只查一次；判定日为同意回复日（演练档）。
+    assert len(calls) == 1 and calls[0][3] == sent_at.date()
+
+
+def test_drill_once_read_only_port_allows_history_packages_without_writes(expand_world):
+    """drill_once 的只读白名单放行 history_packages；整封演练走这个方法时写入计数全部为 0。"""
+    from collections import Counter
+
+    from qianshu.approval import drill_once as DO
+
+    world = expand_world
+    world.mode, world.live_since = "dryrun", None
+    world.filler = ExpandFiller(_e2e_reply(["XA_Alpha", "XA_Beta"]))
+    world.application("<a1@example.org>", _specs())
+    world.mail.reply("<r1@example.com>", "<a1@example.org>", when=T0 - timedelta(days=3))
+    writes = Counter({key: 0 for key in DO.WRITE_KEYS})
+    engine = world.engine()
+    DO.seal(engine, writes)
+    assert "history_packages" in DO.ReadOnlyMingdao.READS
+    engine.run_once()
+    assert any(call[0] == "history_packages" for call in world.flow.calls)
+    [record] = [json.loads(p.read_text()) for p in (world.tmp / "drill").glob("*.json") if p.name != "summary.json"]
+    assert {item["name"]: item["buildable"] for item in record["items"]}["XA_tag_0"] is True
+    assert sum(writes.values()) == 0
+    for kind in ("create", "readback", "delete"):
+        assert world.flow.count(kind) == 0
+    # 只读端口上写方法照旧计数并抛错。
+    with pytest.raises(DO.WriteBlocked):
+        engine.mingdao.create(None, None)
+    assert writes["mingdao_create"] == 1
+
+
+def test_adapter_history_packages_only_forwards_read(tmp_path):
+    """适配器只转发 Flow 的只读方法；拿不到 ref / 国家时给 None，不触碰任何写方法。"""
+    flow = ExpandFlow({0: ["XA_Alpha"]})
+    adapter = MingdaoAdapter(flow)
+    item = PlanItem(key="0", name="XA", country=None, policy_type=None, benefit_type=None, values={},
+                    buildable=True, payload=SimpleNamespace(ref=SimpleNamespace(export={"drafts": []}, index=0)))
+    assert adapter.history_packages(item, "甲国") == [_row("XA_Alpha"), _row("XA_Beta")]
+    assert adapter.history_packages(item, None) is None
+    assert adapter.history_packages(dataclasses.replace(item, payload=None), "甲国") is None
+    assert [c[0] for c in flow.calls] == ["history_packages"]
+    assert flow.forbidden == []

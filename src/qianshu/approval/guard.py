@@ -65,6 +65,8 @@ ROWS_HINT_PREFIX = "节目包按申请所列"
 BASIS_OWN_PLATFORM = "本封所列包并集（本条所在平台）"
 BASIS_BOTH_PLATFORMS = "本封所列包并集（两平台，随同公司同类型最近一条政策）"
 BASIS_HISTORY = "同公司同类型最近一条政策的包集合"
+# 多档按比例落成最短档 + 多买多送时的「自动调整」（依据为固定说明，不写申请原文，F4.1b）。
+TIER_FORM_LINE = "多档按最短档+多买多送配置（依据：原文多档按比例）"
 
 # ---- 归一 ----
 _TRAD = str.maketrans({
@@ -382,10 +384,11 @@ def _check_tiers(tiers: Any, item: PlanItem, text: str) -> tuple[bool, str | Non
     short = tiers_set[0][0]
     shown = "、".join(f"{r}/{g}" for r, g in tiers_set)
     line = f"多档充值（{shown} 天，按比例）落成最短档 {short}/{short} 天 + 多买多送=是，生效倍数 1"
+    form = TIER_FORM_LINE
     want = {"recharge_days": short, "gift_days": short, "repeat_bonus": "是"}
     basis = "原文多档按比例，取最短档并允许多买多送"
     changes = {name: (value, basis) for name, value in want.items() if values.get(name) != value}
-    return True, None, changes, want, (line,)
+    return True, None, changes, want, (form, line)
 
 
 def _check_packages(scope: str, rows: Any, item: PlanItem, named: Mapping[str, tuple[str, str | None]],

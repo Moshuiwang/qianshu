@@ -369,6 +369,43 @@ class Flow:
                 found[name] = value
         return found, defaults
 
+    def history_packages(self, export, index, company, today=None):
+        """0.9.0（#270 S-1-1，产品文档 F4.1e）多包展开的历史依据（只读）：同公司 + 同政策类型 + 同优惠类型 + 「配置完成」
+        最近一条政策（与照抄来源同一规则 `template_rule`，不用同国他公司兜底）的节目包子表行
+        [{"current_package", "gift_package"}]，已去掉专用包（`special_package`）。today 给出时只取判定日（UTC 日期）
+        之前创建的政策：演练档为同意回复日，正式档为当天；判定日当天及以后创建的不作依据。
+        取不到（无网页只读客户端、草稿缺公司 / 类型、没有同类型历史、子表为空）返回 None；读取出错照常抛出，
+        由调用方按查不到处理。只用读方法：公司现查、历史政策列表、子表关联行读取。"""
+        if self.web is None or not O.receipt(company):
+            return None
+        rows = export.get("drafts") if isinstance(export, dict) else None
+        draft = rows[index] if isinstance(rows, list) and 0 <= index < len(rows) else {}
+        values = {name: (draft.get(name) or {}).get("value") for name in ("company", "policy_type", "benefit_type")}
+        if not all(isinstance(v, str) and v for v in values.values()):
+            return None
+        controls, flow = self.draft_controls, self.flow
+        control = controls.get("packages")
+        spec = self.config["fields"].get(control) if control else None
+        if spec is None:
+            return None
+        with self._client() as client:
+            lookup = Lookup(self._api(client), self.config, self.web, self.cache)
+            context = lookup.company(company, flow.get("company_names", {}).get(company, company), values["company"],
+                                     controls["company"], flow["history"])
+            if today is not None:
+                context = replace(context, rows=tuple(row for row in context.rows
+                                                      if lookup.created(row).date() < today))
+            template_id = self.template_rule(lookup, context, values, controls)
+            if template_id is None:
+                return None
+            relations = lookup.relations(template_id, control)
+        found = []
+        for row in relations or ():
+            current, gift = O.relation_package_names(row, spec, raw=True)
+            if current and not special_package(current):
+                found.append({"current_package": current, "gift_package": gift})
+        return found or None
+
     def _plan_one(self, lookup, export, index, policy_id, mode, company):
         config, fields, controls, flow = self.config, self.config["fields"], self.draft_controls, self.flow
         lookup.notes = []   # 0.6.4（G686）：本条放宽门槛时的选定与依据，并入「自动调整」
@@ -765,6 +802,18 @@ class CompanyContext:
     # 0.7.0（#251）：同标签查重另按 official.search.view_ids 各视图读同公司政策（history 视图不含「新建」「待审批」）。
     lookup_value: object = None       # 政策表查找字段「公司名称」的筛选值；None 时只看 all_rows（旧行为）
     company_control: object = None    # 政策表「公司」关联控件
+
+
+# 专用包（0.9.0，F4.1e）：多包展开的历史集合不计入临时包、免费包等专用包。政策表子表行只带包名、不带销售品类型，
+# 按命名规则判定：包名按大小写、空格、下划线、连字符、点切成词，任一词（或中文包名含）下列词即为专用包。
+SPECIAL_PACKAGE_WORDS = ("free", "trial", "temp", "temporary", "test", "免费", "临时", "体验", "试用", "测试")
+
+
+def special_package(name):
+    """包名是否为专用包（临时 / 免费 / 体验 / 测试等），规则见 SPECIAL_PACKAGE_WORDS。"""
+    text = unicodedata.normalize("NFKC", str(name or "")).casefold()
+    words = {word for word in text.replace("-", " ").replace("_", " ").replace(".", " ").split() if word}
+    return any(word in words or (not word.isascii() and word in text) for word in SPECIAL_PACKAGE_WORDS)
 
 
 def latest_same_type_done(lookup, context, values, controls):
