@@ -61,6 +61,9 @@ class WebReader:
             token = self.token()
             O.require(O.secret_safe(token), "网页登录会话无法核实", LoginExpired)
             self.sent += 1
+            # #276：服务端 Set-Cookie 下发的会话会被存进客户端 cookie 罐，且服务端优先认 cookie；
+            # 每次请求前清空，保证只带现读的会话，重登后的新会话才能生效。
+            self.client.cookies.clear()
             try:
                 response = self.client.post(HOST + path, json=body, headers={
                     "Authorization": "md_pss_id " + token, "Content-Type": "application/json",
