@@ -49,7 +49,9 @@
 `flow.web.cache_dir`、`flow.web.cache_ttl_hours.<表>`，缺省运行目录下 `.private/mingdao-cache`，须在运行目录 `.private/` 之内、否则不启用缓存并记 `mingdao_cache_disabled reason=path`；资费 1 天、公司 7 天、标签 1 天）；
 先查缓存、未命中或过期再查网页并回写，网页失败时用过期缓存并写自动调整，口径见 `mingdao/CREATE_ORDER.md`「本地缓存」。
 
-明道云会话（`service.MingdaoSession`）：网页只读与建单共用，每次取用现读 `mingdao-state.json`；网页只读遇 401 调现有登录脚本
+0.10.0 起公司、标签、资费三张表改走官方接口只读（`mingdao/official_read.py`），不依赖网页登录；网页会话只剩建单和登录检查在用。
+
+明道云会话（`service.MingdaoSession`）：网页只读（0.10.0 起只用于登录检查）与建单共用，每次取用现读 `mingdao-state.json`；网页只读遇 401 调现有登录脚本
 （`scripts/check_mingdao_login.py`）重登一次，重登失败或重登后仍 401 即停；0.6.4 起每轮查登录时复位重登标志，每轮至多重登一次，
 前一轮失败不妨碍下一轮再试。重登失败写一行 `mingdao_relogin ok=0 reason=<missing_dependency|returncode|timeout|state_path_mismatch|error>`；
 登录脚本依赖 playwright，**部署须执行 `uv sync --frozen --extra mingdao-check`**，否则记 missing_dependency、不跑脚本。测试 / 正式档启动时

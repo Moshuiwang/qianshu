@@ -184,7 +184,7 @@ class Flow:
 
     def __init__(self, config, *, official_token, official_app_id, login_token, options_data,
                  transport=None, connect=http.client.HTTPSConnection, clock=time.time, template_rule=None,
-                 tag_lookup=None, web=None, checklist=None, shadow_tags=None, cache=None):
+                 tag_lookup=None, web=None, checklist=None, shadow_tags=None, cache=None, login_probe=None):
         self.config = config
         self.flow = config["flow"]
         self.official = (official_token, official_app_id)
@@ -200,8 +200,11 @@ class Flow:
         # 签名 `tag_lookup(lookup, context, names, end_date) -> (已编码的关联单元格, ((全名, 创建时间), ...)[, ((全名, 结束日期), ...)])`，
         # 缺失抛 Missing；第三项为现查到的标签结束日期（主路据此重判 R8），可省略。
         self.tag_lookup = tag_lookup or default_tags
-        # 网页只读客户端（web_read.WebReader，只放行公司、标签、资费三张表的两个读接口）；None 时整批不建（「网页只读客户端不可用」）。
+        # 公司、标签、资费三张表的只读客户端：0.10.0 起为官方接口（official_read.OfficialTableReader），不需网页登录；
+        # 也可传网页只读客户端（web_read.WebReader，签名相同）。None 时整批不建（「网页只读客户端不可用」）。
         self.web = web
+        # 0.10.0：登录有效性检查专用的网页只读客户端（建单仍用网页会话）；None 时退回用 `web` 检查（原行为）。
+        self.login_probe = login_probe
         # 0.6.5（G680）：公司、资费、标签三张表的本地缓存（table_cache.TableCache）；None 时每次现查网页（原行为）。
         self.cache = cache
         # #225 清单（结构见 `checklist_items`）；None 时按现查与历史复用规则执行。
@@ -262,13 +265,15 @@ class Flow:
 
     def ready(self):
         """登录有效性检查（审核 #5b）：网页只读读一次表结构；401 时 WebReader 会重登一次，仍失效返回 False。
-        无网页只读客户端或其他读取异常不算登录失效（交给 plan 照常判不建）。"""
-        if self.web is None:
+        无网页只读客户端或其他读取异常不算登录失效（交给 plan 照常判不建）。
+        0.10.0：三张表改走官方接口后，建单仍用网页会话，登录检查改用 `login_probe`；未给时用 `web`。"""
+        probe = self.login_probe if self.login_probe is not None else self.web
+        if probe is None:
             return True
         # 0.6.4：每轮（每次 ready）复位重登标志，保证每轮至多重登一次，前一轮失败不影响下一轮再试。
-        self.web.relogged = False
+        probe.relogged = False
         try:
-            self.web.schema(next(iter(self.web.tables)))
+            probe.schema(next(iter(probe.tables)))
         except W.LoginExpired:
             return False
         except Exception:
