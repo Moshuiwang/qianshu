@@ -221,6 +221,7 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     from ..config import Config
     from ..mingdao import create_order as O
     from ..mingdao import flow as F
+    from ..mingdao import official_read as R
     from ..mingdao import table_cache
     from ..mingdao import web_read as W
     from ..parse.model import configured_model, load_model_config
@@ -239,12 +240,15 @@ def build_engine(settings: ApprovalSettings, business: Mapping[str, str], mingda
     # 审核 #5 / #5a：会话不在启动时固定；网页只读与建单共用同一 login（现读状态文件）与同一 relogin。
     session = MingdaoSession(mingdao_config.parent / "mingdao-state.json", mingdao["create"]["session_cookie"])
     options = (Path(O.__file__).resolve().parents[3] / "rules" / "parse-options.tsv").read_bytes()
-    web = W.from_config(mingdao["flow"], session.token, relogin=session.relogin)
+    # 0.10.0：公司、标签、资费三张表改走官方接口（个人令牌 + 该表所属应用标识），不再依赖网页登录；
+    # 网页只读客户端只留作建单前的登录有效性检查（建单仍发网页同款请求）。
+    tables = R.from_config(mingdao["flow"], token)
+    login_probe = W.from_config(mingdao["flow"], session.token, relogin=session.relogin)
     # 0.6.4：#225 清单（私有，缺失或读不懂时按无清单处理）接入明道云侧，作模型补全的默认值来源。
     # 0.6.5（G680）：公司、资费、标签表先查本地缓存（flow.web.cache_dir，缺省运行目录下 .private/mingdao-cache）。
     cache = table_cache.TableCache.from_config(mingdao["flow"])
     flow = F.Flow(mingdao, official_token=token, official_app_id=app, login_token=session.token,
-                  options_data=options, web=web, checklist=load_checklist(business),
+                  options_data=options, web=tables, login_probe=login_probe, checklist=load_checklist(business),
                   shadow_tags=load_private_json(business, SHADOW_KEY, DEFAULT_SHADOW), cache=cache)
     secrets = [sensitive_values(business, token, app)]
     on_result = None
