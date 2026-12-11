@@ -94,6 +94,12 @@ def test_total_mismatch_is_incomplete(official):
         reader(official).rows("tag")
 
 
+def test_duplicate_rowid_is_incomplete(official, env):
+    env.web.tables["tag"].append(dict(env.web.tables["tag"][0]))
+    with pytest.raises(W.Incomplete, match="条数与总数不符"):
+        reader(official).rows("tag")
+
+
 def test_plan_with_official_reader_matches_web(env, official):
     """把网页只读客户端换成官方只读客户端，判定结果与写入值不变，且不发任何网页请求。"""
     via_web = only(env.make().plan(env.export(), "正式", COMPANY_A))
